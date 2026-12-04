@@ -9,34 +9,46 @@ Versions **0.0.1–0.0.9** reconstruct the development history from Cursor agent
 
 ## [Unreleased]
 
-### Changed
-- Components now ship the latest sidecars: TDLib 1.8.71 on Linux, macOS (Apple silicon) and Windows from the `tdjson` PyPI wheels (Linux/macOS were on an older `aiotdlib` build), signal-cli 0.14.10, GOWA 9.12.0 and `instagrapi>=3.2.25`.
+## [0.10.0] - 2026-12-05
 
-### Removed
-- Matrix connector removed for now (connector script, setup form, component entry, docs and site copy). Existing Matrix accounts are left untouched in the database but no longer have a connector.
-
-### Fixed
-- Selected text is visible again: the highlight was nearly the same colour as the background, and invisible inside outgoing (accent) bubbles.
-
-## [0.9.0] - 2026-12-04
+### Added
+- Calendar: add your own events, tasks and reminders, with no account needed or straight into a connected Google calendar. One time or repeating (daily on chosen weekdays, weekly, or monthly on chosen days), once or several times a day, with a notification, tagged people from your chats and contacts, a meeting link, a location or Google Maps link and a description. Tags are never sent or invited.
+- Calendar: a new Calendar button in the sidebar opens a Week view, with Month and Agenda views beside it, and shows the calendars of any number of Google accounts, with a colour and on/off switch per calendar, Personal and Work groups, event details and Join buttons. Chat reminders, scheduled messages and dated todos appear in the same view and open their chat; none of that is sent anywhere. Sign-in opens your browser. Shuttle needs a Google OAuth client, either built in (`SHUTTLE_GOOGLE_CLIENT_ID` / `SHUTTLE_GOOGLE_CLIENT_SECRET`) or your own; see [docs/calendar.md](docs/calendar.md).
+- Instagram posts, reels and shared stories in a chat show as native cards: picture, author and caption, with the video playing in Shuttle's own player after a click and "Open on Instagram" for the original. Photos, videos and voice messages sent directly in a DM show too. A carousel shows its first slide.
+- Beside a shared Instagram post or reel: author, title, description and the counts of views, likes, comments, reposts, shares and saves, with like, save into "Saved" or one of your collections, comment threads (read, page through, view replies, reply) in a movable window, share to your Instagram chats and copy link. Instagram does not send every count; a missing one shows as "—". Reposting opens Instagram. Details load when the post is downloaded or when you ask for them.
+- Instagram stories appear on the Updates screen, like WhatsApp status, and play in the same viewer. The list refreshes every 15 minutes and covers up to 40 accounts. Viewing a story in Shuttle does not report it as seen.
+- Click the sender name above a group message to see their profile and available phone number. Choose Message to open a direct chat on the same account.
+- A conversation with unsent text in its message box now shows `Draft: <text>` in the conversation list instead of the last message, so a half-written reply is not forgotten. The line updates as you type and goes back to the last message once the box is empty or the message is sent.
+- Incoming WhatsApp calls ring in a notification-style card with **Reject** (which tells the caller through GOWA) and **Answer** (which opens the call window on that chat). Incoming group calls show the group.
+- The embedded WhatsApp Web call window gets the microphone and the camera, and only while it is on `web.whatsapp.com`. The app UI keeps the microphone and never gets the camera. macOS adds the camera usage description and entitlement; Windows needs no prompt.
+- A failed outgoing message (text or attachment, including voice notes) shows a rotating-arrow retry icon beside the red `!` (it spins while the retry is in flight). It sends the same bubble again instead of adding a second one.
+- Voice notes and audio show a WhatsApp-style waveform of the clip's levels in a fixed-width bubble, with a moving playhead, click-to-seek, and a speed button (1×, 1.5×, 2×, 3×, 4×). The speed you pick is remembered and applies to every clip, including after a restart.
+- Videos in a chat use a small built-in player (play, seek, time, mute, full screen). Full screen keeps the video playing; Esc or the button leaves it. Starting one clip pauses the one before.
 
 ### Changed
 - GOWA moves from v9.9.0 to v9.12.0 and is built from the pinned commit with a small Shuttle patch (see `connectors/gowa/README.md`). The checksums cover the stock download used as a fallback. signal-cli and TDLib already fetch their latest release.
 - Opt-in diagnostics use fresh event IDs and disable PostHog person profiles and IP-based location enrichment. A separate monthly event counts active installations using a rotating random ID.
 - Inbox search ranks matching chat and contact names first, tolerates a one-character typo in longer names, and shows message text before filenames.
 - Each reaction emoji shows its own count. Click it to see who reacted with that emoji.
+- WhatsApp calls now run inside Shuttle: the call buttons keep their anchored menu, with **Call in Shuttle** beside **Open in WhatsApp**. The new item opens a small WhatsApp Web window for that account, which is created when you press it and destroyed when it closes, so idle memory is unchanged. Each WhatsApp account links WhatsApp Web once (scan the QR code the window shows) and stays signed in; the window then opens the contact's chat and presses the audio or video call button for you.
+- WhatsApp background upkeep is lighter: contacts, chat settings and groups reload every 5 minutes (was every minute) once an account has settled for 10 minutes, and the connector logs only when contacts or pinned chats actually change instead of on every reload. Linking and reconnecting still retry every minute.
+- Recording a voice note no longer splits the mic button in two. The mic becomes a pause button with a stop button beside it (send stays greyed out); after stop, only Send and a Delete button remain.
+- Components now ship the latest sidecars: TDLib 1.8.71 on Linux, macOS (Apple silicon) and Windows from the `tdjson` PyPI wheels (Linux/macOS were on an older `aiotdlib` build), signal-cli 0.14.10, GOWA 9.12.0 and `instagrapi>=3.2.25`.
 
 ### Fixed
+- Instagram: direct chats in the conversation list now show the person's profile picture instead of their initials.
+- A network whose components are all installed no longer needs the component manifest to start. After an app update, accounts could fail with "Component manifest URL not configured" although nothing had to be downloaded.
+- Instagram: when Instagram answers that the account was logged out, it is now shown as signed out and Shuttle stops asking, instead of staying "connected" and retrying.
+- Instagram: while Instagram refuses the inbox until a login is confirmed, Shuttle now waits 5 minutes, then longer (up to an hour), instead of asking every minute, and logs the reason Instagram gave.
+- Instagram: when Instagram asked to confirm the login there was no way to sign in again. The error now has a "Log in again" button, the account's right-click menu always offers it, it starts a new session, and an account whose session is gone is shown as signed out. A security challenge can no longer make the connector wait for terminal input.
+- Instagram: a shared reel often could not play, because Instagram's embedded player only offered "Watch on Instagram".
+- Instagram: the connector now accepts requests (such as a media download) while the first history sync is still running.
+- `npm run tauri dev` runs the repo's connector scripts even when an installed build has downloaded its own.
+- Long sign-in tokens are split across several keyring entries, because Windows Credential Manager holds only 2560 bytes per entry. When a keyring save fails, the older keyring entry no longer wins over the newer value saved to the fallback file.
 - Live WhatsApp images, videos, documents and status posts show WhatsApp's own preview before you download them, instead of a plain icon. GOWA now forwards the preview WhatsApp embeds in each message, and the connector stores it with no extra download. PDFs and documents show the centre of their first page above the file name, also after download. Needs the updated WhatsApp component.
 - Periodic CPU, memory, and chat operation diagnostics run on schedule when usage diagnostics are enabled.
 - Typing in inbox search keeps focus in the search box. Press Enter to open the top result, or click a result. Opening either clears the query.
 - The unread count now shows on the taskbar/window-list icon and the tray icon on Linux desktops without a native badge API (Cinnamon, GNOME, KDE): a red count badge is drawn in the top-left corner of the icon. Windows overlay and macOS dock badge are unchanged.
-
-### Added
-- Click the sender name above a group message to see their profile and available phone number. Choose Message to open a direct chat on the same account.
-- A conversation with unsent text in its message box now shows `Draft: <text>` in the conversation list instead of the last message, so a half-written reply is not forgotten. The line updates as you type and goes back to the last message once the box is empty or the message is sent.
-
-### Fixed
 - Typing anywhere in an open conversation (after clicking a message or the empty thread) now goes into the message box, and opening a conversation puts the cursor there. Other fields, buttons, menus and dialogs keep their own keys.
 - Groups you have joined but where nobody has posted yet no longer go missing from the conversations list: the connector reports every group GOWA lists in `/user/my/groups` as a chat, instead of only the ones that already have a message row.
 - An incoming call card no longer stays on screen after the call is gone. GOWA v9.9.0 sends no end-of-call webhook (`call.offer` is the only call event it has), so the connector now ends the call it remembers after 45 seconds (WhatsApp's ring length), the card has the same limit of its own, and a `call.ended` from one account can no longer clear another account's ringing call. A reject GOWA refuses because the call already ended also drops the card.
@@ -44,20 +56,6 @@ Versions **0.0.1–0.0.9** reconstruct the development history from Cursor agent
 - A group's last-message preview shows the name of the person an @mention names (`@Sarah Chen`) instead of the raw `@<number>` token, falling back to the number only when nobody known matches.
 - The WhatsApp connector no longer silently drops the app's call requests (start, accept, reject, hangup) or GOWA's `call.offer` webhook. A reject now reaches the caller instead of vanishing.
 - The OpenRouter and Giphy API keys are no longer saved as plain text in `config.json` and `app.sqlite`. They now live in the OS keyring (0600 file fallback), `config.json` is owner-only, and existing keys are moved over and scrubbed on first start. Settings shows only the first and last three characters of a saved key, with a Remove button; paste a new key to replace it.
-
-### Changed
-- WhatsApp calls now run inside Shuttle: the call buttons keep their anchored menu, with **Call in Shuttle** beside **Open in WhatsApp**. The new item opens a small WhatsApp Web window for that account, which is created when you press it and destroyed when it closes, so idle memory is unchanged. Each WhatsApp account links WhatsApp Web once (scan the QR code the window shows) and stays signed in; the window then opens the contact's chat and presses the audio or video call button for you.
-- WhatsApp background upkeep is lighter: contacts, chat settings and groups reload every 5 minutes (was every minute) once an account has settled for 10 minutes, and the connector logs only when contacts or pinned chats actually change instead of on every reload. Linking and reconnecting still retry every minute.
-- Recording a voice note no longer splits the mic button in two. The mic becomes a pause button with a stop button beside it (send stays greyed out); after stop, only Send and a Delete button remain.
-
-### Added
-- Incoming WhatsApp calls ring in a notification-style card with **Reject** (which tells the caller through GOWA) and **Answer** (which opens the call window on that chat). Incoming group calls show the group.
-- The embedded WhatsApp Web call window gets the microphone and the camera, and only while it is on `web.whatsapp.com`. The app UI keeps the microphone and never gets the camera. macOS adds the camera usage description and entitlement; Windows needs no prompt.
-- A failed outgoing message (text or attachment, including voice notes) shows a rotating-arrow retry icon beside the red `!` (it spins while the retry is in flight). It sends the same bubble again instead of adding a second one.
-- Voice notes and audio show a WhatsApp-style waveform of the clip's levels in a fixed-width bubble, with a moving playhead, click-to-seek, and a speed button (1×, 1.5×, 2×, 3×, 4×). The speed you pick is remembered and applies to every clip, including after a restart.
-- Videos in a chat use a small built-in player (play, seek, time, mute, full screen). Full screen keeps the video playing; Esc or the button leaves it. Starting one clip pauses the one before.
-
-### Fixed
 - A voice note or other media with no caption no longer shows its own label ("🎵 Audio", "📷 Photo") as text under the player or picture, when a sync had saved that label as the message body.
 - Audio messages you send were hard to see: the play button, waveform, playhead and speed button were accent-coloured on the accent-coloured bubble. They are white on the accent now.
 - Dev builds ran a downloaded copy of the connector scripts instead of the ones in `connectors/`, so edits there never took effect. Debug builds now prefer the checkout's scripts.
@@ -68,6 +66,10 @@ Versions **0.0.1–0.0.9** reconstruct the development history from Cursor agent
 - Voice notes no longer end with "The recording was empty": the microphone now goes through the audio engine before it reaches the recorder, because recording the raw stream gave the Linux webview an empty file on a fresh microphone.
 - Received audio and video that sometimes would not play now always start: clips are read once and played from memory instead of streamed through the webview's file protocol (media CSP allows `blob:`). The same applies in the media viewer.
 - Drafts stay with their chat: opening a chat from a search hit no longer carries the previous chat's unsent text into it, and switching chats within a moment of typing no longer loses the draft you just left.
+- Selected text is visible again: the highlight was nearly the same colour as the background, and invisible inside outgoing (accent) bubbles.
+
+### Removed
+- Matrix connector removed for now (connector script, setup form, component entry, docs and site copy). Existing Matrix accounts are left untouched in the database but no longer have a connector.
 
 ## [0.8.0] - 2026-12-04
 
