@@ -5,7 +5,7 @@
     src: string;
     peaks: number[];
     durationMs: number;
-    ondiscard: () => void;
+    ondiscard?: () => void;
   }
 
   let { src, peaks, durationMs, ondiscard }: Props = $props();
@@ -109,6 +109,7 @@
 
   <span class="clip-clock">{formatClock(nowMs)} / {formatClock(duration)}</span>
 
+  {#if ondiscard}
   <button
     type="button"
     class="clip-trash"
@@ -118,6 +119,7 @@
   >
     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v5M14 11v5"/></svg>
   </button>
+  {/if}
 
   <audio
     bind:this={audioEl}

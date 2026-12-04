@@ -7,12 +7,8 @@ const RING_CAPACITY: usize = 120;
 const TIMING_CAPACITY: usize = 200;
 
 /// Operations whose latency is reported. Anything else is ignored.
-pub const TIMED_OPERATIONS: &[&str] = &[
-    "chat_list",
-    "chat_open",
-    "search_chats",
-    "search_messages",
-];
+pub const TIMED_OPERATIONS: &[&str] =
+    &["chat_list", "chat_open", "search_chats", "search_messages"];
 
 #[derive(Clone, Copy, Debug)]
 struct Sample {
@@ -89,6 +85,12 @@ impl PerformanceSampler {
         *self.last_emit.lock() = Instant::now();
     }
 
+    pub fn clear(&self) {
+        self.samples.lock().clear();
+        self.timings.lock().clear();
+        *self.last_emit.lock() = Instant::now();
+    }
+
     pub fn is_foreground(&self) -> bool {
         *self.foreground.lock()
     }
@@ -147,7 +149,9 @@ impl PerformanceSampler {
             sidecar_count: 0,
         };
         for pid in family {
-            let Some(process) = system.process(pid) else { continue };
+            let Some(process) = system.process(pid) else {
+                continue;
+            };
             if pid == own {
                 sample.cpu_percent = process.cpu_usage();
                 sample.memory_mb = mb(process.memory());
@@ -240,7 +244,10 @@ mod tests {
         let sampler = PerformanceSampler::new();
         sampler.record_sample();
         let first = sampler.samples.lock().back().copied().unwrap().1;
-        assert!(first.memory_mb > 1.0, "own RSS must be measured on every OS");
+        assert!(
+            first.memory_mb > 1.0,
+            "own RSS must be measured on every OS"
+        );
         sampler.record_timing("chat_open", Duration::from_millis(40));
         sampler.record_timing("chat_open", Duration::from_millis(900));
         sampler.record_timing("whatever_the_user_typed", Duration::from_millis(5));

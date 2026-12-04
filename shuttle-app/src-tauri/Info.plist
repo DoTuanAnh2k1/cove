@@ -6,6 +6,8 @@
        microphone capture request to the app process, and the OS prompt cannot appear without a
        usage description: without this key the process is killed the first time it asks. -->
   <key>NSMicrophoneUsageDescription</key>
-  <string>Shuttle uses the microphone to record voice notes.</string>
+  <string>Shuttle uses the microphone to record voice notes, and to carry your side of a WhatsApp call.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Shuttle uses the camera for your video in a WhatsApp video call.</string>
 </dict>
 </plist>

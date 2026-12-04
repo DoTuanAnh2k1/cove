@@ -38,10 +38,11 @@ Architecture: [overview.md](overview.md). History: [CHANGELOG.md](../CHANGELOG.m
 | 8. AI replies | OpenAI / Claude / OpenRouter, personality, delay, sanitization | planned |
 | 9. More networks | X, iMessage, SMS, Google Chat, LinkedIn, then others | partial (Matrix added; rest planned) |
 | 10. Calls | Audio first, then video — network-dependent | partial (protocol kept; UI is honest — no fake WebRTC) |
-| 11. Platforms | amd64 + arm64 desktop on Windows, Linux, macOS; Android later | partial (desktop CI + docs; Android future) |
+| 11. Platforms | amd64 + arm64 desktop on Windows, Linux, macOS; Android via [track 15](#15--headless-core-and-remote-clients) | partial (desktop CI + docs; Android future) |
 | 12. Telemetry | Opt-in PostHog, `.env` vs GitHub Environments | done (0.0.9–0.1.0) |
 | 13. Resource budget | Beat Ferdium by 50–70% RSS on a comparable multi-account idle load | partial (sleep + shared sidecars + `scripts/rss-sample.sh`; Shuttle numbers not yet measured) |
 | 14. Daily-driver chrome | Tray, quick switch, shortcuts, account sleep, search polish | partial (must-haves landed; FTS polish and later QoL remain) |
+| 15. Headless core + remote clients | Shuttle Core on a PC/VM/VPS; Android and other clients connect over tailcat with device keys and a user passphrase | planned (plan only, nothing built) |
 
 ---
 
@@ -408,6 +409,67 @@ Lightweight alone is not enough — Shuttle should feel like the obvious daily c
 
 ---
 
+## 15 — Headless core and remote clients
+
+**Planned. Nothing is built.** Android cannot run today's sidecars the way desktop does (no system Python or Java, only executables packaged in the APK can be run, background processes are killed). So the first Android app is a **thin client**; the connectors keep running on a machine the user owns. The same split lets other desktops and a browser tab act as clients.
+
+```
+Phone / laptop / tablet            Shuttle Core (PC, home server, VM or VPS)
+┌──────────────────────┐           ┌──────────────────────────────────────┐
+│ Svelte UI (Tauri)    │  tailcat  │ headless core: SQLite, secrets,      │
+│ Transport = WebSocket│◄─────────►│ routing, sleep, sidecars (GOWA,      │
+│ device key + passphrase│ tunnel  │ Python, TDLib, signal-cli …)         │
+└──────────────────────┘           │ listens on 127.0.0.1 only            │
+                                   └──────────────────────────────────────┘
+```
+
+### Why tailcat, and its sharp edge
+
+[tailcat](https://github.com/tailscale/tailcat) (BSD-3, Go, by Tailscale) is "netcat over Tailscale's data plane without its control plane": WireGuard-encrypted tunnels, NAT traversal, DERP relay fallback, no account, no root, no VPN adapter. The core runs `tailcat serve <port>` and a client runs `tailcat forward <addr> <port>` to get a local port.
+
+**By default the tailcat address is a bearer secret.** It embeds the server's WireGuard public key and a pre-shared key, so anyone who has the address can connect. A saved (stable) key keeps that address valid forever for everyone it was ever shared with. tailcat's own answer is `serve --allow <client node key>`, which limits the tunnel to listed client keys. Shuttle must not rely on keeping the address private. It layers three checks:
+
+1. **Tunnel: device keys.** Each client generates its own tailcat keypair (`genkey --client`). The core runs `serve --allow` with the enrolled client keys only. An address leak alone gets nobody in.
+2. **Application: user passphrase.** The user sets a passphrase when creating the core. Clients prove they know it with a password-authenticated key exchange (OPAQUE or SPAKE2+, never sending the passphrase). The core stores only a verifier, rate-limits and locks out guesses, then issues a per-device token that can be revoked. Argon2id of the passphrase also wraps the core's secret store on headless machines, so a copied disk is useless.
+3. **Pairing: approval at the core.** A new device cannot enrol with the address and passphrase alone. The core shows its fingerprint and a short code, and the user approves it in the core's UI or CLI.
+
+"Clients fetch the passphrase" is read here as "the client keeps it": it is typed once, stored in the client's keystore (Android Keystore, OS keyring), and used in the exchange. The core never hands it out.
+
+### Core and transport rules
+
+- The core binds **loopback only**. tailcat is the only way in. No `--bind 0.0.0.0`, no public port, no relay run by Shuttle.
+- The wire format is the existing command and event set behind `src/lib/api.ts`, carried over a WebSocket (JSON-RPC style). A `Transport` interface sits in front of `invoke` and `listen`, with a Tauri implementation and a remote one. A tailcat-free implementation (plain WireGuard/Tailscale, or mTLS) must stay possible so tailcat is a replaceable carrier.
+- Media files stay on the core and are fetched over the same tunnel with the device token. Replaces `convertFileSrc` for remote mode.
+- The core is a feature-gated build of the existing crate with no tray, webview, `notify-rust`, `clipboard-rs`, updater or WebKit code. Those parts are `#[cfg(desktop)]`. Desktop with a window stays the default.
+- Packaging: systemd unit, launchd plist, Windows service and a Docker image. `shuttle-core init` sets the passphrase and prints the pairing QR.
+- Account logins that need the user (WhatsApp QR link, Telegram code) already arrive as events, so they show up in whichever client is open.
+- tailcat is a Go process or library. It ships as a separate binary (fetched like GOWA with pinned checksums), so it never links into the Rust binary.
+
+### Phases
+
+| Phase | Work | Proves |
+| --- | --- | --- |
+| 15.0 Spikes | tailcat on Android (binary in `jniLibs` or `gomobile`), `--allow` with a saved key, restart address stability, throughput and latency when forced through DERP, tailcat API stability | Carrier is viable. Decide go/no-go and the fallback carrier |
+| 15.1 Transport | `Transport` interface, WebSocket server in a new `remote.rs`, command dispatch table, event fan-out | Desktop UI works against a core in another process |
+| 15.2 Headless core | Feature-gated binary, services, `init` CLI, passphrase-wrapped secret store | Core runs on a VM with no desktop session |
+| 15.3 Auth | Device enrolment, PAKE, tokens, revocation list, lockout, audit log of connections | Leaked address or stolen token is not enough |
+| 15.4 Desktop thin client | "Connect to a core" mode in settings | Reuses the full UI on a second PC |
+| 15.5 Android client | `tauri android init`, `cfg(desktop)` gates, 360 px layout, Keystore, QR pairing | First milestone: list WhatsApp chats, send, receive live, 24 h idle battery |
+| 15.6 Push | UnifiedPush to a self-hosted ntfy, so the phone holds no socket while idle | Notifications without FCM |
+| 15.7 Standalone Android (optional) | GOWA as `libgowa.so` plus bundled CPython and TDLib in a foreground service, for WhatsApp and Telegram only | Phone works with no core. Signal, Messenger and Instagram stay remote-only |
+
+### Risks and open questions
+
+- **tailcat maturity.** It is new, absent from Android and iOS install targets, and the default relays are free and rate-limited. Pin a version, consider running our own DERP, and keep the carrier swappable. 15.0 decides.
+- **WhatsApp ban risk.** Prefer a home machine over a datacenter IP. The phone with the primary WhatsApp must come online at least every 14 days.
+- **Core is high-value.** It holds every account's session, so no unauthenticated endpoint, no passphrase in logs, constant-time checks, and signed releases.
+- **Concurrent clients.** Read state, drafts and sleep must have one owner (the core). Two clients see the same data, last writer wins.
+- **Play Store.** Unofficial WhatsApp, Instagram and Messenger clients get removed. Ship an APK and F-Droid, treat Play as optional. Foreground services are capped on Android 15, which matters for 15.7 only.
+- **Licensing.** tailcat is BSD-3 and runs as a separate process. `opaque-ke` and `argon2` are MIT/Apache and fit the commercial license. libsignal is AGPL and cannot be linked, so Signal stays a remote sidecar.
+- **Not decided:** account-level encryption of the message DB at rest (still in [Explicitly later or no](#explicitly-later-or-no)), and whether a browser client is worth the extra pairing path.
+
+---
+
 ## Suggested build order
 
 ```
@@ -421,6 +483,8 @@ Lightweight alone is not enough — Shuttle should feel like the obvious daily c
 9           Extra connectors (ongoing; do not inflate idle RSS)
         ↓
 10          Calls (only where a sidecar actually can)
+        ↓
+15          Headless core + remote clients (start with spike 15.0; Android client at 15.5)
 ```
 
 Tracks 6 and 9 can proceed in parallel once sleep keeps idle cost honest. Track 10 waits on real backend support. **Do not add webview-based “extra services” to chase Ferdium’s service count** — that would blow track 13.

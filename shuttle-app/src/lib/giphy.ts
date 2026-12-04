@@ -1,5 +1,6 @@
 import { GiphyFetch } from '@giphy/js-fetch-api';
 import type { IGif } from '@giphy/js-types';
+import { getGiphyKey } from '$lib/api';
 
 export interface GiphyItem {
   id: string;
@@ -17,6 +18,11 @@ let userKey = '';
 /** The key from Settings wins; the build-time key is only a fallback for local development. */
 export function setGiphyKey(key: string | null | undefined) {
   userKey = (key ?? '').trim();
+}
+
+/** Settings only carries a masked hint, so fetch the real key from Rust when one is saved. */
+export async function syncGiphyKey(hasKey: boolean): Promise<void> {
+  setGiphyKey(hasKey ? await getGiphyKey().catch(() => '') : '');
 }
 
 function gf(): GiphyFetch | null {

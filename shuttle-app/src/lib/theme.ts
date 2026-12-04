@@ -1,5 +1,5 @@
 import { setDatetimeFormat } from '$lib/dateFormatPref.svelte';
-import { setGiphyKey } from '$lib/giphy';
+import { syncGiphyKey } from '$lib/giphy';
 import * as SunCalc from 'suncalc';
 import type { AppConfig } from './types';
 import {
@@ -78,7 +78,7 @@ function themeFromConfig(cfg: AppConfig): TweakcnTheme | null {
 /** Apply appearance config to the document (sync; expects tweakcn CSS to already be cached). */
 export function applyAppConfig(cfg: AppConfig): void {
   setDatetimeFormat(cfg.appearance.datetime_format);
-  setGiphyKey(cfg.integrations?.giphy_api_key);
+  void syncGiphyKey(!!cfg.integrations?.giphy_key_hint);
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
   currentConfig = cfg;

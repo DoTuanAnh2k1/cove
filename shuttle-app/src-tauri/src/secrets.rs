@@ -78,7 +78,16 @@ pub fn load(data_dir: &Path, account_id: &str) -> Value {
 
 pub fn save(data_dir: &Path, account_id: &str, credentials: &Value) -> Result<(), String> {
     let merged = persistable(&merge(load(data_dir, account_id), credentials));
-    let raw = serde_json::to_string(&merged).map_err(|e| e.to_string())?;
+    store(data_dir, account_id, &merged)
+}
+
+/// Like [`save`] but without merging, so an empty value removes that entry.
+pub fn replace(data_dir: &Path, account_id: &str, credentials: &Value) -> Result<(), String> {
+    store(data_dir, account_id, &persistable(credentials))
+}
+
+fn store(data_dir: &Path, account_id: &str, merged: &Value) -> Result<(), String> {
+    let raw = serde_json::to_string(merged).map_err(|e| e.to_string())?;
     match keyring::Entry::new(SERVICE, account_id) {
         Ok(entry) => match entry.set_password(&raw) {
             Ok(()) => {

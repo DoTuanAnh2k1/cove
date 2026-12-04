@@ -14,13 +14,19 @@ Point Shuttle at an already-running instance with `SHUTTLE_GOWA_URL` (still must
 
 ### Pinned version
 
-`fetch.sh` does not follow GitHub's "latest" release. It fetches the exact tag in `GOWA_PINNED_VERSION` (currently `v9.9.0`), so every build gets the same GOWA. Use `./connectors/gowa/fetch.sh --print-version` to see the tag it will fetch.
+`fetch.sh` does not follow GitHub's "latest" release. It fetches the exact tag in `GOWA_PINNED_VERSION` (currently `v9.12.0`), so every build gets the same GOWA. Use `./connectors/gowa/fetch.sh --print-version` to see the tag it will fetch.
 
-The release assets are the archives for `linux_amd64`, `linux_arm64`, `linux_armv7`, `darwin_amd64`, `darwin_arm64`, `windows_amd64` and `windows_arm64`. `v9.9.0` has no `windows_arm64` asset, so `fetch.sh` fails on Windows ARM and `scripts/publish-components.sh` skips GOWA there with a warning.
+The release assets are the archives for `linux_amd64`, `linux_arm64`, `linux_armv7`, `darwin_amd64`, `darwin_arm64`, `windows_amd64` and `windows_arm64`. `v9.12.0` has no `windows_arm64` asset, so the stock download fails on Windows ARM. The patched source build below does not need one.
+
+### Shuttle patch (live media previews)
+
+Upstream webhooks leave out the small JPEG preview WhatsApp embeds in image, video, video note and document messages. [`patches/0001-webhook-media-thumbnail.patch`](patches/0001-webhook-media-thumbnail.patch) adds it as a base64 `thumbnail` field on the webhook payload (plus a unit test). The connector stores it and the app shows it blurred before the media is downloaded.
+
+`fetch.sh` builds the pinned commit with the patches through [`build.sh`](build.sh) when `go`, `git` and a C compiler are on `PATH` (the same CGO build upstream releases use). `GOWA_PINNED_COMMIT` guards against a moved tag. If the build cannot run, `fetch.sh` falls back to the stock release below and warns: WhatsApp still works, but live media shows no preview. `SHUTTLE_GOWA_UPSTREAM=1` forces the stock download. The publish workflow installs Go for this. When moving the pin, rebase the patch on the new tag and update `GOWA_PINNED_COMMIT` with `git rev-parse` of the tag.
 
 ### Checksum verification
 
-Each pinned archive's SHA-256 is listed in [`checksums.txt`](checksums.txt) (`sha256sum` format). After download, `fetch.sh` hashes the archive and compares it with the entry for that archive's file name. Outcomes:
+Each pinned archive's SHA-256 (used for the stock download fallback) is listed in [`checksums.txt`](checksums.txt) (`sha256sum` format). After download, `fetch.sh` hashes the archive and compares it with the entry for that archive's file name. Outcomes:
 
 - **Match:** the archive is extracted and installed.
 - **Mismatch:** the archive is deleted, nothing is installed, and the script exits with code `3`. `scripts/publish-components.sh` stops on exit code `3`, so a bad binary is never packaged. Any other failure (unsupported platform, no network) is skipped with a warning, as before.

@@ -86,6 +86,13 @@ function mentionName(
   return phone ? { label: formatPhone(phone), self: false } : null;
 }
 
+/** WhatsApp writes a mention with a leading `@`; a resolved name never doubles it. */
+function atLabel(label: string): string {
+  const text = label.trim();
+  if (!text) return '@';
+  return text.startsWith('@') ? text : `@${text}`;
+}
+
 /** Split message text into plain text and resolved mentions; unchanged text otherwise. */
 export function mentionSegments(msg: Message, text: string, resolver: MentionResolver): TextSegment[] {
   if (!text.includes('@')) return [{ text }];
@@ -99,7 +106,7 @@ export function mentionSegments(msg: Message, text: string, resolver: MentionRes
     const resolved = mentionName(m[2], facts.get(m[2]), resolver);
     if (!resolved) continue;
     if (start > last) out.push({ text: text.slice(last, start) });
-    out.push({ mention: resolved.label, self: resolved.self });
+    out.push({ mention: atLabel(resolved.label), self: resolved.self });
     last = start + 1 + m[2].length;
   }
   if (last === 0) return [{ text }];

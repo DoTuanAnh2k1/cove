@@ -1,9 +1,9 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
   import DateTimePopover from '$lib/components/DateTimePopover.svelte';
   import { nextMinute, toLocalDateTime } from '$lib/localDateTime';
-  import { avatarColor, conversationAvatar, downloadMessageMedia, downloadMessageMediaAndWait, fetchContactProfile, getInitials, listContacts, openExternal, readMessageMedia, searchMessages, startConversation } from '$lib/api';
+  import { avatarColor, conversationAvatar, downloadMessageMedia, downloadMessageMediaAndWait, fetchContactProfile, getInitials, listContacts, openExternal, openWhatsAppCall, readMessageMedia, searchMessages, startConversation } from '$lib/api';
   import { mediaNameOwner, saveMessageMediaFile, shouldAutoDownload } from '$lib/mediaSave';
   import NetworkIcon from '$lib/components/NetworkIcon.svelte';
   import EmojiPickerPop from '$lib/components/EmojiPickerPop.svelte';
@@ -44,7 +44,7 @@
     type MentionCandidate,
   } from '$lib/mentions';
   import { whatsappBlocks } from '$lib/whatsappMarkup';
-  import { whatsappCallFallback } from '$lib/whatsappLinks';
+  import { whatsappCallFallback, phoneDigitsFromRemoteId } from '$lib/whatsappLinks';
   import { SELECTION_ACTIONS, isEdited, isRevoked, type SelectionAction, type TranslationView } from '$lib/messageActions';
   import { bodySegments } from '$lib/structuredText';
   import MessageQuote from '$lib/components/MessageQuote.svelte';
@@ -52,7 +52,7 @@
   import { wrapSelection } from '$lib/richText';
   import { composeLocked } from '$lib/composeLock';
   import { senderHue, senderKey, senderLabel } from '$lib/senderIdentity';
-  import { CONNECTOR_COLORS, type Account, type AttachmentKind, type AttachmentPayload, type Contact, type Conversation, type Message, type ReactionGroup, type SearchMessageHit } from '$lib/types';
+  import { CONNECTOR_COLORS, type Account, type AttachmentKind, type AttachmentPayload, type Contact, type Conversation, type Message, type SearchMessageHit } from '$lib/types';
   import {
     classifyFile,
     removeAttachment,
@@ -63,6 +63,8 @@
     formatClock,
     peaksFromChannelData,
     recorderControls,
+    encodeWav,
+    VOICE_RATE,
     recorderNext,
     recordErrorMessage,
     type RecorderAction,
@@ -70,6 +72,8 @@
   } from '$lib/recorder';
   import PendingAttachments from '$lib/components/PendingAttachments.svelte';
   import VoiceClip from '$lib/components/VoiceClip.svelte';
+  import AudioMessage from '$lib/components/AudioMessage.svelte';
+  import VideoMessage from '$lib/components/VideoMessage.svelte';
 
   /** The take the player is showing, once stop produced audio to send. */
   interface RecordedTake {
@@ -91,6 +95,8 @@
     /** `text` is the draft with picked @names written as the @<number> tokens the network reads. */
     onsend: (text?: string) => void;
     onsendattachment?: (payload: AttachmentPayload) => void | Promise<void>;
+    /** Send a failed outgoing message again. */
+    onretry?: (message: Message) => void | Promise<void>;
     onsendlater?: (sendAt: string) => void;
     /** The message the next send answers (shown in a bar above the input). */
     replyingTo?: Message | null;
@@ -118,6 +124,7 @@
     translations?: Record<string, TranslationView>;
     ondismisstranslation?: (messageId: string) => void;
     /** A chat was opened or created from a shared contact card. */
+    onviewsender?: (message: Message, anchor: HTMLButtonElement) => void;
     onstartchat?: (conv: Conversation) => void;
     /** An action of the selection bar, with the selected messages in chat order. */
     onselectionaction?: (action: SelectionAction, msgs: Message[]) => void;
@@ -132,6 +139,7 @@
     ondraft,
     onsend,
     onsendattachment,
+    onretry,
     onsendlater,
     replyingTo = null,
     oncancelreply,
@@ -153,6 +161,7 @@
     channelColor,
     translations = {},
     ondismisstranslation,
+    onviewsender,
     onstartchat,
     onselectionaction,
   }: Props = $props();
@@ -307,8 +316,9 @@
   );
   /**
    * How the contact bar's call buttons act. A connector that advertises `calls:` places the call
-   * itself; WhatsApp cannot (GOWA v9.9.0 has no call route), so its buttons open WhatsApp on the
-   * chat instead, where the phone or the desktop app starts the call.
+   * itself; WhatsApp has no outbound call route (GOWA v9.9.0 carries messages, not call media),
+   * so its buttons offer a call in the embedded WhatsApp Web window, with WhatsApp's own apps
+   * as the fallback.
    */
   const callTarget = $derived.by(() => {
     if (conversation?.conversation_type !== 'direct') return null;
@@ -350,6 +360,19 @@
     const url = callFallback?.url;
     callMenu = null;
     if (url) void openExternal(url);
+  }
+
+  /**
+   * The call runs in WhatsApp's web client, in a window Shuttle creates for it. No number means
+   * no window: the menu says so instead.
+   */
+  function callInShuttle() {
+    const mode = callMenu;
+    const digits = phoneDigitsFromRemoteId(conversation?.remote_id);
+    const accountId = conversation?.account_id;
+    callMenu = null;
+    if (!mode || !digits || !accountId) return;
+    void openWhatsAppCall(accountId, digits, mode).catch((e) => console.error(e));
   }
   function handleKeydown(e: KeyboardEvent) {
     if (mentionOpen) {
@@ -404,6 +427,19 @@
     for (const m of messages) loadQuoteThumb(m.reply?.thumbnail_path);
   });
 
+  export function focusComposer() {
+    composerEl?.focus();
+  }
+
+  // React to a chat switch or a newly mounted composer, independent of row refreshes.
+  const composerConversationId = $derived(conversation?.id);
+  $effect(() => {
+    if (!composerConversationId || !composerEl) return;
+    untrack(() => {
+      if (!document.activeElement?.matches('[data-inbox-search]')) focusComposer();
+    });
+  });
+
   $effect(() => {
     if (!replyingTo) return;
     loadQuoteThumb(quoteThumbPath(replyingTo));
@@ -455,6 +491,19 @@
   const mediaTimeouts = new Map<string, ReturnType<typeof setTimeout>>();
   // Audio the user pressed play on while it was not downloaded: play it once it arrives.
   const playWhenReady = new Set<string>();
+  /** Failed sends being retried right now: their retry icon spins until the answer is in. */
+  let retrying = $state<Set<string>>(new Set());
+
+  async function retrySend(message: Message) {
+    if (!onretry || retrying.has(message.id)) return;
+    retrying = toggleIn(retrying, message.id, true);
+    try {
+      await onretry(message);
+    } finally {
+      retrying = toggleIn(retrying, message.id, false);
+    }
+  }
+
   let videoErrors = $state<Set<string>>(new Set());
   let mediaTimedOut = $state<Set<string>>(new Set());
   /** Downloads in flight (started by the user or automatically). */
@@ -487,10 +536,6 @@
 
   function mediaUnavailable(msg: Message): boolean {
     return mediaFailed(msg) || mediaTimedOut.has(msg.id);
-  }
-
-  function playOnReady(node: HTMLMediaElement, id: string) {
-    if (playWhenReady.delete(id)) void node.play().catch(() => {});
   }
 
   function mediaUrlFor(msg: Message): string | null {
@@ -554,6 +599,7 @@
   }
 
   function onMessagesScroll() {
+    reactionPopover = null;
     const el = messagesEl;
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -789,7 +835,7 @@
         requestedMedia.delete(msg.id);
       }
       const thumb = mediaThumbPathFromMessage(msg);
-      if (!path && thumb && !untrack(() => thumbUrls[msg.id]) && !readsInFlight.has(`t:${msg.id}:${thumb}`)) {
+      if ((!path || kind === 'document') && thumb && !untrack(() => thumbUrls[msg.id]) && !readsInFlight.has(`t:${msg.id}:${thumb}`)) {
         const key = `t:${msg.id}:${thumb}`;
         readsInFlight.add(key);
         void resolveThumbUrl(thumb)
@@ -866,16 +912,56 @@
     return 'last';
   }
 
-  /** One pill per message: the emojis used (most used first) and the total when above 1. */
-  function reactionPill(groups: ReactionGroup[]): { emojis: string; total: number; title: string; mine: boolean } {
-    const total = groups.reduce((n, g) => n + g.count, 0);
-    return {
-      emojis: groups.slice(0, 3).map((g) => g.emoji).join(''),
-      total,
-      title: groups.map((g) => `${g.emoji} ${g.names.join(', ')}`).join('\n'),
-      mine: groups.some((g) => g.mine),
+  let reactionPopover = $state<{
+    messageId: string;
+    emoji: string;
+    anchor: HTMLButtonElement;
+    left: number;
+    edge: number;
+    above: boolean;
+    height: number;
+  } | null>(null);
+  let reactionPanel = $state<HTMLDivElement>();
+  const openReaction = $derived(messages.find((m) => m.id === reactionPopover?.messageId)
+    ?.reactions?.find((g) => g.emoji === reactionPopover?.emoji));
+
+  function toggleReactionPeople(event: MouseEvent & { currentTarget: HTMLButtonElement }, msg: Message, emoji: string) {
+    event.stopPropagation();
+    const anchor = event.currentTarget;
+    if (reactionPopover?.anchor === anchor) {
+      reactionPopover = null;
+      return;
+    }
+    const rect = anchor.getBoundingClientRect();
+    const belowSpace = window.innerHeight - rect.bottom - 12;
+    const aboveSpace = rect.top - 12;
+    const above = belowSpace < 200 && aboveSpace > belowSpace;
+    reactionPopover = {
+      messageId: msg.id,
+      emoji,
+      anchor,
+      left: Math.max(8, Math.min(rect.left, window.innerWidth - 208)),
+      edge: above ? window.innerHeight - rect.top + 4 : rect.bottom + 4,
+      above,
+      height: Math.min(240, above ? aboveSpace : belowSpace),
     };
+    void tick().then(() => reactionPanel?.focus({ preventScroll: true }));
   }
+
+  $effect(() => {
+    if (!reactionPopover) return;
+    if (!openReaction || !composerConversationId) {
+      reactionPopover = null;
+      return;
+    }
+    function dismiss(event: PointerEvent) {
+      if (!(event.target instanceof Node)) return;
+      if (reactionPanel?.contains(event.target) || reactionPopover?.anchor.contains(event.target)) return;
+      reactionPopover = null;
+    }
+    window.addEventListener('pointerdown', dismiss);
+    return () => window.removeEventListener('pointerdown', dismiss);
+  });
 
   function applyMark(mark: 'bold' | 'italic' | 'strike' | 'code') {
     if (!composerEl) return;
@@ -1283,14 +1369,23 @@
     recSet('fail');
   }
 
-  /** A moving level for the meter. It is cosmetic, so a missing AudioContext keeps recording. */
-  function watchLevel(stream: MediaStream) {
+  /**
+   * Mic -> AudioContext -> meter and an encoder feed. Recording the raw microphone stream with
+   * MediaRecorder gives WebKitGTK an empty take on a fresh stream (0 bytes, or a bare header),
+   * which showed up as "The recording was empty". Feeding the recorder from the context's own
+   * destination stream delivers data every time. Returns the stream to record.
+   */
+  function routeMicrophone(stream: MediaStream): MediaStream {
     try {
       const context = new AudioContext();
       recAudio = context;
+      void context.resume().catch(() => {});
+      const source = context.createMediaStreamSource(stream);
+      const destination = context.createMediaStreamDestination();
+      source.connect(destination);
       const analyser = context.createAnalyser();
       analyser.fftSize = 512;
-      context.createMediaStreamSource(stream).connect(analyser);
+      source.connect(analyser);
       const samples = new Uint8Array(analyser.fftSize);
       const tick = () => {
         analyser.getByteTimeDomainData(samples);
@@ -1300,9 +1395,19 @@
         recMeter = requestAnimationFrame(tick);
       };
       recMeter = requestAnimationFrame(tick);
+      return destination.stream;
     } catch {
       rec.level = 0;
+      return stream;
     }
+  }
+
+  /** Opus in WebM when the webview can make it; the browser default otherwise. */
+  function recorderOptions(): MediaRecorderOptions {
+    for (const mimeType of ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus']) {
+      if (MediaRecorder.isTypeSupported(mimeType)) return { mimeType };
+    }
+    return {};
   }
 
   async function startRecording() {
@@ -1320,15 +1425,19 @@
       failRecording(recordErrorMessage(error));
       return;
     }
-    let recorder: MediaRecorder;
-    try {
-      recorder = new MediaRecorder(stream);
-    } catch (error) {
+    // Discarded while the permission prompt was open: nothing is recording any more.
+    if (rec.state !== 'recording') {
       stream.getTracks().forEach((track) => track.stop());
-      failRecording(recordErrorMessage(error));
       return;
     }
     recStream = stream;
+    let recorder: MediaRecorder;
+    try {
+      recorder = new MediaRecorder(routeMicrophone(stream), recorderOptions());
+    } catch (error) {
+      failRecording(recordErrorMessage(error));
+      return;
+    }
     recRecorder = recorder;
     recChunks = [];
     recorder.ondataavailable = (event) => {
@@ -1344,7 +1453,6 @@
     recClock = setInterval(() => {
       if (rec.state === 'recording') rec.elapsedMs = Date.now() - recStartedAt - recPausedTotal;
     }, 200);
-    watchLevel(stream);
     queueMicrotask(() => recPauseEl?.focus());
   }
 
@@ -1371,6 +1479,8 @@
 
   /** Reads the take once it is closed, then shows the player in place of the text input. */
   async function finishRecording(mime: string) {
+    // The last slice can land just after `stop` in some webviews.
+    await new Promise((resolve) => setTimeout(resolve, 120));
     const chunks = recChunks;
     const durationMs = rec.elapsedMs;
     releaseRecorder();
@@ -1421,18 +1531,65 @@
     recSet('discard');
   }
 
+  /** The take as 16 kHz mono WAV: the gateway rejects WebM and converts WAV to a voice note. */
+  async function clipAsWav(clip: NonNullable<typeof rec.clip>): Promise<File> {
+    const context = new AudioContext();
+    try {
+      const decoded = await context.decodeAudioData(await clip.blob.arrayBuffer());
+      const frames = Math.max(1, Math.ceil(decoded.duration * VOICE_RATE));
+      const offline = new OfflineAudioContext(1, frames, VOICE_RATE);
+      const source = offline.createBufferSource();
+      source.buffer = decoded;
+      source.connect(offline.destination);
+      source.start();
+      const mixed = await offline.startRendering();
+      const wav = encodeWav(mixed.getChannelData(0));
+      return new File([wav], 'voice.wav', { type: 'audio/wav' });
+    } finally {
+      void context.close().catch(() => {});
+    }
+  }
+
   async function sendClip() {
     const clip = rec.clip;
     if (!clip || !onsendattachment) return;
-    const file = new File([clip.blob], clip.filename, { type: clip.mime });
+    let file: File;
+    try {
+      file = await clipAsWav(clip);
+    } catch {
+      file = new File([clip.blob], clip.filename, { type: clip.mime });
+    }
     discardRecording();
     const data_base64 = await fileToBase64(file);
     await onsendattachment({ kind: 'ptt', filename: file.name, mime: file.type, data_base64 });
   }
 
   /** Escape drops a recording, wherever the focus sits. */
+  /** Typing anywhere in an open conversation lands in the composer, so a click on a message or
+   *  the empty thread never leaves the person typing into nothing. Fields, buttons, open
+   *  dialogs and shortcuts keep their own keys. */
+  function typeIntoComposer(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing || !composerEl) return;
+    if (event.ctrlKey || event.metaKey || event.altKey || event.key.length !== 1) return;
+    const active = document.activeElement;
+    if (active === composerEl) return;
+    if (active instanceof HTMLElement) {
+      const tag = active.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON' || tag === 'A') return;
+      if (active.isContentEditable || active.closest('[role="dialog"], [role="menu"], [aria-modal="true"], .reaction-people')) return;
+    }
+    if (document.querySelector('[role="dialog"], [aria-modal="true"]')) return;
+    composerEl.focus();
+  }
+
   function composerEscape(event: KeyboardEvent) {
+    typeIntoComposer(event);
     if (event.key !== 'Escape') return;
+    if (reactionPopover) {
+      reactionPopover.anchor.focus();
+      reactionPopover = null;
+      return;
+    }
     if (callMenu) {
       callMenu = null;
       return;
@@ -1465,7 +1622,7 @@
   {/if}
 {/snippet}
 
-<svelte:window onkeydown={composerEscape} ondragover={onWindowDragOver} ondrop={onWindowDrop} />
+<svelte:window onresize={() => (reactionPopover = null)} onkeydown={composerEscape} ondragover={onWindowDragOver} ondrop={onWindowDrop} />
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
@@ -1529,8 +1686,11 @@
           <div class="call-pop" role="dialog" aria-label="{callMenu === 'video' ? 'Video' : 'Audio'} call">
             <p>{callFallback.message}</p>
             <div class="call-pop-actions">
+              <button type="button" class="call-pop-primary" onclick={callInShuttle} disabled={!callFallback.url}>
+                Call in Shuttle
+              </button>
               {#if callFallback.url}
-                <button type="button" class="call-pop-primary" onclick={openCallInWhatsApp}>Open in WhatsApp</button>
+                <button type="button" onclick={openCallInWhatsApp}>Open in WhatsApp</button>
               {/if}
               <button type="button" onclick={() => (callMenu = null)}>Close</button>
             </div>
@@ -1586,7 +1746,7 @@
             <li>
               <button type="button" onclick={() => onjumptomessage?.(hit.message.id)}>
                 <span class="hit-sender">{hit.message.direction === 'outbound' ? 'You' : (hit.message.sender_name ?? '')}</span>
-                <span class="hit-body">{hit.message.body || '\ud83d\udcce Media'}</span>
+                <span class="hit-body">{(hit.matched_filename ?? hit.message.body) || '📎 Media'}</span>
                 <span class="hit-time">{formatMsgTime(hit.message.timestamp)}</span>
               </button>
             </li>
@@ -1613,6 +1773,19 @@
             {:else if m.status === 'read' || m.status === 'delivered'}✓✓
             {:else}✓{/if}
           </span>
+          {#if m.status === 'failed' && onretry}
+            <button
+              type="button"
+              class="retry-send"
+              class:spinning={retrying.has(m.id)}
+              disabled={retrying.has(m.id)}
+              onclick={() => void retrySend(m)}
+              aria-label="Retry sending"
+              title="Send it again"
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 4v5h-5"/></svg>
+            </button>
+          {/if}
         {/if}
       </span>
     {/snippet}
@@ -1692,7 +1865,6 @@
           class:group-middle={pos === 'middle'}
           class:group-last={pos === 'last'}
           class:search-hit={searchHit}
-          class:has-reactions={!revoked && !!msg.reactions?.length}
           class:sticker-row={kind === 'sticker' && !caption && !msg.reply}
           oncontextmenu={(e) => {
             e.preventDefault();
@@ -1712,7 +1884,18 @@
             {#if showsSender || forwarded}
               <div class="bubble-top" class:forward-only={!showsSender}>
                 {#if showsSender}
+                  {#if onviewsender && msg.sender_id && msg.sender_id !== conversation.remote_id && !/@(g\.us|newsletter|broadcast)$/i.test(msg.sender_id)}
+                    <button
+                      class="sender sender-button"
+                      type="button"
+                      style="--sender-h: {senderHue(senderKey(msg))}"
+                      aria-label={`View profile of ${senderLabel(msg)}`}
+                      aria-haspopup="dialog"
+                      onclick={(event) => onviewsender?.(msg, event.currentTarget)}
+                    >{senderLabel(msg)}</button>
+                  {:else}
                   <span class="sender" style="--sender-h: {senderHue(senderKey(msg))}">{senderLabel(msg)}</span>
+                  {/if}
                 {/if}
                 {#if forwarded}
                   <span class="forwarded">
@@ -1745,11 +1928,12 @@
                   <img class="msg-media" class:sticker={kind === 'sticker'} src={media} alt={caption || mediaIconLabel(kind)} />
                 </button>
               {:else if media}
-                <div class="video-wrap">
-                  <!-- svelte-ignore a11y_media_has_caption -->
-                  <video class="msg-media" src={media} controls playsinline preload="metadata" use:playOnReady={msg.id} onerror={() => (videoErrors = toggleIn(videoErrors, msg.id, true))}></video>
-                  <button type="button" class="video-expand" onclick={() => openLightboxForMessage(msg)} aria-label="Expand video">⛶</button>
-                </div>
+                <VideoMessage
+                  src={media}
+                  autoplay={playWhenReady.has(msg.id)}
+                  onstarted={() => playWhenReady.delete(msg.id)}
+                  onfail={() => (videoErrors = toggleIn(videoErrors, msg.id, true))}
+                />
                 {#if videoErrors.has(msg.id)}
                   <p class="hint">
                     This video can't be played here.
@@ -1787,7 +1971,7 @@
               {/if}
             {:else if kind === 'audio'}
               {#if media}
-                <audio class="msg-audio" src={media} controls use:playOnReady={msg.id}></audio>
+                <AudioMessage src={media} autoplay={playWhenReady.has(msg.id)} onstarted={() => playWhenReady.delete(msg.id)} />
               {:else}
                 {@const state = mediaUnavailable(msg) ? 'failed' : downloading.has(msg.id) ? 'downloading' : 'idle'}
                 {@const size = formatFileSize(mediaSizeFromMessage(msg))}
@@ -1806,9 +1990,9 @@
               {@const state = media ? 'ready' : mediaUnavailable(msg) ? 'failed' : downloading.has(msg.id) ? 'downloading' : 'idle'}
               {@const size = formatFileSize(mediaSizeFromMessage(msg))}
               {@const thumb = thumbUrls[msg.id]}
-              <div class="doc-card" class:failed={state === 'failed'}>
-                {#if thumb && !media}
-                  <img class="doc-thumb" src={thumb} alt="" draggable="false" />
+              <div class="doc-card" class:failed={state === 'failed'} class:with-preview={!!thumb}>
+                {#if thumb}
+                  <img class="doc-preview" src={thumb} alt="" draggable="false" loading="lazy" decoding="async" />
                 {:else}
                   <span class="doc-icon" aria-hidden="true">📎</span>
                 {/if}
@@ -1868,16 +2052,46 @@
               {@render msgFooter(msg)}
             {/if}
             {#if !revoked && msg.reactions?.length}
-              {@const pill = reactionPill(msg.reactions)}
-              <span class="reactions" class:mine={pill.mine} title={pill.title} aria-label="Reactions: {pill.title.split('\n').join('; ')}">
-                <span class="reaction-emojis">{pill.emojis}</span>{#if pill.total > 1}<span class="reaction-count">{pill.total}</span>{/if}
-              </span>
+              <div class="reactions">
+                {#each msg.reactions as group (group.emoji)}
+                  <button
+                    type="button"
+                    class="reaction-pill"
+                    class:mine={group.mine}
+                    aria-label={`Show ${group.count} ${group.emoji} reactions`}
+                    aria-expanded={!!openReaction && reactionPopover?.messageId === msg.id && reactionPopover.emoji === group.emoji}
+                    onclick={(event) => toggleReactionPeople(event, msg, group.emoji)}
+                  >
+                    <span>{group.emoji}</span><span class="reaction-count">{group.count}</span>
+                  </button>
+                {/each}
+              </div>
             {/if}
           </div>
         </div>
         {/if}
       {/each}
     </div>
+
+    {#if reactionPopover && openReaction}
+      <div
+        bind:this={reactionPanel}
+        class="reaction-people"
+        tabindex="-1"
+        role="region"
+        aria-label={`People who reacted with ${openReaction.emoji}`}
+        style:left={`${reactionPopover.left}px`}
+        style:top={reactionPopover.above ? undefined : `${reactionPopover.edge}px`}
+        style:bottom={reactionPopover.above ? `${reactionPopover.edge}px` : undefined}
+        style:max-height={`${reactionPopover.height}px`}
+      >
+        <ul aria-label={`People who reacted with ${openReaction.emoji}`}>
+          {#each openReaction.names as name}
+            <li>{name}</li>
+          {/each}
+        </ul>
+      </div>
+    {/if}
 
     <footer class="composer" class:locked={composerLocked}>
       <input bind:this={fileImageEl} class="hidden-file" type="file" accept="image/*" onchange={(e) => onPickFile('image', e)} />
@@ -2085,7 +2299,6 @@
               src={rec.clip.url}
               peaks={rec.clip.peaks}
               durationMs={rec.clip.durationMs}
-              ondiscard={discardRecording}
             />
           {:else}
             <textarea
@@ -2114,31 +2327,27 @@
             </svg>
           </button>
           {#if recControls.stack}
-            <div class="rec-stack">
-              <button
-                type="button"
-                class="rec-stack-btn pause"
-                bind:this={recPauseEl}
-                onclick={togglePauseRecording}
-                aria-label={rec.state === 'paused' ? 'Resume recording' : 'Pause recording'}
-                title={rec.state === 'paused' ? 'Resume' : 'Pause'}
-              >
-                {#if rec.state === 'paused'}
-                  <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
-                {:else}
-                  <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4h4v16H7zM13 4h4v16h-4z"/></svg>
-                {/if}
-              </button>
-              <button
-                type="button"
-                class="rec-stack-btn stop"
-                onclick={stopRecording}
-                aria-label="Stop recording"
-                title="Stop"
-              >
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
-              </button>
-            </div>
+            <button
+              type="button"
+              class="rec-btn pause"
+              bind:this={recPauseEl}
+              onclick={togglePauseRecording}
+              aria-label={rec.state === 'paused' ? 'Resume recording' : 'Pause recording'}
+              title={rec.state === 'paused' ? 'Resume' : 'Pause'}
+            >
+              {#if rec.state === 'paused'}
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+              {:else}
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4h4v16H7zM13 4h4v16h-4z"/></svg>
+              {/if}
+            </button>
+            <button type="button" class="rec-btn stop" onclick={stopRecording} aria-label="Stop recording" title="Stop">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
+            </button>
+          {:else if rec.clip}
+            <button type="button" class="rec-btn discard" onclick={discardRecording} aria-label="Delete the recording" title="Delete">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v5M14 11v5"/></svg>
+            </button>
           {:else if recControls.mic}
             <button
               type="button"
@@ -2350,6 +2559,11 @@
     background: var(--accent);
     border-color: var(--accent);
     color: #fff;
+  }
+
+  .call-pop-actions .call-pop-primary:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
 
   .panel-btn {
@@ -2574,46 +2788,70 @@
     letter-spacing: 0.01em;
   }
 
+  .sender-button {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+    text-align: start;
+  }
+
+  .sender-button:hover, .sender-button:focus-visible {
+    text-decoration: underline;
+  }
+
   :global(:root[data-theme='light']) .sender {
     color: oklch(0.47 0.16 var(--sender-h, 290));
   }
 
-  /* Room under a bubble for the pill that hangs off its bottom edge. */
-  .msg-row.has-reactions {
-    margin-bottom: 16px;
-  }
-
-  /* The pill sits bottom-left (inbound and outbound alike), the time and ticks bottom-right:
-     a bubble with reactions is wide enough that the two never share a spot. */
-  .msg-row.has-reactions .bubble {
-    min-width: 124px;
-  }
-
-  .msg-row.has-reactions.outbound .bubble {
-    min-width: 140px;
-  }
-
   .reactions {
-    position: absolute;
-    bottom: -12px;
-    left: 8px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    clear: both;
+    margin-top: 4px;
+  }
+
+  .reaction-pill {
     display: inline-flex;
     align-items: center;
     gap: 3px;
-    padding: 1px 6px 1px 5px;
+    padding: 2px 6px;
     border-radius: 999px;
-    background: var(--bg-bubble-in);
+    background: var(--bg-main);
     color: var(--text);
-    border: 2px solid var(--bg-main);
-    box-shadow: var(--shadow-sm);
+    border: 1px solid transparent;
     font-size: 12px;
     line-height: 1.35;
-    cursor: default;
-    user-select: none;
+    cursor: pointer;
   }
 
-  .reactions.mine {
-    outline: 1px solid var(--accent);
+  .reaction-pill.mine, .reaction-pill[aria-expanded='true'] {
+    border-color: var(--accent);
+  }
+
+  .reaction-people {
+    position: fixed;
+    z-index: 20;
+    width: min(200px, calc(100vw - 16px));
+    overflow: auto;
+    padding: 6px 12px;
+    border-radius: 10px;
+    background: var(--bg-main);
+    color: var(--text);
+    box-shadow: var(--shadow-sm);
+    font-size: 13px;
+  }
+
+  .reaction-people ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .reaction-people li {
+    padding: 4px 0;
+    overflow-wrap: anywhere;
   }
 
   .reaction-count {
@@ -2622,23 +2860,15 @@
     color: var(--text-muted);
   }
 
-  /* @mention: the person's name in the accent colour, a touch heavier. On an outbound bubble
-     the accent is the bubble itself, so it keeps the text colour and gets a soft chip. */
+  /* @mention: the person's name in the accent colour, nothing behind it. On an outbound bubble
+     the accent is the bubble itself, so it keeps the text colour. */
   .mention {
     color: var(--accent);
     font-weight: 600;
-    border-radius: 4px;
-    padding: 0 2px;
-    background: color-mix(in oklch, var(--accent) 14%, transparent);
-  }
-
-  .mention.self {
-    background: color-mix(in oklch, var(--accent) 26%, transparent);
   }
 
   .outbound .mention {
     color: inherit;
-    background: color-mix(in oklch, currentColor 22%, transparent);
   }
 
   /* A link in a message body: the accent on an inbound bubble. On an outbound bubble the
@@ -2821,31 +3051,8 @@
     line-height: 0;
   }
 
-  .video-wrap {
-    position: relative;
-    display: inline-block;
-    max-width: min(240px, 100%);
-  }
 
-  .video-expand {
-    position: absolute;
-    top: 6px;
-    right: 6px;
-    width: 28px;
-    height: 28px;
-    border: none;
-    border-radius: 6px;
-    background: rgba(0, 0, 0, 0.55);
-    color: white;
-    font-size: 14px;
-    cursor: pointer;
-    line-height: 1;
-    opacity: 0.85;
-  }
 
-  .video-expand:hover {
-    opacity: 1;
-  }
 
   .msg-media {
     display: block;
@@ -2893,6 +3100,50 @@
   .outbound .status.read {
     color: var(--text-on-accent);
     opacity: 0.95;
+  }
+
+  .retry-send {
+    margin-left: 6px;
+    padding: 2px;
+    width: 18px;
+    height: 18px;
+    display: inline-grid;
+    place-items: center;
+    vertical-align: middle;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+  }
+
+  .retry-send svg {
+    transition: transform 0.25s ease;
+  }
+
+  .retry-send:hover:not(:disabled) svg {
+    transform: rotate(180deg);
+  }
+
+  .retry-send.spinning svg {
+    animation: retry-spin 0.8s linear infinite;
+  }
+
+  @keyframes retry-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .retry-send.spinning svg {
+      animation-duration: 2.4s;
+    }
+  }
+
+  .retry-send:focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 1px;
   }
 
   .status.failed {
@@ -3283,45 +3534,40 @@
     outline-offset: 2px;
   }
 
-  .rec-stack {
+  .rec-btn {
     width: 36px;
     height: 36px;
     flex: none;
-    display: flex;
-    flex-direction: column;
-    border-radius: var(--radius-md);
-    overflow: hidden;
-    animation: mic-in 140ms ease-out;
-  }
-
-  .rec-stack-btn {
-    width: 100%;
     border: none;
-    padding: 0;
+    border-radius: var(--radius-md);
     cursor: pointer;
     display: grid;
     place-items: center;
     color: var(--text-on-accent, var(--primary-foreground, #ffffff));
+    animation: mic-in 140ms ease-out;
   }
 
-  /* The pair fills the mic button's footprint: pause 30% on top, stop 70% below. */
-  .rec-stack-btn.pause {
-    flex: 0 0 30%;
-    background: color-mix(in srgb, var(--accent) 62%, #000);
+  .rec-btn.pause {
+    background: var(--accent);
   }
 
-  .rec-stack-btn.stop {
-    flex: 0 0 70%;
+  .rec-btn.stop {
     background: var(--destructive, #ef4444);
   }
 
-  .rec-stack-btn:hover {
+  .rec-btn.discard {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    color: var(--destructive, #ef4444);
+  }
+
+  .rec-btn:hover {
     filter: brightness(1.12);
   }
 
-  .rec-stack-btn:focus-visible {
+  .rec-btn:focus-visible {
     outline: 2px solid var(--accent);
-    outline-offset: -2px;
+    outline-offset: 2px;
   }
 
   @keyframes mic-in {
@@ -3367,7 +3613,7 @@
     }
 
     .mic-btn,
-    .rec-stack {
+    .rec-btn {
       animation: none;
     }
   }
@@ -3507,11 +3753,6 @@
     opacity: 0.85;
   }
 
-  .msg-audio {
-    width: min(260px, 100%);
-    height: 36px;
-    margin-bottom: 4px;
-  }
 
   .doc-card {
     display: flex;
@@ -3532,12 +3773,22 @@
     font-size: 22px;
     line-height: 1;
   }
-  .doc-thumb {
-    width: 40px;
-    height: 40px;
-    flex: none;
-    border-radius: 6px;
+  /* First page of a PDF or document (WhatsApp's own preview), cropped to its centre. */
+  .doc-card.with-preview {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 8px 10px;
+    width: 240px;
+    padding: 0 10px 8px;
+    overflow: hidden;
+  }
+  .doc-preview {
+    grid-column: 1 / -1;
+    width: calc(100% + 20px);
+    height: 150px;
+    margin: 0 -10px;
     object-fit: cover;
+    object-position: center;
   }
   .doc-meta {
     display: flex;

@@ -680,6 +680,14 @@ impl ComponentManager {
 
     pub fn connector_script(&self, connector_id: &str) -> Result<PathBuf, String> {
         let script_name = format!("{connector_id}-connector.py");
+        // A dev build runs the checkout's script, never a downloaded copy of an older release:
+        // otherwise edits to `connectors/` silently do not run.
+        if cfg!(debug_assertions) {
+            let dev = dev_path(&[&script_name]);
+            if dev.exists() {
+                return Ok(dev);
+            }
+        }
         let managed = self.scripts_dir().join(&script_name);
         if managed.exists() {
             return Ok(managed);
@@ -703,6 +711,12 @@ impl ComponentManager {
     }
 
     pub fn shuttle_ipc_script(&self) -> Option<PathBuf> {
+        if cfg!(debug_assertions) {
+            let dev = dev_path(&["shuttle_ipc.py"]);
+            if dev.exists() {
+                return Some(dev);
+            }
+        }
         let managed = self.scripts_dir().join("shuttle_ipc.py");
         if managed.exists() {
             return Some(managed);

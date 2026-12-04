@@ -18,6 +18,7 @@ Signing runs only when its secrets exist; without them builds are unsigned and t
 - [x] `[Unreleased]` promoted to `## [0.6.0] - 2026-11-19` (sections merged). Tag `v0.6.0`.
 - [ ] Both workflows run on the tag: `release.yml` (installers) and `publish-components.yml` (connector archives, attached to the same release). The app compiles in the components URL, so the component assets for the same version must be on the release before anyone adds a WhatsApp account.
 - [ ] Clean-machine install on Linux, Windows and macOS (Intel and Apple Silicon): first launch, add a WhatsApp account, sidecar download from the release.
+- [ ] WhatsApp calls: link the account once in the call window, then confirm an audio call and a video call connect in it on Linux (WebKitGTK), Windows (WebView2) and macOS (WKWebView), and that an incoming call rings the card and its Reject reaches the caller.
 - [ ] Confirm the Intel macOS component set (`macos-x86_64`) was published, since the universal app asks for it on Intel Macs.
 - [x] No updater for 0.6.0: users install new builds by hand (README says so). Add the Tauri updater later.
 
@@ -31,7 +32,7 @@ Signing runs only when its secrets exist; without them builds are unsigned and t
 
 ## Product limits to state plainly
 
-- [x] WhatsApp calls cannot be placed from Shuttle (GOWA has no call route); the call buttons hand off to WhatsApp.
+- [x] WhatsApp calls have no outbound call route in GOWA; Shuttle runs them in an embedded WhatsApp Web window that is linked once per account, and hands off to WhatsApp's own apps as the fallback.
 - [x] GIFs, stickers and translation need the user's own Giphy and OpenRouter keys (Settings). Keys are stored in the local config file, not in the OS keychain.
 
 ## Performance and backend (from the earlier plan)

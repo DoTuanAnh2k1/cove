@@ -13,6 +13,7 @@ import re
 import hashlib
 import tempfile
 import secrets
+import shutil
 import socket
 import struct
 import subprocess
@@ -235,6 +236,73 @@ def find_gowa_binary() -> Optional[Path]:
     return None
 
 
+def find_ffmpeg() -> Optional[Path]:
+    """The ffmpeg GOWA shells out to for voice notes, found the way a desktop app has to.
+
+    A GUI app does not inherit the shell PATH on macOS (Homebrew lives outside it), so the
+    usual install folders are searched too, and so is a copy Shuttle downloaded itself.
+    """
+    exe = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    env = os.environ.get("SHUTTLE_FFMPEG_BIN")
+    if env and Path(env).is_file():
+        return Path(env)
+    on_path = shutil.which("ffmpeg")
+    if on_path:
+        return Path(on_path)
+    folders = [
+        data_dir() / "components" / "native" / "ffmpeg",
+        data_dir() / "components" / "native" / "ffmpeg" / "bin",
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+        Path("/usr/bin"),
+        Path("/snap/bin"),
+    ]
+    for folder in folders:
+        candidate = folder / exe
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+# What GOWA's /send/audio accepts (its own list, from the 400 it returns for anything else).
+GATEWAY_AUDIO_TYPES = {
+    "audio/aac", "audio/amr", "audio/flac", "audio/m4a", "audio/m4r", "audio/mp3", "audio/mpeg",
+    "audio/ogg", "audio/vnd.wav", "audio/vnd.wave", "audio/wav", "audio/wave", "audio/wma",
+    "audio/x-ms-wma", "audio/x-pn-wav", "audio/x-wav",
+}
+
+
+def gateway_audio(raw: bytes, filename: Optional[str], mime: Optional[str]) -> tuple[bytes, str, str]:
+    """Audio the gateway will take. A WebM/MP4 recording (an older take, or a webview that cannot
+    make WAV) is converted to Ogg/Opus with ffmpeg; raises RuntimeError when that is impossible."""
+    base = (mime or "").split(";")[0].strip().lower()
+    if base in GATEWAY_AUDIO_TYPES:
+        return raw, filename or "audio.ogg", base
+    ffmpeg = find_ffmpeg()
+    if ffmpeg is None:
+        raise RuntimeError(
+            "This recording needs ffmpeg to be sent, and it was not found. Install it "
+            "(brew install ffmpeg, winget install ffmpeg, or your package manager) and restart Shuttle."
+        )
+    with tempfile.TemporaryDirectory() as tmp:
+        src = Path(tmp) / "in"
+        dst = Path(tmp) / "voice.ogg"
+        src.write_bytes(raw)
+        done = subprocess.run(
+            [str(ffmpeg), "-nostdin", "-y", "-i", str(src), "-vn", "-ac", "1", "-ar", "48000",
+             "-c:a", "libopus", "-b:a", "32k", str(dst)],
+            capture_output=True,
+            timeout=60,
+        )
+        if done.returncode != 0 or not dst.is_file():
+            tail = done.stderr.decode("utf-8", "replace").strip().splitlines()[-1:] or ["unknown error"]
+            raise RuntimeError(f"Could not convert the recording: {tail[0]}")
+        return dst.read_bytes(), "voice.ogg", "audio/ogg"
+
+
 def wait_http(url: str, auth: tuple[str, str], timeout: float = 20.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -453,6 +521,12 @@ def load_or_start_gowa(
             }
         )
         env.setdefault("GOMEMLIMIT", GOWA_MEMORY_LIMIT)
+        ffmpeg = find_ffmpeg()
+        if ffmpeg:
+            # GOWA looks ffmpeg up on PATH to turn a recording into a WhatsApp voice note.
+            env["PATH"] = str(ffmpeg.parent) + os.pathsep + env.get("PATH", "")
+        else:
+            log("ffmpeg not found: voice notes cannot be sent until it is installed")
         cmd = [
             str(binary),
             "rest",
@@ -910,7 +984,6 @@ def load_saved_contacts(client: GowaClient) -> Optional[dict[str, str]]:
         jid_s = str(jid)
         out[jid_s] = name
         out[jid_user_part(jid_s)] = name
-    log(f"loaded {len(out) // 2} saved contacts")
     return out
 
 
@@ -2035,8 +2108,6 @@ def load_chat_settings(
                 out[jid_user_part(jid)] = flags
         finally:
             con.close()
-        if out:
-            log(f"chat settings: {sum(1 for v in out.values() if v.get('pinned'))} pinned")
         return out
     except Exception as e:
         log(f"chat settings: {e}")
@@ -2774,6 +2845,10 @@ class WhatsAppSession:
     FEED_REFRESH_SECONDS = 30.0
     LID_RELOAD_SECONDS = 30.0
     METADATA_REFRESH_SECONDS = 60.0
+    # Once contacts, own profile and groups have loaded and stayed settled for
+    # METADATA_SETTLE_SECONDS, webhooks carry changes and the reload only backs them up.
+    METADATA_IDLE_REFRESH_SECONDS = 300.0
+    METADATA_SETTLE_SECONDS = 600.0
     GROUP_REFRESH_SECONDS = 300.0
 
     def __init__(self, account_id: str, state: Optional[SyncState] = None):
@@ -2801,6 +2876,7 @@ class WhatsAppSession:
         self._contacts_signature: Optional[str] = None
         self._saved_jids: Optional[set[str]] = None
         self._groups_checked_at = float("-inf")
+        self._metadata_settled_at: Optional[float] = None
         self._metadata_checked_at = float("-inf")  # time.monotonic() can be small right after boot, so 0 is not "never"
         self._metadata_lock = threading.Lock()
         self._chat_settings: dict[str, dict[str, bool]] = {}
@@ -2817,6 +2893,13 @@ class WhatsAppSession:
         self._lid_map: dict[str, str] = {}
         self._pn_to_lid: dict[str, str] = {}
         self._lid_loaded_at = float("-inf")
+        # call_id -> the caller JID GOWA needs to reject it. GOWA's reject route takes the
+        # caller, and the reject request from Shuttle only carries the call id.
+        self._incoming_calls: dict[str, str] = {}
+        # call_id -> the timeout that ends a ring no event will end, and the lock that guards
+        # both maps (the websocket thread, the request thread and a timer all touch them).
+        self._call_timers: dict[str, threading.Timer] = {}
+        self._call_lock = threading.Lock()
         self._names: dict[str, dict[str, str]] = {}
         self._chat_cache: dict[str, dict[str, Any]] = {}
         self._lid_chats: set[str] = set()
@@ -3717,6 +3800,8 @@ class WhatsAppSession:
             # An empty book right after a non-empty one is far more likely a transient
             # GOWA state than every contact being deleted.
             return
+        if fresh != self._contacts:
+            log(f"saved contacts changed: {len(fresh) // 2}")
         self._contacts = fresh
         self._contacts_loaded = True
 
@@ -3728,7 +3813,12 @@ class WhatsAppSession:
             return False
         try:
             now = time.monotonic()
-            if not force and now - self._metadata_checked_at < self.METADATA_REFRESH_SECONDS:
+            settled = (
+                self._metadata_settled_at is not None
+                and now - self._metadata_settled_at > self.METADATA_SETTLE_SECONDS
+            )
+            interval = self.METADATA_IDLE_REFRESH_SECONDS if settled else self.METADATA_REFRESH_SECONDS
+            if not force and now - self._metadata_checked_at < interval:
                 return False
             self._metadata_checked_at = now
             self._refresh_contacts()
@@ -3752,6 +3842,7 @@ class WhatsAppSession:
             if force or now - self._groups_checked_at >= self.GROUP_REFRESH_SECONDS:
                 code, body = self.client.get("/user/my/groups")
                 groups = results(body).get("data") if code == 200 else None
+                joined: list[str] = []
                 if isinstance(groups, list) and groups:
                     self._groups_checked_at = now
                     for group in groups:
@@ -3760,6 +3851,7 @@ class WhatsAppSession:
                         jid = group.get("JID") or group.get("jid")
                         if not jid:
                             continue
+                        joined.append(str(jid))
                         send = self._group_send_facts(group)
                         if send is not None:
                             self._group_send[str(jid)] = send
@@ -3769,8 +3861,27 @@ class WhatsAppSession:
                         subject = group.get("Name") or group.get("name")
                         if isinstance(subject, str) and subject.strip():
                             self._subjects[str(jid)] = subject.strip()
+                # A group this account has joined is a chat even when GOWA's `/chats` page has no
+                # row for it yet (nobody has posted since it was joined), so it must be reported
+                # here or the core can never list it.
+                for jid in joined:
+                    ref = self._chat_ref(jid)
+                    if ref is None:
+                        continue
+                    self._emit_conversation(ref, self._compose_names(ref), history=True)
                 self._refresh_channel_names()
-            self._chat_settings = load_chat_settings(self._lid_map, self._self_jid)
+            settings = load_chat_settings(self._lid_map, self._self_jid)
+            if settings != self._chat_settings:
+                pinned = sum(1 for k, v in settings.items() if "@" in k and v.get("pinned"))
+                log(f"chat settings changed: {pinned} pinned")
+            self._chat_settings = settings
+            if (
+                self._metadata_settled_at is None
+                and self._contacts
+                and self._self_jid
+                and self._groups_checked_at != float("-inf")
+            ):
+                self._metadata_settled_at = now
             with self._emit_lock:
                 cached = list(self._chat_cache)
             # Settings can introduce an old pinned chat outside GOWA's newest page.
@@ -3819,6 +3930,7 @@ class WhatsAppSession:
         last_times: dict[str, Optional[str]] = {}
         try:
             self._emit("history.sync.started", {})
+            self._metadata_settled_at = None  # a (re)connect restarts the fast retry window
             self._refresh_metadata(force=True)
             chat_settings = self._chat_settings
             self._emit_status_feed(force=True)
@@ -4805,6 +4917,163 @@ class WhatsAppSession:
             )
         send({"type": "ok", "account_id": self.account_id, "request_id": gid})
 
+    # ------------------------------------------------------------------- calls
+
+    # How many ringing calls one account remembers, so a later reject can name its caller.
+    MAX_REMEMBERED_CALLS = 32
+    # WhatsApp rings for about 45 seconds. GOWA v9.9.0 reports a call only when it starts
+    # (`call.offer`); a call answered on the phone or given up by the caller never sends an end
+    # event, so the card is dropped by this timer instead of waiting for one that never comes.
+    CALL_RING_SECONDS = 45.0
+
+    def incoming_call(self, payload: dict[str, Any]) -> None:
+        """GOWA `call.offer`: an inbound call, reported as the `call.ringing` the UI rings on.
+
+        A call is not a chat, so nothing is written as one: this only reports the caller. The
+        local chat id is not known here either, and the UI opens the window from `remote_id`.
+        """
+        call_id = str(payload.get("call_id") or "").strip()
+        caller = normalize_jid(str(payload.get("from") or ""))
+        group = normalize_jid(str(payload.get("group_jid") or ""))
+        if not call_id or not caller:
+            log("drop call.offer without a call id or caller")
+            return
+        if payload.get("auto_rejected"):
+            # GOWA already declined it, so there is nothing left to answer.
+            return
+        already_ringing = call_id in self._incoming_calls
+        self._incoming_calls[call_id] = caller
+        while len(self._incoming_calls) > self.MAX_REMEMBERED_CALLS:
+            self._forget_call(next(iter(self._incoming_calls)))
+        timer = threading.Timer(self.CALL_RING_SECONDS, self._call_ring_timeout, args=(call_id,))
+        timer.daemon = True
+        with self._call_lock:
+            previous = self._call_timers.pop(call_id, None)
+            self._call_timers[call_id] = timer
+        if previous is not None:
+            previous.cancel()
+        timer.start()
+        if already_ringing:
+            # A second offer for the same call only re-arms the timeout.
+            return
+        self._emit(
+            "call.ringing",
+            {
+                "account_id": self.account_id,
+                "call_id": call_id,
+                "conversation_id": "",
+                "direction": "inbound",
+                # A call.offer carries no audio/video kind, so the call window opens the chat
+                # and the person picks the call button there.
+                "mode": "none",
+                "status": "ringing",
+                "remote_id": group or caller,
+                "remote_name": str(payload.get("sender_display_name") or "").strip() or None,
+            },
+        )
+
+    def _forget_call(self, call_id: str) -> bool:
+        """Drop one call's ringing memory and stop its timeout. True when it was ringing."""
+        with self._call_lock:
+            caller = self._incoming_calls.pop(call_id, None)
+            timer = self._call_timers.pop(call_id, None)
+        if timer is not None:
+            timer.cancel()
+        return caller is not None
+
+    def end_ringing_call(self, call_id: str, status: str) -> bool:
+        """Report the end of a call this account is ringing for. One emit per call, whoever ends it."""
+        call_id = str(call_id or "").strip()
+        if not call_id or not self._forget_call(call_id):
+            return False
+        self._emit(
+            "call.ended",
+            {
+                "account_id": self.account_id,
+                "call_id": call_id,
+                "conversation_id": "",
+                "direction": "inbound",
+                "mode": "none",
+                "status": status,
+            },
+        )
+        return True
+
+    def _call_ring_timeout(self, call_id: str) -> None:
+        self.end_ringing_call(call_id, "missed")
+
+    def reject_call(self, call_id: str) -> None:
+        """Reject a ringing call through GOWA, which tells the caller."""
+        call_id = str(call_id or "").strip()
+        caller = self._incoming_calls.get(call_id)
+        if not self.client:
+            send_error(self.account_id, "not connected")
+            return
+        if not caller:
+            send_error(self.account_id, "that call is no longer ringing")
+            return
+        code, body = self.client.post(
+            "/call/reject", json_body={"caller_jid": caller, "call_id": call_id}
+        )
+        if code != 200:
+            # GOWA refuses a call that already ended. The person asked for it gone either way.
+            log(f"reject call {call_id}: {code} {body}")
+            self.end_ringing_call(call_id, "rejected")
+            send_error(self.account_id, f"reject call failed ({code})")
+            return
+        self.end_ringing_call(call_id, "rejected")
+        send_ok(self.account_id)
+
+    def start_call(self, conversation_id: str, mode: str) -> None:
+        """GOWA v9.9.0 has no outbound call route, so the answer is an event, not silence.
+
+        Outbound calls run in the embedded WhatsApp Web window; this path stays for a connector
+        that can place a call itself.
+        """
+        self._emit(
+            "call.error",
+            {
+                "account_id": self.account_id,
+                "call_id": "",
+                "conversation_id": conversation_id,
+                "direction": "outbound",
+                "mode": mode,
+                "status": "error",
+                "message": "WhatsApp calls run in the call window",
+            },
+        )
+
+    def accept_call(self, call_id: str) -> None:
+        """GOWA has no accept route; a call is joined in the call window."""
+        self._emit(
+            "call.error",
+            {
+                "account_id": self.account_id,
+                "call_id": call_id,
+                "conversation_id": "",
+                "direction": "inbound",
+                "mode": "none",
+                "status": "error",
+                "message": "Answering a call happens in the call window",
+            },
+        )
+
+    def hangup_call(self, call_id: str) -> None:
+        """GOWA has no hangup route; the call window ends the call."""
+        call_id = str(call_id or "").strip()
+        self._forget_call(call_id)
+        self._emit(
+            "call.ended",
+            {
+                "account_id": self.account_id,
+                "call_id": call_id,
+                "conversation_id": "",
+                "direction": "outbound",
+                "mode": "none",
+                "status": "ended",
+            },
+        )
+
     # --------------------------------------------------------- live delivery
 
     def _handle_ws(self, payload: dict[str, Any]) -> None:
@@ -4819,6 +5088,11 @@ class WhatsAppSession:
             return
         if event == "message.reaction":
             self._handle_reaction(payload)
+            return
+        if event == "call.offer":
+            data = payload.get("payload") if isinstance(payload.get("payload"), dict) else payload
+            if isinstance(data, dict):
+                self.incoming_call(data)
             return
         if event in CHANGE_EVENTS:
             self._handle_change(event, payload)
@@ -5152,6 +5426,11 @@ class WhatsAppSession:
         if not isinstance(inner, dict):
             inner = data
         info = _as_dict(data.get("info"))
+        # Shuttle's GOWA build sends the media preview as base64 `thumbnail`. Take it out before
+        # any text search, which would read the base64 as the message body.
+        live_thumbnail = _jpeg_bytes(data.pop("thumbnail", None))
+        if inner is not data:
+            live_thumbnail = live_thumbnail or _jpeg_bytes(inner.pop("thumbnail", None))
         text = nested_text(inner) or nested_text(data)
         if isinstance(data.get("body"), str) and data["body"].strip():
             text = data["body"]
@@ -5207,7 +5486,7 @@ class WhatsAppSession:
             [data, inner], ("from_name", "pushname", "push_name", "notify_name", "pushName")
         )
         if is_status_jid(normalize_jid(chat_raw)):
-            self._emit_status_upsert(data, inner, text, from_me, msg_id, ts, push)
+            self._emit_status_upsert(data, inner, text, from_me, msg_id, ts, push, live_thumbnail)
             return
         if not msg_id:
             log(f"drop live message without id in {chat_raw}")
@@ -5273,6 +5552,8 @@ class WhatsAppSession:
             preview = f"Poll: {poll_def['question']}" if poll_def.get("question") else "Poll"
         else:
             preview = preview_for_message(text or "", extra)
+        if live_thumbnail:
+            save_thumbnail(self.account_id, msg_id, live_thumbnail)
         self._emit_conversation(
             ref, names, last_message_at=ts, preview=preview, history=False
         )
@@ -5307,6 +5588,7 @@ class WhatsAppSession:
         msg_id: str,
         ts: Optional[str],
         push: Optional[str],
+        live_thumbnail: bytes | None = None,
     ) -> None:
         if not ts:
             log("drop status post: missing/invalid timestamp")
@@ -5322,7 +5604,7 @@ class WhatsAppSession:
             "text": (text or "")[:500],
             "timestamp": ts,
         }
-        raw = status_thumbnail_bytes(inner)
+        raw = live_thumbnail or status_thumbnail_bytes(inner)
         thumb = save_thumbnail(self.account_id, msg_id, raw) if raw else None
         if thumb is None:
             thumb = self._thumbnail_for({"id": msg_id, "media_type": str(media_type or "")})
@@ -5479,11 +5761,25 @@ class WhatsAppSession:
         elif kind in {"audio", "ptt"}:
             if not raw:
                 return missing("audio")
+            if kind == "ptt" and find_ffmpeg() is None:
+                send_error(
+                    self.account_id,
+                    "Voice notes need ffmpeg, and it was not found. Install it (Linux: your "
+                    "package manager, macOS: brew install ffmpeg, Windows: winget install "
+                    "ffmpeg) and restart Shuttle.",
+                    request_id,
+                )
+                return
+            try:
+                raw, filename, mime = gateway_audio(raw, filename, mime)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+                send_error(self.account_id, str(e), request_id)
+                return
             fields = {"phone": phone, "ptt": "true" if kind == "ptt" else "false", **send_fields}
             code, body = self.client.post_multipart(
                 "/send/audio",
                 fields,
-                {"audio": (filename or "audio.ogg", raw, mime or "audio/ogg")},
+                {"audio": (filename, raw, mime)},
             )
         elif kind == "sticker":
             if not raw:
@@ -5758,6 +6054,28 @@ class Dispatcher:
             if not isinstance(parts, list):
                 parts = []
             session.create_group(req.get("title") or "", [str(p) for p in parts])
+        elif rtype == "start_call":
+            if session:
+                session.start_call(
+                    str(req.get("conversation_id") or ""), str(req.get("mode") or "audio")
+                )
+            else:
+                send_error(account_id, "not connected")
+        elif rtype == "accept_call":
+            if session:
+                session.accept_call(str(req.get("call_id") or ""))
+            else:
+                send_error(account_id, "not connected")
+        elif rtype == "reject_call":
+            if session:
+                session.reject_call(str(req.get("call_id") or ""))
+            else:
+                send_error(account_id, "not connected")
+        elif rtype == "hangup_call":
+            if session:
+                session.hangup_call(str(req.get("call_id") or ""))
+            else:
+                send_error(account_id, "not connected")
         elif rtype == "send_message":
             rid = req.get("request_id")
             if not session or not session.client:

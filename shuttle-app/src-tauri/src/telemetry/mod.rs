@@ -1,6 +1,6 @@
 mod events;
 mod performance;
-mod privacy;
+mod presence;
 mod system;
 
 pub use performance::PerformanceSampler;
@@ -10,11 +10,13 @@ use crate::config::ConfigStore;
 use crate::db::Database;
 use events::{validate_app_event, validate_connector_telemetry};
 use performance::PerformanceSnapshot;
+use presence::MonthlyPresence;
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use system::{global_context, merge_context};
+use uuid::Uuid;
 
 const POSTHOG_BATCH_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_POSTHOG_QUEUE: usize = 256;
@@ -24,12 +26,18 @@ const MAX_POSTHOG_QUEUE: usize = 256;
 static CRASH_CONSENT: AtomicBool = AtomicBool::new(false);
 static ERROR_CLIENT: std::sync::Once = std::sync::Once::new();
 
+const ERROR_CATEGORIES: &[&str] = &[
+    "frontend_exception",
+    "frontend_unhandled_rejection",
+    "application_error",
+];
+
 fn error_category(message: &str) -> &'static str {
-    match message {
-        "frontend_exception" => "frontend_exception",
-        "frontend_unhandled_rejection" => "frontend_unhandled_rejection",
-        _ => "application_error",
-    }
+    ERROR_CATEGORIES
+        .iter()
+        .copied()
+        .find(|category| *category == message)
+        .unwrap_or("application_error")
 }
 
 fn safe_exception(
@@ -46,7 +54,7 @@ fn safe_exception(
         .and_then(Value::as_str)
         .map(error_category)
         .unwrap_or("rust_panic");
-    let mut safe = posthog_rs::Event::new_anon("$exception");
+    let mut safe = posthog_rs::Event::new("$exception", &Uuid::new_v4().to_string());
     safe.insert_prop(
         "$exception_list",
         json!([{ "type": category, "value": category, "mechanism": { "type": if category == "rust_panic" { "panic" } else { "generic" }, "handled": category != "rust_panic", "synthetic": false } }]),
@@ -91,6 +99,7 @@ fn safe_exception(
     )
     .ok()?;
     safe.insert_prop("$process_person_profile", false).ok()?;
+    safe.insert_prop("$geoip_disable", true).ok()?;
     for (key, value) in context {
         safe.insert_prop(key, value).ok()?;
     }
@@ -130,42 +139,50 @@ struct PostHogEvent {
     properties: Map<String, Value>,
 }
 
+impl PostHogEvent {
+    fn into_payload(self) -> Value {
+        let mut properties = self.properties;
+        if let Some(environment) = properties.get("environment").cloned() {
+            properties.insert("$environment".into(), environment);
+        }
+        posthog_payload(&self.event, Uuid::new_v4(), properties)
+    }
+}
+
+fn posthog_payload(event: &str, distinct_id: Uuid, mut properties: Map<String, Value>) -> Value {
+    properties.insert("$process_person_profile".into(), json!(false));
+    properties.insert("$geoip_disable".into(), json!(true));
+    json!({
+        "event": event,
+        "distinct_id": distinct_id,
+        "properties": properties,
+    })
+}
+
 pub struct TelemetryManager {
-    installation_id: String,
     config: Arc<ConfigStore>,
     db: Arc<Database>,
     global_context: Map<String, Value>,
     posthog_queue: parking_lot::Mutex<Vec<PostHogEvent>>,
-    performance: Arc<PerformanceSampler>,
+    performance: PerformanceSampler,
     http: reqwest::Client,
 }
 
 impl TelemetryManager {
-    pub fn new(
-        app_version: &str,
-        installation_id: String,
-        config: Arc<ConfigStore>,
-        db: Arc<Database>,
-    ) -> Arc<Self> {
+    pub fn new(app_version: &str, config: Arc<ConfigStore>, db: Arc<Database>) -> Arc<Self> {
         let manager = Arc::new(Self {
-            installation_id,
-            config: config.clone(),
+            config,
             db,
             global_context: global_context(app_version),
             posthog_queue: parking_lot::Mutex::new(Vec::new()),
-            performance: Arc::new(PerformanceSampler::new()),
-            http: reqwest::Client::new(),
+            performance: PerformanceSampler::new(),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .expect("telemetry HTTP client"),
         });
         manager.apply_consent();
         manager
-    }
-
-    pub fn sampler(&self) -> Arc<PerformanceSampler> {
-        self.performance.clone()
-    }
-
-    pub fn installation_id(&self) -> &str {
-        &self.installation_id
     }
 
     pub fn apply_consent(&self) {
@@ -176,6 +193,7 @@ impl TelemetryManager {
         }
         if !privacy.usage_diagnostics {
             self.posthog_queue.lock().clear();
+            self.performance.clear();
         }
     }
 
@@ -242,10 +260,13 @@ impl TelemetryManager {
     }
 
     pub fn set_foreground(&self, foreground: bool) {
-        self.sampler().set_foreground(foreground);
+        self.performance.set_foreground(foreground);
     }
 
     pub fn emit_database_initialized(&self) {
+        if !self.config.get().privacy.usage_diagnostics {
+            return;
+        }
         let mut props = Map::new();
         self.insert_data_profile(&mut props);
         self.track("database_initialized", props);
@@ -254,30 +275,26 @@ impl TelemetryManager {
     pub fn spawn_background_tasks(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         tauri::async_runtime::spawn(async move {
-            let mut batch_tick = tokio::time::interval(POSTHOG_BATCH_INTERVAL);
+            let mut last_sample = tokio::time::Instant::now();
+            let mut batch_tick = tokio::time::interval_at(last_sample, POSTHOG_BATCH_INTERVAL);
+            batch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut reported_month = None;
             loop {
-                let sample_wait = weak
-                    .upgrade()
-                    .map(|mgr| mgr.sampler().sample_interval())
-                    .unwrap_or(Duration::from_secs(60));
-                tokio::select! {
-                    _ = tokio::time::sleep(sample_wait) => {
-                        if let Some(mgr) = weak.upgrade() {
-                            if mgr.config.get().privacy.usage_diagnostics {
-                                let perf = mgr.sampler();
-                                perf.record_sample();
-                                if let Some(snapshot) = perf.maybe_snapshot() {
-                                    mgr.track_performance_snapshot(snapshot);
-                                }
-                            }
-                        }
-                    }
-                    _ = batch_tick.tick() => {
-                        if let Some(mgr) = weak.upgrade() {
-                            mgr.flush_posthog().await;
-                        }
+                let tick = batch_tick.tick().await;
+                let Some(mgr) = weak.upgrade() else { break };
+                if !mgr.config.get().privacy.usage_diagnostics {
+                    last_sample = tick;
+                    continue;
+                }
+                let perf = &mgr.performance;
+                if tick.duration_since(last_sample) >= perf.sample_interval() {
+                    last_sample = tick;
+                    perf.record_sample();
+                    if let Some(snapshot) = perf.maybe_snapshot() {
+                        mgr.track_performance_snapshot(snapshot);
                     }
                 }
+                mgr.flush_posthog(&mut reported_month).await;
             }
         });
     }
@@ -287,9 +304,15 @@ impl TelemetryManager {
         let size = std::fs::metadata(self.db.data_dir().join("app.sqlite"))
             .map(|m| m.len())
             .unwrap_or(0);
-        props.insert("database_size_bucket".into(), json!(system::bucket_bytes(size)));
+        props.insert(
+            "database_size_bucket".into(),
+            json!(system::bucket_bytes(size)),
+        );
         if let Ok(profile) = self.db.data_profile() {
-            props.insert("accounts_total".into(), json!(system::bucket_accounts(profile.accounts)));
+            props.insert(
+                "accounts_total".into(),
+                json!(system::bucket_accounts(profile.accounts)),
+            );
             props.insert(
                 "conversation_count_bucket".into(),
                 json!(system::bucket_large_count(profile.conversations)),
@@ -306,14 +329,17 @@ impl TelemetryManager {
     }
 
     fn track_performance_snapshot(&self, snapshot: PerformanceSnapshot) {
-        let mut props = Map::new();
+        let mut load = Map::new();
+        self.insert_data_profile(&mut load);
+        let mut props = load.clone();
         props.insert("foreground".into(), json!(snapshot.foreground));
         props.insert(
             "sample_count".into(),
             json!(system::bucket_count(snapshot.sample_count)),
         );
-        props.insert("cpu_avg".into(), json!(snapshot.cpu_avg));
-        props.insert("cpu_p95".into(), json!(snapshot.cpu_p95));
+        let cpu_percent = |percent: f32| (f64::from(percent) * 10.0).round() / 10.0;
+        props.insert("cpu_avg".into(), json!(cpu_percent(snapshot.cpu_avg)));
+        props.insert("cpu_p95".into(), json!(cpu_percent(snapshot.cpu_p95)));
         props.insert(
             "memory_avg_mb".into(),
             json!(snapshot.memory_avg_mb.round() as u64),
@@ -322,7 +348,10 @@ impl TelemetryManager {
             "memory_p95_mb".into(),
             json!(snapshot.memory_p95_mb.round() as u64),
         );
-        props.insert("sidecar_cpu_avg".into(), json!(snapshot.sidecar_cpu_avg));
+        props.insert(
+            "sidecar_cpu_avg".into(),
+            json!(cpu_percent(snapshot.sidecar_cpu_avg)),
+        );
         props.insert(
             "sidecar_memory_avg_mb".into(),
             json!(snapshot.sidecar_memory_avg_mb.round() as u64),
@@ -332,21 +361,19 @@ impl TelemetryManager {
             json!(snapshot.sidecar_memory_p95_mb.round() as u64),
         );
         props.insert("sidecar_count".into(), json!(snapshot.sidecar_count));
-        self.insert_data_profile(&mut props);
         self.track("performance_snapshot", props);
         for timing in self.performance.drain_timings() {
-            let mut t = Map::new();
+            let mut t = load.clone();
             t.insert("operation".into(), json!(timing.operation));
             t.insert("count".into(), json!(timing.count));
             t.insert("p50_ms".into(), json!(timing.p50_ms));
             t.insert("p95_ms".into(), json!(timing.p95_ms));
             t.insert("max_ms".into(), json!(timing.max_ms));
-            self.insert_data_profile(&mut t);
             self.track("operation_timing", t);
         }
     }
 
-    async fn flush_posthog(&self) {
+    async fn flush_posthog(&self, reported_month: &mut Option<String>) {
         if !self.config.get().privacy.usage_diagnostics {
             return;
         }
@@ -354,30 +381,44 @@ impl TelemetryManager {
             return;
         };
         let host = crate::env::posthog_host();
-        let batch: Vec<PostHogEvent> = {
-            let mut queue = self.posthog_queue.lock();
-            if queue.is_empty() {
-                return;
+        let environment = crate::env::telemetry_environment();
+        let month = chrono::Utc::now().format("%Y-%m").to_string();
+        if reported_month.as_deref() != Some(month.as_str()) {
+            if let Some(mut presence) = MonthlyPresence::load(&self.db, &environment, &month) {
+                if presence.sent {
+                    *reported_month = Some(month);
+                } else if self
+                    .send_batch(&host, &api_key, vec![presence.payload(&environment)])
+                    .await
+                {
+                    *reported_month = Some(month);
+                    presence.mark_sent(&self.db, &environment);
+                }
             }
-            queue.drain(..).collect()
+        }
+        if !self.config.get().privacy.usage_diagnostics {
+            return;
+        }
+        let batch = {
+            let mut queue = self.posthog_queue.lock();
+            std::mem::take(&mut *queue)
         };
-        let events: Vec<Value> = batch
-            .into_iter()
-            .map(|item| {
-                let mut properties = item.properties;
-                let environment = crate::env::telemetry_environment();
-                properties.insert("environment".into(), json!(environment.clone()));
-                properties.insert("$environment".into(), json!(environment));
-                json!({
-                    "event": item.event,
-                    "distinct_id": self.installation_id(),
-                    "properties": properties,
-                })
-            })
-            .collect();
-        let body = json!({ "api_key": api_key, "batch": events });
+        let events = batch.into_iter().map(PostHogEvent::into_payload).collect();
+        self.send_batch(&host, &api_key, events).await;
+    }
+
+    async fn send_batch(&self, host: &str, api_key: &str, events: Vec<Value>) -> bool {
+        if events.is_empty() || !self.config.get().privacy.usage_diagnostics {
+            return false;
+        }
         let url = format!("{host}/batch/");
-        let _ = self.http.post(url).json(&body).send().await;
+        let body = json!({ "api_key": api_key, "batch": events });
+        self.http
+            .post(url)
+            .json(&body)
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success())
     }
 }
 
@@ -398,6 +439,8 @@ mod consent_tests {
         let context = global_context("1.2.3");
         assert!(safe_exception(event.clone(), &context, false).is_none());
         let safe = safe_exception(event, &context, true).unwrap();
+        assert_eq!(safe.properties()["$process_person_profile"], json!(false));
+        assert_eq!(safe.properties()["$geoip_disable"], json!(true));
         let serialized = serde_json::to_string(&safe).unwrap();
         assert!(!serialized.contains("secret chat text"));
         assert!(!serialized.contains("alice"));
@@ -442,13 +485,13 @@ mod consent_tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(Database::open(dir.path()).unwrap());
         let config = Arc::new(ConfigStore::open(dir.path(), db.clone()));
-        let mgr = TelemetryManager::new("0.1.0", "id".into(), config, db);
+        let mgr = TelemetryManager::new("0.1.0", config, db);
         mgr.track("app_started", Map::new());
         assert!(mgr.posthog_queue.lock().is_empty());
     }
 
     #[test]
-    fn diagnostics_enabled_queues_events() {
+    fn usage_events_get_fresh_ids_and_opt_out_clears_buffered_diagnostics() {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(Database::open(dir.path()).unwrap());
         let config = Arc::new(ConfigStore::open(dir.path(), db.clone()));
@@ -459,8 +502,23 @@ mod consent_tests {
             ..PrivacyConfig::default()
         };
         config.save(cfg).unwrap();
-        let mgr = TelemetryManager::new("0.1.0", "id".into(), config, db);
+        let mgr = TelemetryManager::new("0.1.0", config.clone(), db);
         mgr.track("app_started", Map::new());
-        assert_eq!(mgr.posthog_queue.lock().len(), 1);
+        mgr.track("app_started", Map::new());
+        let events = std::mem::take(&mut *mgr.posthog_queue.lock());
+        let events: Vec<_> = events.into_iter().map(PostHogEvent::into_payload).collect();
+        assert_eq!(events.len(), 2);
+        assert_ne!(events[0]["distinct_id"], events[1]["distinct_id"]);
+        for event in events {
+            assert_eq!(event["properties"]["$process_person_profile"], json!(false));
+            assert_eq!(event["properties"]["$geoip_disable"], json!(true));
+        }
+
+        mgr.track("app_started", Map::new());
+        mgr.time("chat_open", Instant::now());
+        config.save(AppConfig::default()).unwrap();
+        mgr.apply_consent();
+        assert!(mgr.posthog_queue.lock().is_empty());
+        assert!(mgr.performance.drain_timings().is_empty());
     }
 }

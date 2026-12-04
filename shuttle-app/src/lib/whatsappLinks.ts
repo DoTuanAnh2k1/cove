@@ -23,9 +23,18 @@ export function whatsappChatUrl(remoteId: string | null | undefined): string | n
 }
 
 /**
- * What a call button does for a network that places no calls itself. GOWA has no call route, so
- * the honest fallback is WhatsApp's own chat, where the phone or the desktop app starts the call.
- * The message says where the call happens either way.
+ * The chat inside WhatsApp Web, which is what Shuttle's embedded call window loads. Same phone
+ * JID rule as `whatsappChatUrl`: a LID's digits are WhatsApp-internal and must not be dialled.
+ */
+export function whatsappWebChatUrl(remoteId: string | null | undefined): string | null {
+  const digits = phoneDigitsFromRemoteId(remoteId);
+  return digits ? `https://web.whatsapp.com/send?phone=${digits}` : null;
+}
+
+/**
+ * What a call button offers for a network that places no calls itself. GOWA has no outbound
+ * call route, so the call runs in WhatsApp Web inside Shuttle, and WhatsApp's own apps stay
+ * one menu item away for anyone who prefers them.
  */
 export function whatsappCallFallback(
   mode: 'audio' | 'video',
@@ -36,7 +45,7 @@ export function whatsappCallFallback(
   return {
     url,
     message: url
-      ? `${kind} calls start in WhatsApp. Opening this chat there.`
-      : `${kind} calls start in WhatsApp on your phone. Shuttle has no number for this contact.`,
+      ? `${kind} calls run in WhatsApp Web, inside Shuttle. The first call links this account once.`
+      : `${kind} calls run in WhatsApp Web inside Shuttle. Shuttle has no number for this contact.`,
   };
 }

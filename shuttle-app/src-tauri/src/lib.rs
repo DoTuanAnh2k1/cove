@@ -16,6 +16,7 @@ mod telemetry;
 mod translate;
 mod tray;
 mod updates;
+mod whatsapp_call;
 
 use commands::{init_state, AppState, APP_HANDLE};
 use tauri::{Manager, RunEvent, WindowEvent};
@@ -46,7 +47,7 @@ pub(crate) fn prepare_main_window<R: tauri::Runtime>(
     }
     #[cfg(not(target_os = "macos"))]
     apply_window_icon(win)?;
-    permissions::allow_microphone(win)
+    permissions::install(win)
 }
 
 /// Shrink WebKit's memory footprint for a local messaging UI: the smallest cache model, no
@@ -161,6 +162,7 @@ pub fn run() {
             commands::get_messages,
             commands::send_message,
             commands::send_attachment,
+            commands::retry_message,
             commands::apply_message_op,
             commands::translate_text,
             commands::mark_read,
@@ -176,6 +178,7 @@ pub fn run() {
             commands::accept_call,
             commands::reject_call,
             commands::hangup_call,
+            whatsapp_call::open_whatsapp_call,
             commands::total_unread,
             commands::current_call,
             commands::unread_by_account,
@@ -183,6 +186,8 @@ pub fn run() {
             commands::submit_auth,
             commands::get_app_config,
             commands::save_app_config,
+            commands::set_api_key,
+            commands::get_giphy_key,
             commands::list_workspaces,
             commands::create_workspace,
             commands::rename_workspace,

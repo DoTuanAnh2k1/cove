@@ -561,6 +561,120 @@ fn jids_of<'a>(remote: &'a str, alts: &'a [String]) -> Vec<&'a str> {
     v
 }
 
+// ---------------------------------------------------------------------------------------------
+// Previews and the @mentions inside them
+// ---------------------------------------------------------------------------------------------
+
+/// Byte ranges of the `@<digits>` tokens in a preview: the digits are 5 to 16 of them, sit
+/// directly after an `@` that starts a word, and are not followed by another digit. The UI
+/// splits message text on the same rule, so a preview and its bubble agree on what a mention is.
+fn mention_spans(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'@' {
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        let starts_word = i == 0
+            || !text[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        if starts_word && (5..=16).contains(&(end - i - 1)) {
+            out.push((i, end));
+        }
+        i = end.max(i + 1);
+    }
+    out
+}
+
+/// The name a mention of these digits is written with, or None when nobody known matches.
+fn mention_label(conn: &Connection, digits: &str, jid: &str, self_mention: bool) -> Option<String> {
+    if self_mention {
+        return Some("You".to_string());
+    }
+    // A fact names the person; without one the token's own digits are the person.
+    let candidates = std::iter::once(jid.to_string())
+        .chain(std::iter::once(digits.to_string()))
+        .chain(std::iter::once(format!("{digits}@s.whatsapp.net")));
+    for probe in candidates {
+        if probe.is_empty() {
+            continue;
+        }
+        let name: Option<String> = conn
+            .query_row(
+                "SELECT display_name FROM contacts WHERE remote_id = ?1",
+                params![probe],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some(name) = name {
+            let t = name.trim();
+            if !t.is_empty() && !is_placeholder_title(t, &probe) {
+                return Some(t.to_string());
+            }
+        }
+    }
+    // A LID token's person is stored under the phone JID: match the digits at a JID's start.
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT display_name FROM contacts WHERE remote_id LIKE ?1 || '@%' LIMIT 1",
+            params![digits],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    found
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty() && !is_placeholder_title(n, digits))
+}
+
+/// A preview with each `@<digits>` mention replaced by the name the address book knows, so a
+/// group preview reads `@Sarah` and not her number. A mention nobody known matches stays as it
+/// was written. The inbox file holds one account's rows, which is why no account filter is needed.
+fn preview_with_mention_names(conn: &Connection, preview: &str, metadata: &Value) -> String {
+    let spans = mention_spans(preview);
+    if spans.is_empty() {
+        return preview.to_string();
+    }
+    let facts = metadata.get("mentions").and_then(Value::as_array);
+    let mut out = String::with_capacity(preview.len());
+    let mut last = 0;
+    for (start, end) in spans {
+        let digits = &preview[start + 1..end];
+        let fact = facts.and_then(|list| {
+            list.iter()
+                .find(|f| f.get("token").and_then(Value::as_str) == Some(digits))
+        });
+        let is_self = fact
+            .and_then(|f| f.get("self"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let jid = fact
+            .and_then(|f| f.get("jid"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(label) = mention_label(conn, digits, jid, is_self) else {
+            continue;
+        };
+        out.push_str(&preview[last..start]);
+        out.push('@');
+        out.push_str(&label);
+        last = end;
+    }
+    out.push_str(&preview[last..]);
+    out
+}
+
 fn matches_identity(identity: Option<&str>, remote: &str, alts: &[String]) -> bool {
     let Some(identity) = identity else {
         return false;
@@ -820,7 +934,7 @@ fn merge_conversations(
             let keep = |v: Option<String>| v.filter(|x| !from_me && !x.trim().is_empty());
             Some((
                 t,
-                message_preview(&body, &meta),
+                preview_with_mention_names(conn, &message_preview(&body, &meta), &meta),
                 PreviewSource {
                     from_me,
                     sender_id: keep(sid),
@@ -1679,7 +1793,7 @@ impl Database {
             let stored_at = last.as_deref().and_then(parse_stored_datetime);
             let meta: Value =
                 serde_json::from_str(&meta_raw).unwrap_or_else(|_| serde_json::json!({}));
-            let preview = message_preview(&body, &meta);
+            let preview = preview_with_mention_names(&conn, &message_preview(&body, &meta), &meta);
             let advance = stored_at.is_none_or(|s| msg_at >= s);
             let new_at = later(stored_at, Some(msg_at));
             if advance
@@ -2072,7 +2186,9 @@ fn preview_comes_from(conn: &Connection, l: &Lite, msg: &Message) -> Result<bool
 /// Re-derive the preview from the newest stored message. Chat time never moves (R2).
 fn rederive_preview(conn: &Connection, l: &Lite) -> Result<Conversation, DbError> {
     let newest = newest_message_locked(conn, &l.id)?;
-    let preview = newest.as_ref().map(|m| message_preview(&m.body, &m.metadata));
+    let preview = newest.as_ref().map(|m| {
+        preview_with_mention_names(conn, &message_preview(&m.body, &m.metadata), &m.metadata)
+    });
     conn.execute(
         "UPDATE conversations SET last_message_preview = ?1, updated_at = ?2 WHERE id = ?3",
         params![preview, ts_string(Utc::now()), l.id],
@@ -2434,11 +2550,12 @@ fn ingest_locked(
 
     let baseline = inbox_baseline(conn)?;
     let marker_before = effective_marker(lite.read_through, baseline, lite.unread_keep);
+    let preview = preview_with_mention_names(conn, preview, &msg.metadata);
     apply_time_and_preview(
         conn,
         &lite,
         Some(msg.timestamp),
-        Some(preview),
+        Some(&preview),
         Some(&PreviewSource::of_message(&msg)),
     )?;
     let mut notify_eligible = false;

@@ -9,6 +9,55 @@ Versions **0.0.1–0.0.9** reconstruct the development history from Cursor agent
 
 ## [Unreleased]
 
+### Changed
+- GOWA moves from v9.9.0 to v9.12.0 and is built from the pinned commit with a small Shuttle patch (see `connectors/gowa/README.md`). The checksums cover the stock download used as a fallback. signal-cli and TDLib already fetch their latest release.
+- Opt-in diagnostics use fresh event IDs and disable PostHog person profiles and IP-based location enrichment. A separate monthly event counts active installations using a rotating random ID.
+- Inbox search ranks matching chat and contact names first, tolerates a one-character typo in longer names, and shows message text before filenames.
+- Each reaction emoji shows its own count. Click it to see who reacted with that emoji.
+
+### Fixed
+- Live WhatsApp images, videos, documents and status posts show WhatsApp's own preview before you download them, instead of a plain icon. GOWA now forwards the preview WhatsApp embeds in each message, and the connector stores it with no extra download. PDFs and documents show the centre of their first page above the file name, also after download. Needs the updated WhatsApp component.
+- Periodic CPU, memory, and chat operation diagnostics run on schedule when usage diagnostics are enabled.
+- Typing in inbox search keeps focus in the search box. Press Enter to open the top result, or click a result. Opening either clears the query.
+- The unread count now shows on the taskbar/window-list icon and the tray icon on Linux desktops without a native badge API (Cinnamon, GNOME, KDE): a red count badge is drawn in the top-left corner of the icon. Windows overlay and macOS dock badge are unchanged.
+
+### Added
+- Click the sender name above a group message to see their profile and available phone number. Choose Message to open a direct chat on the same account.
+- A conversation with unsent text in its message box now shows `Draft: <text>` in the conversation list instead of the last message, so a half-written reply is not forgotten. The line updates as you type and goes back to the last message once the box is empty or the message is sent.
+
+### Fixed
+- Typing anywhere in an open conversation (after clicking a message or the empty thread) now goes into the message box, and opening a conversation puts the cursor there. Other fields, buttons, menus and dialogs keep their own keys.
+- Groups you have joined but where nobody has posted yet no longer go missing from the conversations list: the connector reports every group GOWA lists in `/user/my/groups` as a chat, instead of only the ones that already have a message row.
+- An incoming call card no longer stays on screen after the call is gone. GOWA v9.9.0 sends no end-of-call webhook (`call.offer` is the only call event it has), so the connector now ends the call it remembers after 45 seconds (WhatsApp's ring length), the card has the same limit of its own, and a `call.ended` from one account can no longer clear another account's ringing call. A reject GOWA refuses because the call already ended also drops the card.
+- In group messages, an @mention is now the person's name in the accent colour with a leading `@` and no background highlight behind it.
+- A group's last-message preview shows the name of the person an @mention names (`@Sarah Chen`) instead of the raw `@<number>` token, falling back to the number only when nobody known matches.
+- The WhatsApp connector no longer silently drops the app's call requests (start, accept, reject, hangup) or GOWA's `call.offer` webhook. A reject now reaches the caller instead of vanishing.
+- The OpenRouter and Giphy API keys are no longer saved as plain text in `config.json` and `app.sqlite`. They now live in the OS keyring (0600 file fallback), `config.json` is owner-only, and existing keys are moved over and scrubbed on first start. Settings shows only the first and last three characters of a saved key, with a Remove button; paste a new key to replace it.
+
+### Changed
+- WhatsApp calls now run inside Shuttle: the call buttons keep their anchored menu, with **Call in Shuttle** beside **Open in WhatsApp**. The new item opens a small WhatsApp Web window for that account, which is created when you press it and destroyed when it closes, so idle memory is unchanged. Each WhatsApp account links WhatsApp Web once (scan the QR code the window shows) and stays signed in; the window then opens the contact's chat and presses the audio or video call button for you.
+- WhatsApp background upkeep is lighter: contacts, chat settings and groups reload every 5 minutes (was every minute) once an account has settled for 10 minutes, and the connector logs only when contacts or pinned chats actually change instead of on every reload. Linking and reconnecting still retry every minute.
+- Recording a voice note no longer splits the mic button in two. The mic becomes a pause button with a stop button beside it (send stays greyed out); after stop, only Send and a Delete button remain.
+
+### Added
+- Incoming WhatsApp calls ring in a notification-style card with **Reject** (which tells the caller through GOWA) and **Answer** (which opens the call window on that chat). Incoming group calls show the group.
+- The embedded WhatsApp Web call window gets the microphone and the camera, and only while it is on `web.whatsapp.com`. The app UI keeps the microphone and never gets the camera. macOS adds the camera usage description and entitlement; Windows needs no prompt.
+- A failed outgoing message (text or attachment, including voice notes) shows a rotating-arrow retry icon beside the red `!` (it spins while the retry is in flight). It sends the same bubble again instead of adding a second one.
+- Voice notes and audio show a WhatsApp-style waveform of the clip's levels in a fixed-width bubble, with a moving playhead, click-to-seek, and a speed button (1×, 1.5×, 2×, 3×, 4×). The speed you pick is remembered and applies to every clip, including after a restart.
+- Videos in a chat use a small built-in player (play, seek, time, mute, full screen). Full screen keeps the video playing; Esc or the button leaves it. Starting one clip pauses the one before.
+
+### Fixed
+- A voice note or other media with no caption no longer shows its own label ("🎵 Audio", "📷 Photo") as text under the player or picture, when a sync had saved that label as the message body.
+- Audio messages you send were hard to see: the play button, waveform, playhead and speed button were accent-coloured on the accent-coloured bubble. They are white on the accent now.
+- Dev builds ran a downloaded copy of the connector scripts instead of the ones in `connectors/`, so edits there never took effect. Debug builds now prefer the checkout's scripts.
+- Retrying a voice note recorded before the WAV change no longer fails with "your audio type is not allowed": the connector converts any audio the gateway rejects (WebM, MP4) to Ogg/Opus with ffmpeg before sending.
+- Voice notes and audio showed a nonsense length such as `1536:09`: a recording has no length in its header, so the length now comes from the decoded audio.
+- Voice notes need `ffmpeg` to be turned into a WhatsApp voice note. The `.deb` and `.rpm` now depend on it. The connector also finds it in Homebrew's folders (a Mac app does not see them on `PATH`) and in Shuttle's components folder, and a missing `ffmpeg` fails the send with the install command instead of a gateway error.
+- Voice notes are sent as 16 kHz mono WAV: the WhatsApp gateway rejected the recorder's WebM ("your audio type is not allowed"), so nothing was delivered.
+- Voice notes no longer end with "The recording was empty": the microphone now goes through the audio engine before it reaches the recorder, because recording the raw stream gave the Linux webview an empty file on a fresh microphone.
+- Received audio and video that sometimes would not play now always start: clips are read once and played from memory instead of streamed through the webview's file protocol (media CSP allows `blob:`). The same applies in the media viewer.
+- Drafts stay with their chat: opening a chat from a search hit no longer carries the previous chat's unsent text into it, and switching chats within a moment of typing no longer loses the draft you just left.
+
 ## [0.7.0] - 2026-11-24
 
 ### Added

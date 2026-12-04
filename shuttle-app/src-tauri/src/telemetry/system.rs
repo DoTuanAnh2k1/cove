@@ -12,16 +12,24 @@ pub fn global_context(app_version: &str) -> Map<String, Value> {
         json!(crate::env::telemetry_environment()),
     );
     ctx.insert("release".into(), json!(format!("shuttle@{app_version}")));
-    if let Some(commit) = crate::env::git_commit() {
+    if let Some(commit) = crate::env::git_commit().filter(|commit| {
+        (7..=64).contains(&commit.len()) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }) {
         ctx.insert("git_commit".into(), json!(commit));
     }
     ctx.insert("os".into(), json!(std::env::consts::OS));
     ctx.insert("architecture".into(), json!(std::env::consts::ARCH));
     ctx.insert(
-        "cpu_core_count".into(),
-        json!(std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)),
+        "cpu_core_bucket".into(),
+        json!(
+            match std::thread::available_parallelism().map(|n| n.get()) {
+                Ok(1..=4) => "1_4",
+                Ok(5..=8) => "5_8",
+                Ok(9..=16) => "9_16",
+                Ok(_) => "17_plus",
+                Err(_) => "unknown",
+            }
+        ),
     );
     ctx.insert("ram_bucket".into(), json!(ram_bucket()));
     ctx

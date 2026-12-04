@@ -4,8 +4,11 @@
 //! treats that as a permission request and, left alone, denies it: WebKitGTK waits for the
 //! `permission-request` signal and denies when nothing handles it, and WebView2 leaves the
 //! answer to a browser prompt a desktop app cannot draw. Shuttle grants its own UI the
-//! microphone so recording starts without a settings trip, and keeps every other request on
-//! the engine's default.
+//! microphone so recording starts without a settings trip, grants the embedded WhatsApp Web
+//! call window the microphone and the camera, and keeps every other request on the engine's
+//! default.
+
+use crate::whatsapp_call;
 
 /// A capability a webview can request from the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,12 +18,60 @@ pub enum Capability {
     Other,
 }
 
+/// Which webview is asking. A grant is scoped to one surface, so a microphone or camera
+/// allowance for the call window never reaches the app UI or any other page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+    /// Shuttle's own UI.
+    Main,
+    /// The embedded WhatsApp Web window a call runs in.
+    WhatsAppCall,
+    /// Anything else, including a webview Shuttle did not create.
+    Other,
+}
+
+impl Surface {
+    /// The surface a Tauri window label belongs to.
+    pub fn from_label(label: &str) -> Self {
+        match label {
+            "main" => Surface::Main,
+            label if whatsapp_call::is_call_window(label) => Surface::WhatsAppCall,
+            _ => Surface::Other,
+        }
+    }
+}
+
 /// Whether a request may be granted.
 ///
-/// Only audio capture, and only from a URL Shuttle itself serves. Camera, location,
-/// notifications and everything else keep the webview's default answer.
-pub fn allows(capability: Capability, request_url: Option<&str>) -> bool {
-    capability == Capability::Microphone && request_url.is_some_and(is_app_url)
+/// The app UI gets audio capture, so recording works. The WhatsApp call window gets audio and
+/// video, because that is what a call is. Camera never reaches the app UI, and no surface gets
+/// capture from a URL it should not be on. Location, notifications and everything else keep
+/// the webview's default answer.
+pub fn allows(capability: Capability, request_url: Option<&str>, surface: Surface) -> bool {
+    match (surface, capability) {
+        (Surface::Main, Capability::Microphone) => request_url.is_some_and(is_app_url),
+        (Surface::WhatsAppCall, Capability::Microphone | Capability::Camera) => {
+            request_url.is_some_and(is_whatsapp_web_url)
+        }
+        _ => false,
+    }
+}
+
+/// The one site the call window may show, so a redirect elsewhere cannot borrow its grants.
+pub fn is_whatsapp_web_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let host = host_port
+        .rsplit_once(':')
+        .map(|(host, _)| host)
+        .unwrap_or(host_port);
+    host.eq_ignore_ascii_case("web.whatsapp.com")
 }
 
 /// One of the URLs Shuttle serves its own UI from: the `tauri` protocol on Linux and macOS,
@@ -46,35 +97,40 @@ pub fn is_app_url(url: &str) -> bool {
     }
 }
 
-/// Grants the microphone to the main window's webview. Call once, when the window exists.
-pub fn allow_microphone<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Result<()> {
+/// Grants capture to one window under the policy for the surface its label names. Call once,
+/// when the window exists and before it loads anything. The label decides, so no caller can
+/// hand the app UI the call window's grant.
+pub fn install<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Result<()> {
+    let surface = Surface::from_label(window.label());
+
     #[cfg(target_os = "linux")]
     {
-        window.with_webview(|platform| install_on(&platform.inner()))
+        window.with_webview(move |platform| install_on(&platform.inner(), surface))
     }
 
     #[cfg(windows)]
     {
-        window.with_webview(|platform| install_on(&platform.controller()))
+        window.with_webview(move |platform| install_on(&platform.controller(), surface))
     }
 
     #[cfg(target_os = "macos")]
     {
-        // wry answers `requestMediaCapturePermissionForOrigin` with Grant already, so macOS
-        // needs the bundle's NSMicrophoneUsageDescription and nothing from this module.
-        let _ = window;
+        // wry answers `requestMediaCapturePermissionForOrigin` with Grant for every origin, so
+        // macOS needs the bundle's usage descriptions and entitlements and cannot narrow the
+        // grant per window from here. See docs/platforms.md for that gap.
+        let _ = (window, surface);
         Ok(())
     }
 }
 
 #[cfg(target_os = "linux")]
-fn install_on(webview: &webkit2gtk::WebView) {
+fn install_on(webview: &webkit2gtk::WebView, surface: Surface) {
     use webkit2gtk::glib::{object::Cast, Object};
     use webkit2gtk::{
         PermissionRequestExt, UserMediaPermissionRequest, UserMediaPermissionRequestExt, WebViewExt,
     };
 
-    webview.connect_permission_request(|webview, request| {
+    webview.connect_permission_request(move |webview, request| {
         let object: &Object = request.upcast_ref();
         let Some(media) = object.downcast_ref::<UserMediaPermissionRequest>() else {
             // Location, notifications and the rest keep WebKit's own answer, which is deny.
@@ -87,7 +143,7 @@ fn install_on(webview: &webkit2gtk::WebView) {
         } else {
             Capability::Other
         };
-        if allows(capability, webview.uri().as_deref()) {
+        if allows(capability, webview.uri().as_deref(), surface) {
             request.allow();
         } else {
             request.deny();
@@ -97,7 +153,10 @@ fn install_on(webview: &webkit2gtk::WebView) {
 }
 
 #[cfg(windows)]
-fn install_on(controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller) {
+fn install_on(
+    controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+    surface: Surface,
+) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
         COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
@@ -112,7 +171,7 @@ fn install_on(controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreW
     let mut token = 0i64;
     unsafe {
         let _ = core.add_PermissionRequested(
-            &PermissionRequestedEventHandler::create(Box::new(|_, args| {
+            &PermissionRequestedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else {
                     return Ok(());
                 };
@@ -127,7 +186,7 @@ fn install_on(controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreW
                 let mut raw = PWSTR::null();
                 args.Uri(&mut raw)?;
                 let url = take_pwstr(raw);
-                let state = if allows(capability, Some(&url)) {
+                let state = if allows(capability, Some(&url), surface) {
                     COREWEBVIEW2_PERMISSION_STATE_ALLOW
                 } else {
                     COREWEBVIEW2_PERMISSION_STATE_DENY
@@ -142,7 +201,9 @@ fn install_on(controller: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreW
 
 #[cfg(test)]
 mod tests {
-    use super::{allows, is_app_url, Capability};
+    use super::{allows, is_app_url, is_whatsapp_web_url, Capability, Surface};
+
+    const CALL: &str = "https://web.whatsapp.com/";
 
     #[test]
     fn the_app_ui_is_recognised_on_every_platform() {
@@ -164,24 +225,74 @@ mod tests {
     }
 
     #[test]
+    fn the_call_site_is_recognised_exactly() {
+        assert!(is_whatsapp_web_url("https://web.whatsapp.com"));
+        assert!(is_whatsapp_web_url("https://web.whatsapp.com/send?phone=15551234567"));
+        assert!(is_whatsapp_web_url("https://WEB.whatsapp.com/"));
+        assert!(!is_whatsapp_web_url("http://web.whatsapp.com/"));
+        assert!(!is_whatsapp_web_url("https://web.whatsapp.com.evil.test/"));
+        assert!(!is_whatsapp_web_url("https://evil.test/?x=web.whatsapp.com"));
+        assert!(!is_whatsapp_web_url("https://wa.me/15551234567"));
+        assert!(!is_whatsapp_web_url(""));
+    }
+
+    #[test]
+    fn the_call_window_label_is_its_own_surface() {
+        assert_eq!(Surface::from_label("main"), Surface::Main);
+        assert_eq!(Surface::from_label("whatsapp-call"), Surface::WhatsAppCall);
+        assert_eq!(
+            Surface::from_label("whatsapp-call-5f2a"),
+            Surface::WhatsAppCall
+        );
+        assert_eq!(Surface::from_label("whatsapp-calling"), Surface::Other);
+        assert_eq!(Surface::from_label("settings"), Surface::Other);
+    }
+
+    #[test]
     fn audio_capture_is_allowed_for_the_app_ui() {
-        assert!(allows(Capability::Microphone, Some("tauri://localhost/")));
-        assert!(allows(Capability::Microphone, Some("http://localhost:1420/")));
+        assert!(allows(Capability::Microphone, Some("tauri://localhost/"), Surface::Main));
+        assert!(allows(Capability::Microphone, Some("http://localhost:1420/"), Surface::Main));
     }
 
     #[test]
     fn the_microphone_is_denied_to_any_other_page() {
-        assert!(!allows(
-            Capability::Microphone,
-            Some("https://web.whatsapp.com/")
-        ));
-        assert!(!allows(Capability::Microphone, None));
+        assert!(!allows(Capability::Microphone, Some(CALL), Surface::Main));
+        assert!(!allows(Capability::Microphone, None, Surface::Main));
+        assert!(!allows(Capability::Microphone, Some(CALL), Surface::Other));
     }
 
     #[test]
     fn video_and_unrelated_requests_are_denied_even_from_the_app_ui() {
-        assert!(!allows(Capability::Camera, Some("tauri://localhost/")));
-        assert!(!allows(Capability::Other, Some("tauri://localhost/")));
+        assert!(!allows(Capability::Camera, Some("tauri://localhost/"), Surface::Main));
+        assert!(!allows(Capability::Other, Some("tauri://localhost/"), Surface::Main));
+    }
+
+    #[test]
+    fn the_call_window_gets_the_microphone_and_the_camera_on_whatsapp_web() {
+        for capability in [Capability::Microphone, Capability::Camera] {
+            assert!(allows(capability, Some(CALL), Surface::WhatsAppCall));
+            assert!(allows(
+                capability,
+                Some("https://web.whatsapp.com/send?phone=15551234567"),
+                Surface::WhatsAppCall
+            ));
+        }
+    }
+
+    #[test]
+    fn the_call_window_gets_nothing_off_whatsapp_web() {
+        for capability in [Capability::Microphone, Capability::Camera] {
+            assert!(!allows(capability, Some("https://evil.test/"), Surface::WhatsAppCall));
+            assert!(!allows(capability, Some("tauri://localhost/"), Surface::WhatsAppCall));
+            assert!(!allows(capability, None, Surface::WhatsAppCall));
+        }
+        assert!(!allows(Capability::Other, Some(CALL), Surface::WhatsAppCall));
+    }
+
+    #[test]
+    fn whatsapp_web_gets_no_capture_outside_the_call_window() {
+        assert!(!allows(Capability::Microphone, Some(CALL), Surface::Other));
+        assert!(!allows(Capability::Camera, Some(CALL), Surface::Other));
     }
 }
 
@@ -275,7 +386,7 @@ mod live {
         window.move_(-100, -100);
         window.show_all();
         if grant {
-            super::install_on(&webview);
+            super::install_on(&webview, super::Surface::Main);
         }
         webview.connect_load_failed(|_, _, url, error| {
             eprintln!("load failed: {url} {error}");

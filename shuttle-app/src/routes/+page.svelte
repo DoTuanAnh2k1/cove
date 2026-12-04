@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { jidUser } from '$lib/mentions';
+  import { formatPhone, senderLabel } from '$lib/senderIdentity';
+  import { contactTitle } from '$lib/contactPicker';
   import { messageSnippet } from '$lib/messageSnippet';
   import { MessageCache } from '$lib/messageCache';
   import {
@@ -52,14 +55,18 @@
     readMessageMedia,
     restoreBackup,
     saveAppConfig,
+    setApiKey,
     scheduleMessage,
     translateText,
     searchMessages,
     senderContact,
     sendMessage,
     sendAttachment,
+    retryMessage,
     starMessage,
     startCall,
+    startConversation,
+    openWhatsAppCall,
     submitAuth,
     syncConversation,
     totalUnread,
@@ -74,8 +81,10 @@
   } from '$lib/api';
   import AccountSetup from '$lib/components/AccountSetup.svelte';
   import CallPanel from '$lib/components/CallPanel.svelte';
+  import IncomingCallCard from '$lib/components/IncomingCallCard.svelte';
   import ChatPanel from '$lib/components/ChatPanel.svelte';
   import ContactDetails from '$lib/components/ContactDetails.svelte';
+  import SenderProfile from '$lib/components/SenderProfile.svelte';
   import ContextMenu from '$lib/components/ContextMenu.svelte';
   import DeleteMessagesDialog from '$lib/components/DeleteMessagesDialog.svelte';
   import EditMessageDialog from '$lib/components/EditMessageDialog.svelte';
@@ -91,6 +100,7 @@
     type TranslationView,
   } from '$lib/messageActions';
   import { toast } from '$lib/toast.svelte';
+  import { phoneDigitsFromRemoteId } from '$lib/whatsappLinks';
   import ConversationList from '$lib/components/ConversationList.svelte';
   import RemindModal from '$lib/components/RemindModal.svelte';
   import QuickSwitch from '$lib/components/QuickSwitch.svelte';
@@ -110,7 +120,7 @@
   import { initTelemetry, markAppReady } from '$lib/telemetry';
   import { selectionContext, urlsIn } from '$lib/structuredText';
   import { compareConversations, convTime } from '$lib/conversationOrder';
-  import { draftFor, loadUiState, saveDraft, saveUiPlace } from '$lib/uiState';
+  import { allDrafts, draftFor, loadUiState, saveDraft, saveUiPlace } from '$lib/uiState';
   import {
     CONNECTOR_COLORS,
     type Account,
@@ -120,6 +130,8 @@
     type CallState,
     type ConnectorInfo,
     type Conversation,
+    type ContactProfile,
+    type SenderContact,
     type UpdateCheck,
     type ForwardRule,
     type ForwardRuleDraft,
@@ -131,6 +143,7 @@
     type ReactionGroup,
     type ScheduledMessage,
     type SearchMessageHit,
+    type SearchNameHit,
     type SearchScope,
     type StatusItem,
     type Workspace,
@@ -242,9 +255,27 @@
   );
   const hasUpdates = $derived(visibleStatuses.length > 0 || channelConversations.length > 0);
   let searchScope = $state<SearchScope>('global');
+  let searchNameHits = $state<SearchNameHit[]>([]);
+  let searchGeneration = 0;
+  let pendingSearch: Promise<void> | undefined;
+  let searchLoading = $state(false);
+  let searchError = $state('');
   let searchMessageHits = $state<SearchMessageHit[]>([]);
   let activeCall = $state<CallState | null>(null);
+  /** An incoming call waits here until it is answered or rejected; answering opens the call window. */
+  let incomingCall = $state<CallState | null>(null);
   let draft = $state('');
+  /** Bumped whenever a parked draft is saved, so the list's "Draft:" lines re-read them. */
+  let draftsTick = $state(0);
+  const listDrafts = $derived.by(() => {
+    void draftsTick;
+    const drafts = allDrafts();
+    if (selectedConversationId) {
+      if (draft.trim()) drafts[selectedConversationId] = draft;
+      else delete drafts[selectedConversationId];
+    }
+    return drafts;
+  });
   /**
    * What the previous window had open. Restored once the first list load has rows to find it in,
    * which is what makes a window rebuilt from the tray come back looking like the one that left.
@@ -289,10 +320,37 @@
     }
   }
   let panelOpen = $state(false);
-  /** Contact details: of the open chat, or of a group member (their chat, or a transient one). */
-  let contactView = $state<
-    { of: 'chat' } | { of: 'sender'; conversation: Conversation; transient: boolean } | null
-  >(null);
+  let contactView = $state(false);
+  let senderView = $state<{
+    groupId: string;
+    accountId: string;
+    senderId: string;
+    phoneJid: string | null;
+    label: string;
+    anchor: HTMLElement | null;
+    rect: { left: number; top: number; bottom: number };
+  } | null>(null);
+  let senderDetails = $state<SenderContact | null>(null);
+  let refreshedSenderProfile = $state<ContactProfile | null>(null);
+  let senderBusy = $state(false);
+  let senderError = $state('');
+  let senderRequest = 0;
+  const senderChat = $derived(senderDetails?.conversation);
+  const senderAddress = $derived(senderDetails?.contact);
+  const senderProfile = $derived(
+    refreshedSenderProfile ?? (senderChat?.metadata?.contact_profile ?? senderAddress?.metadata?.contact_profile ?? {}) as ContactProfile
+  );
+  const senderTitle = $derived(senderAddress ? contactTitle(senderAddress) : senderChat?.title || senderView?.label || '');
+  const senderAvatar = $derived((senderChat && conversationAvatar(senderChat)) ?? senderAddress?.avatar_url ?? null);
+  const senderPhone = $derived.by(() => {
+    if (senderProfile.phone) return senderProfile.phone;
+    if (accounts.find((account) => account.id === senderView?.accountId)?.connector_id !== 'whatsapp') return '';
+    const aliases = senderChat?.metadata?.alt_remote_ids;
+    const ids = [senderChat?.remote_id, senderAddress?.remote_id, senderView?.phoneJid, senderView?.senderId,
+      ...(Array.isArray(aliases) ? aliases.filter((id): id is string => typeof id === 'string') : [])];
+    const digits = ids.map(phoneDigitsFromRemoteId).find(Boolean);
+    return digits ? formatPhone(digits) : '';
+  });
   let narrowWidth = $state(false);
   let isPhone = $state(false);
   let menuOpen = $state(false);
@@ -756,7 +814,7 @@
       applyWindow(openWindow(page));
       messagesLoading = false;
     }
-    const conv = conversations.find((c) => c.id === convId);
+    const conv = selectedConversationId === convId ? selectedConversation : conversations.find((c) => c.id === convId);
     if (conv) {
       syncConversation(conv.account_id, conv.id).catch(() => {});
     }
@@ -838,13 +896,25 @@
     }
   }
 
-  async function selectConversation(id: string) {
+  /** Park the open chat's unsent text and show the draft of the chat being opened. */
+  function swapDraft(nextId: string) {
+    window.clearTimeout(draftSaveTimer);
+    if (hydrated && selectedConversationId && selectedConversationId !== nextId) {
+      saveDraft(selectedConversationId, draft);
+      draftsTick++;
+    }
+    draft = draftFor(nextId);
+  }
+
+  async function selectConversation(id: string, result?: Conversation) {
+    if (result) startedChat = result;
     if (selectedConversationId && !messagesLoading) messageCache.set(selectedConversationId, messages);
+    swapDraft(id);
     selectedConversationId = id;
-    draft = draftFor(id);
     listFocusId = id;
     mobileView = 'thread';
-    contactView = null;
+    contactView = false;
+    closeSender();
     const cached = messageCache.get(id);
     messages = cached ?? [];
     hasOlder = false;
@@ -852,7 +922,7 @@
     loadingOlder = false;
     loadingNewer = false;
     messagesLoading = !cached;
-    const conv = conversations.find((c) => c.id === id);
+    const conv = selectedConversation;
     const load = loadMessages(id).catch((e) => {
       if (selectedConversationId === id) messagesLoading = false;
       throw e;
@@ -862,15 +932,15 @@
   }
 
   async function openStartedChat(conv: Conversation) {
-    startedChat = conv;
-    searchQuery = '';
-    searchMessageHits = [];
-    await selectConversation(conv.id);
+    clearSearch();
+    await selectConversation(conv.id, conv);
     reloadConversationList().catch(() => {});
   }
 
   async function selectAccount(id: string | null) {
+    closeSender();
     selectedAccountId = id;
+    if (!id) searchScope = 'global';
     selectedConversationId = null;
     listFocusId = null;
     showArchived = false;
@@ -882,32 +952,81 @@
   }
 
   function selectMobileTab(tab: 'inbox' | 'settings') {
+    closeSender();
     mobileTab = tab;
     mobileView = 'list';
     selectedConversationId = null;
     clearMessages();
   }
 
-  async function handleSearch(q: string) {
+  function clearSearch() {
+    searchGeneration++;
+    pendingSearch = undefined;
+    searchLoading = false;
+    searchError = '';
+    searchQuery = '';
+    searchNameHits = [];
+    searchMessageHits = [];
+  }
+
+  function handleSearch(q: string) {
+    clearSearch();
     searchQuery = q;
-    if (!q) {
-      searchMessageHits = [];
-      await reloadConversationList();
-      return;
-    }
-    const results = await searchMessages(
-      q,
-      searchScope,
-      searchScope === 'account' ? selectedAccountId ?? undefined : undefined,
-      searchScope === 'conversation' ? selectedConversationId ?? undefined : undefined
-    );
-    conversations = sortConversations(results.conversations);
-    searchMessageHits = results.messages;
+    if (!q) return reloadConversationList();
+    if (!q.trim()) return;
+    searchLoading = true;
+    const generation = searchGeneration;
+    pendingSearch = (async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 120));
+      if (generation !== searchGeneration) return;
+      const results = await searchMessages(
+        q,
+        searchScope,
+        searchScope === 'account' ? selectedAccountId ?? undefined : undefined
+      );
+      if (generation !== searchGeneration) return;
+      searchNameHits = results.names;
+      searchMessageHits = results.messages;
+    })().catch((error) => {
+      if (generation !== searchGeneration) return;
+      searchError = 'Could not search. Try again.';
+      console.error('Search failed', error);
+    }).finally(() => {
+      if (generation === searchGeneration) searchLoading = false;
+    });
+    return pendingSearch;
   }
 
   async function handleSearchScope(scope: SearchScope) {
     searchScope = scope;
     if (searchQuery) await handleSearch(searchQuery);
+  }
+
+  async function openSearchName(hit: SearchNameHit) {
+    const generation = searchGeneration;
+    let conv: Conversation;
+    try {
+      conv = 'conversation' in hit
+        ? hit.conversation
+        : await startConversation(hit.contact.account_id, hit.contact.remote_id, contactTitle(hit.contact));
+    } catch (error) {
+      if (generation !== searchGeneration) return;
+      searchError = 'Could not open this contact.';
+      console.error('Could not open search result', error);
+      return;
+    }
+    if (generation !== searchGeneration) return;
+    await openSearchedConversation(conv);
+  }
+
+  async function submitSearch() {
+    const generation = searchGeneration;
+    await pendingSearch;
+    if (generation !== searchGeneration) return;
+    const [name] = searchNameHits;
+    const [message] = searchMessageHits;
+    if (name) await openSearchName(name);
+    else if (message) await jumpToSearchHit(message);
   }
 
   /**
@@ -929,25 +1048,44 @@
     await show();
   }
 
+  async function openSearchedConversation(conv: Conversation) {
+    clearSearch();
+    const opened = selectConversation(conv.id, conv);
+    await tick();
+    if (!searchQuery && selectedConversationId === conv.id) threadView?.focusComposer();
+    void reloadConversationList();
+    await opened;
+  }
+
   async function jumpToSearchHit(hit: SearchMessageHit) {
-    const convId = hit.message.conversation_id;
-    selectedConversationId = convId;
-    mobileView = 'thread';
-    searchQuery = '';
-    searchMessageHits = [];
-    await activateAccount(hit.account_id);
-    await refresh();
-    await loadMessages(convId);
-    await jumpToMessage(hit.message.id);
+    await openSearchedConversation(hit.conversation);
+    if (selectedConversationId === hit.conversation.id && !searchQuery) await jumpToMessage(hit.message.id);
   }
 
   async function handleStartCall(mode: 'audio' | 'video') {
     if (!selectedConversation) return;
     try {
       activeCall = await startCall(selectedConversation.account_id, selectedConversation.id, mode);
-      contactView = null;
+      contactView = false;
     } catch (e) {
       console.error(e);
+    }
+  }
+
+  /**
+   * Answer an inbound call in the embedded WhatsApp Web window on the caller's chat. GOWA has
+   * no accept route, so the web client is what joins the call; a caller with no dialable number
+   * (a group call) opens WhatsApp Web as it is.
+   */
+  async function answerIncomingCall(call: CallState) {
+    if (incomingCall && call.call_id === incomingCall.call_id && call.account_id === incomingCall.account_id) {
+      incomingCall = null;
+    }
+    const digits = phoneDigitsFromRemoteId(call.remote_id ?? call.conversation_id) ?? '';
+    try {
+      await openWhatsAppCall(call.account_id, digits, 'none');
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
     }
   }
 
@@ -1003,6 +1141,17 @@
       }
       return;
     }
+  }
+
+  async function handleRetryMessage(message: Message) {
+    if (!selectedConversation) return;
+    sendError = null;
+    try {
+      await retryMessage(selectedConversation.account_id, selectedConversation.id, message.id);
+    } catch (e) {
+      sendError = e instanceof Error ? e.message : String(e);
+    }
+    await loadMessages(selectedConversation.id);
   }
 
   async function handleSendAttachment(attachment: AttachmentPayload) {
@@ -1065,6 +1214,11 @@
     }
   }
 
+  async function persistApiKey(kind: 'openrouter' | 'giphy', value: string) {
+    appConfig = await setApiKey(kind, value);
+    applyAppConfig(appConfig);
+  }
+
   async function persistConfig(cfg: AppConfig) {
     appConfig = await saveAppConfig(cfg);
     applyAppConfig(appConfig);
@@ -1120,15 +1274,18 @@
         ...autoDownloadMenuItems(conv),
       ],
       async (id) => {
-        if (id === 'open') await selectConversation(conv.id);
+        if (id === 'open') {
+          if (searchQuery) await openSearchName({ conversation: conv });
+          else await selectConversation(conv.id);
+        }
         else if (id === 'pin') await updateConversation(conv.id, { pinned: !conv.pinned });
         else if (id === 'mute') await updateConversation(conv.id, { muted: !conv.muted });
         else if (id === 'archive') await updateConversation(conv.id, { archived: !conv.archived });
         else if (id === 'notes') {
-          if (selectedConversation?.id !== conv.id) await selectConversation(conv.id);
+          if (selectedConversation?.id !== conv.id) await selectConversation(conv.id, conv);
           panelOpen = true;
         } else if (id === 'remind') {
-          await selectConversation(conv.id);
+          await selectConversation(conv.id, conv);
           remindNoteSeed = conv.title ?? '';
           remindOpen = true;
         } else if (id === 'unread') await markUnread(conv.id);
@@ -1302,35 +1459,74 @@
     }
   }
 
-  /** A group member's details: their chat on this account, else a view that stores nothing. */
-  async function viewSender(msg: Message) {
+  function closeSender(restoreFocus = false) {
+    if (restoreFocus) senderView?.anchor?.focus({ preventScroll: true });
+    senderView = null;
+    senderRequest++;
+  }
+
+  async function viewSender(msg: Message, anchor: HTMLElement | null, rect: { left: number; top: number; bottom: number }) {
     const conv = selectedConversation;
     const senderId = msg.sender_id?.trim();
-    if (!conv || !senderId) return;
-    const found = await senderContact(conv.account_id, senderId);
-    if (found.conversation) {
-      contactView = { of: 'sender', conversation: found.conversation, transient: false };
+    if (conv?.conversation_type !== 'group' || msg.direction !== 'inbound' || msg.conversation_id !== conv.id ||
+        !senderId || senderId === conv.remote_id || /@(g\.us|newsletter|broadcast)$/i.test(senderId)) return;
+    if (anchor && senderView?.anchor === anchor) {
+      closeSender(true);
       return;
     }
-    contactView = {
-      of: 'sender',
-      transient: true,
-      conversation: {
-        id: '',
-        account_id: conv.account_id,
-        remote_id: senderId,
-        contact_id: null,
-        title: found.contact?.display_name || msg.sender_name || senderId,
-        conversation_type: 'direct',
-        unread_count: 0,
-        last_message_at: null,
-        last_message_preview: null,
-        pinned: false,
-        archived: false,
-        muted: false,
-        metadata: found.contact?.avatar_url ? { avatar_url: found.contact.avatar_url } : {},
-      },
-    };
+    const request = ++senderRequest;
+    const roster = (conv.metadata?.contact_profile as ContactProfile | undefined)?.members;
+    const lid = senderId.endsWith('@lid') ? jidUser(senderId) : '';
+    // The roster uses the phone digits as its user when the connector knows both IDs.
+    const member = lid && roster?.find((entry) => entry.user !== lid && entry.ids.includes(lid));
+    const phoneJid = member && /^\d{7,15}$/.test(member.user) ? `${member.user}@s.whatsapp.net` : null;
+    senderView = { groupId: conv.id, accountId: conv.account_id, senderId, phoneJid, label: senderLabel(msg), anchor, rect };
+    senderDetails = null;
+    refreshedSenderProfile = null;
+    senderError = '';
+    senderBusy = true;
+    try {
+      const found = await senderContact(conv.account_id, senderId);
+      if (request !== senderRequest || selectedConversationId !== conv.id) return;
+      if (!found.conversation && phoneJid) {
+        const byPhone = await senderContact(conv.account_id, phoneJid);
+        if (request !== senderRequest || selectedConversationId !== conv.id) return;
+        senderDetails = { conversation: byPhone.conversation, contact: byPhone.contact ?? found.contact };
+      } else {
+        senderDetails = found;
+      }
+      if (senderDetails.conversation) {
+        void fetchContactProfile(conv.account_id, senderDetails.conversation.id).catch(() => {});
+      }
+    } catch (error) {
+      if (request === senderRequest) {
+        // Preserve the message's sender identity when the profile lookup fails.
+        senderDetails = { conversation: null, contact: null };
+        senderError = 'Could not load additional profile details.';
+        console.error('Could not load sender profile', error);
+      }
+    } finally {
+      if (request === senderRequest) senderBusy = false;
+    }
+  }
+
+  async function messageSender() {
+    const view = senderView;
+    if (!view || senderBusy) return;
+    const request = senderRequest;
+    senderBusy = true;
+    senderError = '';
+    try {
+      const chat = senderChat ?? await startConversation(view.accountId, view.phoneJid ?? senderAddress?.remote_id ?? view.senderId, senderTitle);
+      if (request !== senderRequest || selectedConversationId !== view.groupId) return;
+      await openStartedChat(chat);
+    } catch (error) {
+      if (request === senderRequest) senderError = 'Could not open a direct chat.';
+      else toast.error('Could not open a direct chat.');
+      console.error('Could not open direct chat with sender', error);
+    } finally {
+      if (request === senderRequest) senderBusy = false;
+    }
   }
 
   async function saveEdit(text: string) {
@@ -1348,7 +1544,7 @@
   async function translateMessages(msgs: Message[]) {
     const conv = selectedConversation;
     if (!conv || msgs.length === 0) return;
-    if (!appConfig.ai?.openrouter_api_key?.trim()) return openTranslateSettings();
+    if (!appConfig.ai?.openrouter_key_hint) return openTranslateSettings();
     const target = (navigator.language || 'en').split('-')[0];
     const ids = msgs.map((m) => m.id);
     translations = { ...translations, ...Object.fromEntries(ids.map((id) => [id, { state: 'loading' as const }])) };
@@ -1451,7 +1647,7 @@
         } else if (id === 'reply') replyingTo = msg;
         else if (id === 'forward') forwardSources = [msg];
         else if (id === 'select') threadView?.startSelection(msg);
-        else if (id === 'view-contact') await viewSender(msg);
+        else if (id === 'view-contact') await viewSender(msg, null, { left: x, top: y, bottom: y });
         else if (id === 'star' || id === 'unstar') {
           const updated = await starMessage(msg.id, id === 'star');
           messages = messages.map((m) => (m.id === msg.id ? updated : m));
@@ -1561,6 +1757,11 @@
     }
 
     if (key === 'escape') {
+      if (senderView) {
+        e.preventDefault();
+        closeSender(true);
+        return;
+      }
       if (quickSwitchOpen) {
         e.preventDefault();
         quickSwitchOpen = false;
@@ -1568,7 +1769,7 @@
       }
       if (contactView) {
         e.preventDefault();
-        contactView = null;
+        contactView = false;
         return;
       }
       if (threadView?.cancelSelection()) {
@@ -1583,7 +1784,7 @@
       return;
     }
 
-    if (typing || quickSwitchOpen || settingsOpen || showSetup) return;
+    if (typing || senderView || quickSwitchOpen || settingsOpen || showSetup) return;
 
     if (key === '/') {
       e.preventDefault();
@@ -1654,7 +1855,10 @@
     const body = draft;
     if (!hydrated || !conversationId) return;
     window.clearTimeout(draftSaveTimer);
-    draftSaveTimer = window.setTimeout(() => saveDraft(conversationId, body), DRAFT_SAVE_DEBOUNCE_MS);
+    draftSaveTimer = window.setTimeout(() => {
+      saveDraft(conversationId, body);
+      draftsTick++;
+    }, DRAFT_SAVE_DEBOUNCE_MS);
   });
 
   $effect(() => {
@@ -1695,7 +1899,9 @@
       hydrated = true;
       void currentCall()
         .then((call) => {
-          if (call) activeCall = call;
+          if (!call) return;
+          if (call.direction === 'inbound') incomingCall = call;
+          else activeCall = call;
         })
         .catch(() => {});
       refresh();
@@ -1853,7 +2059,10 @@
       if (event.kind === 'conversation.updated') {
         scheduleUnreadCounts();
         const conv = event.payload.conversation as Conversation | undefined;
-        if (conv) patchConversation(conv);
+        if (conv) {
+          patchConversation(conv);
+          if (senderDetails?.conversation?.id === conv.id) senderDetails = { ...senderDetails, conversation: conv };
+        }
         if (typeof event.payload.unread_total === 'number') unreadTotal = event.payload.unread_total;
       }
       if (event.kind === 'conversation.removed') {
@@ -1876,13 +2085,27 @@
         }
       }
       if (event.kind === 'contact.profile') {
+        if (senderView && event.payload.account_id === senderView.accountId &&
+            (event.payload.remote_id === senderChat?.remote_id || event.payload.remote_id === senderView.senderId ||
+             event.payload.remote_id === senderView.phoneJid)) {
+          refreshedSenderProfile = event.payload.profile as ContactProfile;
+        }
         await refresh();
       }
       if (event.kind === 'call.ringing' || event.kind === 'call.connected') {
-        activeCall = event.payload as unknown as CallState;
+        const call = event.payload as unknown as CallState;
+        // An incoming call waits in a notification card; answering is what opens the window.
+        if (call.direction === 'inbound') incomingCall = call;
+        else activeCall = call;
       }
       if (event.kind === 'call.ended' || event.kind === 'call.error') {
-        activeCall = null;
+        const ended = event.payload as unknown as CallState;
+        const sameAccount = (call: CallState | null) => !!call && ended?.account_id === call.account_id;
+        if (incomingCall && sameAccount(incomingCall) && ended?.call_id === incomingCall.call_id) {
+          incomingCall = null;
+        } else if (activeCall && sameAccount(activeCall) && (ended?.call_id === activeCall.call_id || ended?.conversation_id === activeCall.conversation_id)) {
+          activeCall = null;
+        }
       }
       if (event.kind === 'chat.synced') {
         const remote = event.payload.remote_id;
@@ -2018,12 +2241,18 @@
       </div>
       <ConversationList
         {conversations}
+        drafts={listDrafts}
         {accounts}
         selectedAccountId={selectedAccountId}
         selectedId={selectedConversationId}
         {searchQuery}
         searchScope={searchScope}
+        {searchNameHits}
+        {searchLoading}
+        {searchError}
         {searchMessageHits}
+        onsearchname={openSearchName}
+        onsearchsubmit={submitSearch}
         hasMore={listHasMore}
         loadingMore={listLoadingMore}
         onloadmore={loadMoreConversations}
@@ -2059,6 +2288,7 @@
         focus={settingsFocus}
         onadd={() => (showSetup = true)}
         onconfig={persistConfig}
+        onapikey={persistApiKey}
         onaccount={handleAccount}
         onaccountpatch={async (id, patch) => {
           await updateAccount(id, patch);
@@ -2137,13 +2367,15 @@
         ondraft={(v) => (draft = v)}
         onsend={handleSend}
         onsendattachment={handleSendAttachment}
+        onretry={handleRetryMessage}
         onsendlater={handleSendLater}
         {replyingTo}
         oncancelreply={() => (replyingTo = null)}
         onjumptomessage={jumpToMessage}
         showBack={mobileView === 'thread'}
-        onback={() => (mobileView = 'list')}
-        onheaderclick={() => (contactView = { of: 'chat' })}
+        onback={() => { closeSender(); mobileView = 'list'; }}
+        onviewsender={(msg, anchor) => void viewSender(msg, anchor, anchor.getBoundingClientRect())}
+        onheaderclick={() => (contactView = true)}
         onstartcall={handleStartCall}
         {connectors}
         onmsgmenu={msgMenu}
@@ -2257,19 +2489,43 @@
 />
 
 <ContactDetails
-  open={!!contactView}
-  conversation={contactView?.of === 'sender' ? contactView.conversation : selectedConversation}
-  transient={contactView?.of === 'sender' && contactView.transient}
+  open={contactView}
+  conversation={selectedConversation}
   {accounts}
   {connectors}
   {workspaces}
   {priorityGroups}
-  onclose={() => (contactView = null)}
+  onclose={() => (contactView = false)}
   onupdated={refresh}
-  onstartcall={contactView?.of === 'chat' ? handleStartCall : undefined}
+  onstartcall={handleStartCall}
 />
 
+{#if senderView && senderView.groupId === selectedConversationId}
+  <SenderProfile
+    anchor={senderView.anchor}
+    rect={senderView.rect}
+    name={senderTitle}
+    avatar={senderAvatar}
+    phone={senderPhone}
+    profile={senderProfile}
+    busy={senderBusy}
+    error={senderError}
+    onmessage={messageSender}
+    onclose={closeSender}
+  />
+{/if}
+
 <CallPanel call={activeCall} onclose={() => (activeCall = null)} />
+
+<IncomingCallCard
+  call={incomingCall}
+  onanswer={answerIncomingCall}
+  onclose={(closed) => {
+    if (incomingCall && closed.call_id === incomingCall.call_id && closed.account_id === incomingCall.account_id) {
+      incomingCall = null;
+    }
+  }}
+/>
 
 <QuickSwitch
   open={quickSwitchOpen}

@@ -22,7 +22,7 @@ export function recorderNext(state: RecorderState, action: RecorderAction): Reco
 export interface RecorderControls {
   /** The mic button after Send, which starts a take. */
   mic: boolean;
-  /** The pause/stop pair that fills the mic button's footprint during a take. */
+  /** The pause and stop buttons that replace the mic button during a take. */
   stack: boolean;
   /** The stack's top button pauses; otherwise it resumes. */
   pausing: boolean;
@@ -92,4 +92,34 @@ export function recordErrorMessage(error: unknown, userAgent?: string): string {
     error,
     userAgent ?? (typeof navigator === 'undefined' ? '' : navigator.userAgent),
   );
+}
+
+/** The rate a voice note is sent at: plenty for speech, a quarter of the size of 44.1 kHz stereo. */
+export const VOICE_RATE = 16000;
+
+/** 16-bit mono PCM in a WAV container, a type WhatsApp's gateway accepts and converts itself. */
+export function encodeWav(samples: Float32Array, sampleRate = VOICE_RATE): Uint8Array {
+  const bytes = new Uint8Array(44 + samples.length * 2);
+  const view = new DataView(bytes.buffer);
+  const text = (at: number, value: string) => {
+    for (let i = 0; i < value.length; i += 1) view.setUint8(at + i, value.charCodeAt(i));
+  };
+  text(0, 'RIFF');
+  view.setUint32(4, 36 + samples.length * 2, true);
+  text(8, 'WAVE');
+  text(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  text(36, 'data');
+  view.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i += 1) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(44 + i * 2, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+  }
+  return bytes;
 }

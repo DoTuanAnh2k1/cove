@@ -114,6 +114,14 @@ A reply is a fact on the message: `metadata.reply_to = { remote_id, sender?, sni
 
 A duplicate report can still fix one thing: a group message stored with the group's own JID (or no person) as `sender_id` by an older build gets the real author when a later report names one. A real author is never overwritten.
 
+### Inbox search
+
+Inbox search keeps the current thread open while you type. Results start with matching chat titles and saved contacts, ordered by exact name, name prefix, word prefix, substring, then a one-character typo or adjacent letter swap for queries of at least four characters. Message text follows, then matching attachment filenames. Press Enter to open the first result, or click a result to open it. Both clear the search box.
+
+### Group sender profiles
+
+Click an inbound sender's name to open their profile beside the message. Shuttle looks up their direct chat and address-book entry on the group's account. The card shows details available for that sender, including a phone number when one is known. Message opens the existing direct chat or creates one for that sender.
+
 ### Message reactions (`message_reactions`, `accounts/<id>/inbox.sqlite`)
 
 | Field | Type | Notes |
@@ -126,7 +134,7 @@ A duplicate report can still fix one thing: a group message stored with the grou
 | `from_me` | bool | The account itself reacted |
 | `reacted_at` | datetime | When the reaction was made |
 
-Primary key `(conversation_id, target_remote_id, reactor_id)`: one reactor has one reaction per message. A newer fact replaces the stored one, an empty emoji deletes it, and a fact older than the stored one is ignored (history replayed after a live event cannot undo it). A reaction is not a message: it never changes the chat's time, preview or unread count, never creates a chat, and a reaction for a chat that is not stored yet is dropped. `list_messages` returns each message with `reactions: [{emoji, count, names, mine}]` (most used emoji first, names oldest first, `You` for the account).
+Primary key `(conversation_id, target_remote_id, reactor_id)`: one reactor has one reaction per message. A newer fact replaces the stored one, an empty emoji deletes it, and a fact older than the stored one is ignored (history replayed after a live event cannot undo it). A reaction is not a message: it never changes the chat's time, preview or unread count, never creates a chat, and a reaction for a chat that is not stored yet is dropped. `list_messages` returns each message with `reactions: [{emoji, count, names, mine}]` (most used emoji first, names oldest first, `You` for the account). The thread shows a count for each emoji and opens the list of reactors beside the clicked emoji.
 
 Sidecar events carry `payload.history`. It is `true` for bulk sync (connect-time sync, the one-time backfill, history-dump import, opening a chat) and `false` for live delivery and the periodic catch-up. It decides only whether a message notifies, and whether an old message is announced to the UI (`message.received` is not sent for history older than the inbox baseline). For WhatsApp it does not change unread, titles or chat order. Other connectors keep their previous title rules. `chat.synced` tells the UI to reload the open thread after `sync_chat`.
 
@@ -157,7 +165,7 @@ Independent of workspace. Seeded: `urgent`, `waiting`, `later`. Builtin rows can
 
 | Table | Purpose |
 |-------|---------|
-| `app_meta` | Installation ID and created-at (anonymous telemetry identity) |
+| `app_meta` | Monthly diagnostics count IDs and delivery status by build environment, plus the legacy ID on upgraded installs |
 | `app_settings` | Persisted app config JSON (imported from `config.json` when missing) |
 
 ### Chat todos and notes (`app.sqlite`)
@@ -199,7 +207,8 @@ Each `ConnectorInfo` carries `actions` (`MessageActions`), from the one table in
 
 Connectors report facts. The Rust core decides what is stored, and all of those decisions live in one module, `shuttle-app/src-tauri/src/db/chat.rs`. The same facts in any order give the same stored state. Connectors must not add per-path flags to steer this. The old `history`, `force_recency`, `replace_title` and `list_rank` hints are no longer used for WhatsApp.
 
-- **Chat time and preview.** `last_message_at` is the later of the stored and incoming times, so it never moves back. The preview is replaced only by something at least as new as the stored chat time.
+- **Chat time and preview.** `last_message_at` is the later of the stored and incoming times, so it never moves back. The preview is replaced only by something at least as new as the stored chat time. An `@<digits>` mention in the preview is written with the name the inbox's `contacts` row knows (`@Sarah`), and keeps its digits only when nobody known matches.
+- **Group discovery (WhatsApp).** A group the account has joined is a chat even before anyone posts in it: the connector reports every group GOWA lists in `/user/my/groups`, not only the ones its `/chats` page already has a message row for. Such a chat has no `last_message_at`, so it sorts after the chats with messages.
 - **Titles (WhatsApp).** One function computes the title. Direct chats: saved contact, then business verified name, push name, the stored title if it is not a placeholder, then `+<digits>`. Groups and channels: subject, the stored title, then `Group`. The account's own chat is `<name> (You)` when a saved name exists, else `Message yourself`. Message events never rename a chat, and a chat created by a message is never titled with the sender's name. Events without `names` (other connectors) keep their earlier title rules.
 - **Unread.** The badge is the number of inbound messages newer than the chat's effective read marker, the later of `read_through` and `unread_baseline`. It is at least 1 while `marked_unread` is set. The marker moves forward when the chat is opened (`mark_read`), when the account sends a message from any device, and on `chat.read`. Which sync path delivered a message does not matter.
 - **One chat, several IDs.** An event that names a chat by `remote_id` and `alt_remote_ids` either renames the stored row to the canonical ID, or merges the rows that exist under several IDs. A merge moves messages (skipping duplicates), keeps the later read marker, fills settings gaps from the other row, and repoints todos, notes, forwarding rules and scheduled messages.
@@ -449,7 +458,8 @@ All commands are registered in `lib.rs` and implemented in `commands.rs`.
 | `restore_backup` | `path`, `password` | `()` | Restores files into the data dir; restart afterward |
 | `mark_read` | `conversation_id`, `send_remote?` | `()` | Moves the read marker to now (or the newest message time, if later), which clears the badge. Remote receipt only if `send_remote` or policy (`should_send_receipt`), for the newest inbound message |
 | `mark_unread` | `conversation_id` | `()` | Keeps at least one unread until the chat is read again |
-| `search_conversations` | `query` | `Conversation[]` | Title + body search |
+| `search_conversations` | `query` | `Conversation[]` | Title + body search in the forward picker |
+| `search_messages` | `query`, `scope` (global, account, conversation), `account_id?`, `conversation_id?` | `{names, messages}` | Ranked name hits (`{conversation}` or `{contact}`) and content hits (`{message, conversation, matched_filename}`). Conversation scope returns content only |
 | `total_unread` | — | `number` | Sum of non-archived, non-muted unreads (muted accounts excluded) |
 | `get_app_config` | — | `AppConfig` | From `config.json` |
 | `save_app_config` | `config` | `AppConfig` | Writes `config.json` |

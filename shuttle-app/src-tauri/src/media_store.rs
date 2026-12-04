@@ -607,7 +607,7 @@ pub fn mime_to_ext(mime: &str) -> &'static str {
     }
 }
 
-fn safe_dir_name(value: &str) -> String {
+pub(crate) fn safe_dir_name(value: &str) -> String {
     value
         .chars()
         .map(|c| {

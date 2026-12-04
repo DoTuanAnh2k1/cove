@@ -72,8 +72,13 @@ impl Default for PerformanceConfig {
 /// An empty `api_key` = AI is off and no text leaves the device.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AiConfig {
-    #[serde(default)]
+    /// Lives in the OS keyring (see `secrets.rs`). Never serialized: only the legacy-config
+    /// migration reads it from JSON, and the frontend sees `openrouter_key_hint` instead.
+    #[serde(default, skip_serializing)]
     pub openrouter_api_key: String,
+    /// First and last three characters of the key, for the Settings screen. Derived, not stored.
+    #[serde(default)]
+    pub openrouter_key_hint: String,
     /// OpenRouter model id such as `google/gemini-2.5-flash`.
     #[serde(default)]
     pub model: String,
@@ -83,8 +88,43 @@ pub struct AiConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IntegrationsConfig {
     /// Enables GIF and sticker search.
-    #[serde(default)]
+    /// Lives in the OS keyring, like the OpenRouter key.
+    #[serde(default, skip_serializing)]
     pub giphy_api_key: String,
+    /// First and last three characters of the key, for the Settings screen. Derived, not stored.
+    #[serde(default)]
+    pub giphy_key_hint: String,
+}
+
+/// Keyring entry id for the app-level API keys (no `:` so the 0600 fallback file name is valid on Windows).
+const SECRETS_ID: &str = "app-api-keys";
+
+/// `sk-…xyz` style hint so a user can check which key is saved. Keys shorter than 12 characters
+/// are fully hidden, since showing six of them would leak most of the key.
+pub fn key_hint(key: &str) -> String {
+    let key = key.trim();
+    let chars: Vec<char> = key.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    if chars.len() < 12 {
+        return "••••••".into();
+    }
+    let head: String = chars[..3].iter().collect();
+    let tail: String = chars[chars.len() - 3..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+impl AppConfig {
+    /// The copy sent to the frontend: no key material, hints filled in.
+    pub fn public_view(&self) -> AppConfig {
+        let mut out = self.clone();
+        out.ai.openrouter_key_hint = key_hint(&out.ai.openrouter_api_key);
+        out.integrations.giphy_key_hint = key_hint(&out.integrations.giphy_api_key);
+        out.ai.openrouter_api_key.clear();
+        out.integrations.giphy_api_key.clear();
+        out
+    }
 }
 
 /// Where saved media goes and how long the app-private download cache is kept.
@@ -335,6 +375,7 @@ pub struct ChannelStyle {
 }
 
 pub struct ConfigStore {
+    data_dir: PathBuf,
     legacy_path: PathBuf,
     db: Arc<Database>,
     inner: Mutex<AppConfig>,
@@ -343,31 +384,112 @@ pub struct ConfigStore {
 impl ConfigStore {
     pub fn open(data_dir: &Path, db: Arc<Database>) -> Self {
         let legacy_path = data_dir.join("config.json");
-        let cfg = load_config(&db, &legacy_path);
+        let mut cfg = load_config(&db, &legacy_path);
+        let store_dir = data_dir.to_path_buf();
+        if cfg.ai.openrouter_api_key.is_empty() && cfg.integrations.giphy_api_key.is_empty() {
+            load_keys(&store_dir, &mut cfg);
+        } else {
+            // Old versions kept the keys in config.json and SQLite: move them to the keyring,
+            // then rewrite both copies without them.
+            match save_keys(&store_dir, &cfg) {
+                Ok(()) => {
+                    let store = Self {
+                        data_dir: store_dir,
+                        legacy_path,
+                        db,
+                        inner: Mutex::new(cfg.clone()),
+                    };
+                    if store.persist(&cfg).is_ok() {
+                        store.db.scrub_deleted_data();
+                        tracing::info!("moved API keys from settings to the OS keyring");
+                    }
+                    return store;
+                }
+                Err(err) => tracing::warn!("could not move API keys to the keyring: {err}"),
+            }
+        }
         Self {
+            data_dir: store_dir,
             legacy_path,
             db,
             inner: Mutex::new(cfg),
         }
     }
 
+    /// The full config including API keys. Rust-side use only; never hand this to the frontend.
     pub fn get(&self) -> AppConfig {
         self.inner.lock().clone()
     }
 
-    pub fn save(&self, cfg: AppConfig) -> Result<AppConfig, String> {
-        let json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
+    /// Saves settings. The API keys in `cfg` are ignored: the frontend never holds them, so the
+    /// stored ones are kept. Change a key with [`ConfigStore::set_api_key`].
+    pub fn save(&self, mut cfg: AppConfig) -> Result<AppConfig, String> {
+        {
+            let current = self.inner.lock();
+            cfg.ai.openrouter_api_key = current.ai.openrouter_api_key.clone();
+            cfg.integrations.giphy_api_key = current.integrations.giphy_api_key.clone();
+        }
+        self.persist(&cfg)?;
+        *self.inner.lock() = cfg.clone();
+        Ok(cfg.public_view())
+    }
+
+    /// Sets (or, with an empty value, removes) one API key. `kind` is `openrouter` or `giphy`.
+    pub fn set_api_key(&self, kind: &str, value: &str) -> Result<AppConfig, String> {
+        let mut cfg = self.inner.lock().clone();
+        let value = value.trim().to_string();
+        match kind {
+            "openrouter" => cfg.ai.openrouter_api_key = value,
+            "giphy" => cfg.integrations.giphy_api_key = value,
+            _ => return Err("Unknown key".into()),
+        }
+        save_keys(&self.data_dir, &cfg)?;
+        *self.inner.lock() = cfg.clone();
+        Ok(cfg.public_view())
+    }
+
+    fn persist(&self, cfg: &AppConfig) -> Result<(), String> {
+        // Keys are `skip_serializing`, so neither copy can contain them.
+        let json = serde_json::to_string(cfg).map_err(|e| e.to_string())?;
         self.db
             .set_app_setting("config", &json)
             .map_err(|e| e.to_string())?;
         // Keep config.json as a backward-compatible backup copy.
-        let _ = std::fs::write(
+        write_private(
             &self.legacy_path,
-            serde_json::to_string_pretty(&cfg).unwrap_or(json),
+            &serde_json::to_string_pretty(cfg).unwrap_or(json),
         );
-        *self.inner.lock() = cfg.clone();
-        Ok(cfg)
+        Ok(())
     }
+}
+
+fn write_private(path: &Path, contents: &str) {
+    if std::fs::write(path, contents).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+fn save_keys(data_dir: &Path, cfg: &AppConfig) -> Result<(), String> {
+    // `replace` (not merge) so an empty value really removes the key.
+    crate::secrets::replace(
+        data_dir,
+        SECRETS_ID,
+        &serde_json::json!({
+            "openrouter_api_key": cfg.ai.openrouter_api_key,
+            "giphy_api_key": cfg.integrations.giphy_api_key,
+        }),
+    )
+}
+
+fn load_keys(data_dir: &Path, cfg: &mut AppConfig) {
+    let v = crate::secrets::load(data_dir, SECRETS_ID);
+    let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    cfg.ai.openrouter_api_key = get("openrouter_api_key");
+    cfg.integrations.giphy_api_key = get("giphy_api_key");
 }
 
 fn load_config(db: &Database, legacy_path: &Path) -> AppConfig {
@@ -387,10 +509,7 @@ fn load_config(db: &Database, legacy_path: &Path) -> AppConfig {
     let cfg = AppConfig::default();
     if let Ok(json) = serde_json::to_string(&cfg) {
         let _ = db.set_app_setting("config", &json);
-        let _ = std::fs::write(
-            legacy_path,
-            serde_json::to_string_pretty(&cfg).unwrap_or(json),
-        );
+        write_private(legacy_path, &serde_json::to_string_pretty(&cfg).unwrap_or(json));
     }
     cfg
 }
@@ -417,5 +536,30 @@ mod media_config_tests {
         let cfg: AppConfig =
             serde_json::from_str(r#"{"media_retention":{"images_days":3}}"#).unwrap();
         assert_eq!(cfg.media.keep_days, Some(60));
+    }
+}
+
+#[cfg(test)]
+mod api_key_tests {
+    use super::*;
+
+    #[test]
+    fn hint_shows_three_characters_at_each_end() {
+        assert_eq!(key_hint("sk-or-v1-abcdef123456"), "sk-…456");
+        assert_eq!(key_hint(""), "");
+        assert_eq!(key_hint("short"), "••••••");
+    }
+
+    #[test]
+    fn keys_never_serialize_but_legacy_json_still_loads() {
+        let legacy = r#"{"ai":{"openrouter_api_key":"sk-or-v1-abcdef123456","model":"m"},
+            "integrations":{"giphy_api_key":"GIPHYKEY1234567"}}"#;
+        let cfg: AppConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(cfg.ai.openrouter_api_key, "sk-or-v1-abcdef123456");
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains("abcdef123456") && !json.contains("GIPHYKEY"));
+        let public = serde_json::to_string(&cfg.public_view()).unwrap();
+        assert!(!public.contains("abcdef123456") && !public.contains("GIPHYKEY"));
+        assert!(public.contains("sk-…456") && public.contains("GIP…567"));
     }
 }

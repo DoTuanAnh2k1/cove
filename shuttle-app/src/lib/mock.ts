@@ -27,13 +27,15 @@ import type {
   ScheduledMessage,
   ScheduleMessageDraft,
   SenderContact,
+  SearchResults,
+  SearchScope,
   ShuttleEvent,
   StatusItem,
   Translation,
   Workspace,
 } from './types';
 import { offeredActions, withMyReaction } from './messageActions';
-import { captionText } from './messageMedia';
+import { captionText, mediaFilename } from './messageMedia';
 
 const DEMO_PHOTO =
   'data:image/svg+xml;utf8,' +
@@ -973,6 +975,17 @@ const CONNECTORS: ConnectorInfo[] = [
 ];
 
 let accounts = [...DEMO_ACCOUNTS];
+// Match a typo in a complete name or word in the standalone demo.
+function demoNameTypo(query: string, name: string): boolean {
+  if (Math.abs(query.length - name.length) > 1) return false;
+  let i = 0;
+  while (i < query.length && query[i] === name[i]) i++;
+  return query.slice(i + 1) === name.slice(i) ||
+    query.slice(i) === name.slice(i + 1) ||
+    query.slice(i + 1) === name.slice(i + 1) ||
+    (query[i] === name[i + 1] && query[i + 1] === name[i] && query.slice(i + 2) === name.slice(i + 2));
+}
+
 let conversations = [...DEMO_CONVERSATIONS];
 const messages = { ...DEMO_MESSAGES };
 let workspaces: Workspace[] = [{ id: 'default', name: 'Default', builtin: true, sort_order: 0 }];
@@ -1016,8 +1029,8 @@ let appConfig: AppConfig = {
     matrix: { tag: '#0DBD8B' },
   },
   media: { save_dir: null, ask_each_time: false, keep_days: 60 },
-  ai: { openrouter_api_key: '', model: '' },
-  integrations: { giphy_api_key: '' },
+  ai: { openrouter_key_hint: '', model: '' },
+  integrations: { giphy_key_hint: '' },
 };
 
 const listeners = new Set<(event: ShuttleEvent) => void>();
@@ -1361,6 +1374,32 @@ export const mockApi = {
       c.id === conversationId ? { ...c, unread_count: Math.max(1, c.unread_count) } : c
     );
   },
+  searchMessages: async (
+    query: string, scope: SearchScope, accountId?: string, conversationId?: string
+  ): Promise<SearchResults> => {
+    const q = query.trim().toLowerCase();
+    if (!q) return { names: [], messages: [] };
+    const scoped = conversations.filter((c) => !c.remote_id.toLowerCase().startsWith('status@') &&
+      (scope === 'global' || (scope === 'account' ? c.account_id === accountId : c.id === conversationId)));
+    const nameQuery = q.replace(/\s+/g, ' ');
+    const names = scope === 'conversation' ? [] : scoped.flatMap((conversation) => {
+      const title = conversation.title.toLowerCase().trim().replace(/\s+/g, ' ');
+      const typo = nameQuery.length >= 4 && [title, ...title.split(' ')].some((name) => demoNameTypo(nameQuery, name));
+      const rank = title === nameQuery ? 0 : title.startsWith(nameQuery) ? 1 : title.includes(` ${nameQuery}`) ? 2 :
+        nameQuery.length >= 3 && title.includes(nameQuery) ? 3 : typo ? 4 : null;
+      return rank === null ? [] : [{ conversation, rank }];
+    }).sort((a, b) => a.rank - b.rank || a.conversation.title.localeCompare(b.conversation.title))
+      .slice(0, 50).map(({ conversation }) => ({ conversation }));
+    const hits = scoped.flatMap((conversation) => (messages[conversation.id] ?? []).flatMap((message) => {
+      const filename = mediaFilename(message);
+      const body = message.body.toLowerCase();
+      const text = body.includes(q) && message.body.replace(/^📎\s*/, '').trim() !== filename;
+      const matched_filename = !text && filename?.toLowerCase().includes(q) ? filename : null;
+      const rank = text ? (body === q ? 0 : body.startsWith(q) ? 1 : 2) : 3;
+      return text || matched_filename ? [{ message, conversation, matched_filename, rank }] : [];
+    })).sort((a, b) => a.rank - b.rank || Date.parse(b.message.timestamp) - Date.parse(a.message.timestamp));
+    return { names, messages: hits.slice(0, 50) };
+  },
   searchConversations: async (query: string) => {
     const q = query.toLowerCase();
     return conversations.filter(
@@ -1381,6 +1420,15 @@ export const mockApi = {
     appConfig = cfg;
     return cfg;
   },
+  setApiKey: async (kind: 'openrouter' | 'giphy', value: string) => {
+    const hint = value.trim() ? `${value.trim().slice(0, 3)}…${value.trim().slice(-3)}` : '';
+    appConfig =
+      kind === 'openrouter'
+        ? { ...appConfig, ai: { model: '', ...appConfig.ai, openrouter_key_hint: hint } }
+        : { ...appConfig, integrations: { giphy_key_hint: hint } };
+    return appConfig;
+  },
+  getGiphyKey: async () => '',
   listWorkspaces: async () => workspaces,
   createWorkspace: async (name: string) => {
     const w: Workspace = { id: crypto.randomUUID(), name, builtin: false, sort_order: workspaces.length };
@@ -1604,7 +1652,7 @@ export const mockApi = {
     contact: null,
   }),
   translateText: async (conversationId: string, messageIds: string[], target: string): Promise<Translation[]> => {
-    if (!appConfig.ai?.openrouter_api_key.trim()) throw { kind: 'not_configured' };
+    if (!appConfig.ai?.openrouter_key_hint) throw { kind: 'not_configured' };
     await new Promise((r) => setTimeout(r, 300));
     return messageIds.map((id) => {
       const body = (messages[conversationId] ?? []).find((m) => m.id === id)?.body ?? '';

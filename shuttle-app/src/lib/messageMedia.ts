@@ -167,6 +167,8 @@ export function captionText(msg: Message): string {
     bodyLower === `[poll]` ||
     bodyLower === `[contact]`;
   if (isPlaceholder) return '';
+  // Some syncs store the preview label itself ("🎵 Audio", "🎤 Voice message") as the body.
+  if (Object.values(PREVIEW_LABELS).some((label) => label.toLowerCase() === bodyLower)) return '';
   const raw = msg.metadata?.media_type;
   if (typeof raw === 'string' && bodyLower === `[${raw.toLowerCase()}]`) return '';
   if (shouldDownloadMedia(kind) && isMediaNoise(msg, body)) return '';

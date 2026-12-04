@@ -63,6 +63,7 @@
     config: AppConfig;
     onadd: () => void;
     onconfig: (cfg: AppConfig) => void;
+    onapikey: (kind: 'openrouter' | 'giphy', value: string) => void;
     onaccount: (id: string, action: 'mute' | 'disable' | 'enable' | 'remove' | 'receipts' | 'workspace', extra?: string) => void;
     onaccountpatch?: (id: string, patch: AccountPatch) => void;
     onworkspace: (name: string) => void;
@@ -105,6 +106,7 @@
     config,
     onadd,
     onconfig,
+    onapikey,
     onaccount,
     onaccountpatch,
     onworkspace,
@@ -380,14 +382,7 @@
   function patchAi(partial: Partial<NonNullable<AppConfig['ai']>>) {
     onconfig({
       ...config,
-      ai: { openrouter_api_key: '', model: '', ...config.ai, ...partial },
-    });
-  }
-
-  function patchIntegrations(partial: Partial<NonNullable<AppConfig['integrations']>>) {
-    onconfig({
-      ...config,
-      integrations: { giphy_api_key: '', ...config.integrations, ...partial },
+      ai: { openrouter_key_hint: '', model: '', ...config.ai, ...partial },
     });
   }
 
@@ -780,6 +775,7 @@
             />
             Send anonymous usage and performance diagnostics
           </label>
+          <p class="hint">Usage diagnostics include performance summaries and a monthly active-installation count. The count uses a new random ID each month.</p>
           <h3 class="privacy-subhead">Link and map previews</h3>
           <p class="hint">
             Shuttle fetches these itself, never the chat view. A website sees this device's IP address
@@ -814,10 +810,21 @@
               bind:this={openrouterKeyEl}
               type="password"
               autocomplete="off"
-              placeholder="sk-or-..."
-              value={config.ai?.openrouter_api_key ?? ''}
-              onchange={(e) => patchAi({ openrouter_api_key: e.currentTarget.value.trim() })}
+              placeholder={config.ai?.openrouter_key_hint
+                ? `Saved: ${config.ai.openrouter_key_hint} (paste a new key to replace)`
+                : 'sk-or-...'}
+              onchange={(e) => {
+                const v = e.currentTarget.value.trim();
+                e.currentTarget.value = '';
+                if (v) onapikey('openrouter', v);
+              }}
             />
+            {#if config.ai?.openrouter_key_hint}
+              <span class="key-saved">
+                Saved key: <code>{config.ai.openrouter_key_hint}</code>
+                <button type="button" class="tiny" onclick={() => onapikey('openrouter', '')}>Remove</button>
+              </span>
+            {/if}
           </label>
           <label>
             Model id
@@ -839,9 +846,21 @@
             <input
               type="password"
               autocomplete="off"
-              value={config.integrations?.giphy_api_key ?? ''}
-              onchange={(e) => patchIntegrations({ giphy_api_key: e.currentTarget.value.trim() })}
+              placeholder={config.integrations?.giphy_key_hint
+                ? `Saved: ${config.integrations.giphy_key_hint} (paste a new key to replace)`
+                : ''}
+              onchange={(e) => {
+                const v = e.currentTarget.value.trim();
+                e.currentTarget.value = '';
+                if (v) onapikey('giphy', v);
+              }}
             />
+            {#if config.integrations?.giphy_key_hint}
+              <span class="key-saved">
+                Saved key: <code>{config.integrations.giphy_key_hint}</code>
+                <button type="button" class="tiny" onclick={() => onapikey('giphy', '')}>Remove</button>
+              </span>
+            {/if}
           </label>
         </section>
       {:else if activeTab === 'workspaces'}
@@ -1387,8 +1406,8 @@
 
           {#if installationId}
             <p class="hint">
-              Installation ID: <code>{installationId}</code>. Quote it if you ask us to delete diagnostics sent from this
-              computer. Policy: <button type="button" class="linkish" onclick={() => openLink('https://github.com/smsheese/shuttle/blob/main/PRIVACY.md')}>PRIVACY.md</button>.
+              Legacy diagnostics ID <code>{installationId}</code>. Use it to request deletion of diagnostics sent by older versions.
+              <button type="button" class="linkish" onclick={() => openLink('https://github.com/smsheese/shuttle/blob/main/PRIVACY.md')}>Privacy policy</button>
             </p>
           {/if}
         </section>
@@ -2025,4 +2044,5 @@
       flex-shrink: 0;
     }
   }
+  .key-saved { display: flex; align-items: center; gap: 0.5rem; font-size: 0.85em; opacity: 0.8; margin-top: 0.25rem; }
 </style>

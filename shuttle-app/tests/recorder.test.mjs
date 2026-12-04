@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { build } from 'esbuild';
 
 const result = await build({ entryPoints: ['src/lib/recorder.ts'], bundle: true, platform: 'node', format: 'esm', write: false });
-const { recorderNext, recorderControls, formatClock, peaksFromChannelData, recordErrorMessage, WAVE_BARS } = await import(
+const { recorderNext, recorderControls, formatClock, peaksFromChannelData, recordErrorMessage, WAVE_BARS, encodeWav } = await import(
   `data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`
 );
 
@@ -131,4 +131,16 @@ test('the microphone errors say what a person can do next', () => {
   assert.match(recordErrorMessage(Object.assign(new Error('busy'), { name: 'NotReadableError' })), /Another app/);
   assert.match(recordErrorMessage(new Error('boom')), /boom/);
   assert.match(recordErrorMessage('not an error'), /not an error/);
+});
+
+test('encodeWav writes a 16-bit mono PCM header and clamped samples', async () => {
+  const wav = encodeWav(new Float32Array([0, 1, -1, 2]), 16000);
+  const view = new DataView(wav.buffer);
+  assert.equal(String.fromCharCode(...wav.slice(0, 4)), 'RIFF');
+  assert.equal(String.fromCharCode(...wav.slice(8, 12)), 'WAVE');
+  assert.equal(view.getUint32(24, true), 16000);
+  assert.equal(view.getUint32(40, true), 8);
+  assert.equal(view.getInt16(46, true), 32767);
+  assert.equal(view.getInt16(48, true), -32768);
+  assert.equal(view.getInt16(50, true), 32767);
 });

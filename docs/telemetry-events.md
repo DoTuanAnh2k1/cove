@@ -21,14 +21,32 @@ Never collected:
 - Credentials, tokens, cookies, QR payloads
 - Hostname, OS username, home directory paths
 
-Allowed global context:
+Context on usage and crash reports:
 
 - `product`, `app`, `platform`, `app_version`, `build_channel`, `release`, `git_commit`
-- `os`, `architecture`, `cpu_core_count`, `ram_bucket`
-- `environment` (`testing` or `production`) and `build_channel` (same values)
-- Aggregated buckets only (`database_size_bucket`, `message_count_bucket`, `accounts_total`)
+- `os`, `architecture`, `cpu_core_bucket`, `ram_bucket`
+- `environment` (`testing` or `production`)
 
-Usage diagnostics use a random `installation_id` (UUIDv4) stored in `app_meta`. Error reports are personless and contain a fixed error category, a crate-relative Rust panic location when available, and the global context above. Panic payloads, frontend error messages, and stack traces are discarded before sending. This limits debugging detail. Panic delivery is best-effort. Session replay and automatic interaction capture are not enabled. PostHog receives the network request IP; configure the instance to discard client IP data.
+Each usage or crash event has its own random UUIDv4. Error reports contain a fixed error category, a crate-relative Rust panic location when available, and the context above. Shuttle discards panic payloads, frontend error messages, and stack traces before sending. Panic delivery is best-effort. Shuttle disables session replay and automatic interaction capture. The Rust event registry checks both property names and types, and accepts only predefined values for string properties.
+
+Every event sets `$process_person_profile: false` and `$geoip_disable: true`. PostHog still receives the network request IP. Enable **Discard client IP data** in the PostHog project settings to keep the IP out of stored events.
+
+## Monthly active installations
+
+With usage diagnostics enabled, Shuttle sends a separate `shuttle_installation_active` event carrying `month` (UTC `YYYY-MM`) and `environment`. It randomly generates a count ID on the first report for a month, keeps it across retries and restarts, and generates a new ID for the next month. It stores one record per build environment in `app_meta`. The count ID never appears on performance or crash events.
+
+Use a PostHog SQL insight to count distinct IDs for each month:
+
+```sql
+SELECT properties.month AS utc_month, uniqExact(distinct_id) AS active_installations
+FROM events
+WHERE event = 'shuttle_installation_active'
+  AND properties.environment = 'production'
+GROUP BY utc_month
+ORDER BY utc_month DESC
+```
+
+The count covers installations that opted in and reached PostHog. A reinstall that resets local data can count again in the same month. Restoring a copy of the same app data to another machine can make both count as one.
 
 ## App events
 
@@ -49,7 +67,7 @@ Usage diagnostics use a random `installation_id` (UUIDv4) stored in `app_meta`. 
 | `database_initialized` | `database_size_bucket`, `accounts_total`, `connector_count` |
 | `database_migration_completed` | — |
 | `database_error` | `error_category` |
-| `performance_snapshot` | `foreground`, `sample_count`, `cpu_avg`, `cpu_p95`, `memory_avg_mb`, `memory_p95_mb` (Shuttle itself), `sidecar_cpu_avg`, `sidecar_memory_avg_mb`, `sidecar_memory_p95_mb`, `sidecar_count` (its helper programs), plus the load buckets below |
+| `performance_snapshot` | `foreground`, `sample_count`, `cpu_avg`, `cpu_p95`, `memory_avg_mb`, `memory_p95_mb` (Shuttle itself), `sidecar_cpu_avg`, `sidecar_memory_avg_mb`, `sidecar_memory_p95_mb`, `sidecar_count` (its helper programs), optional `operation`, plus the load buckets below |
 | `search_used` | — |
 | `command_failed` | `operation`, `error_category`, `connector_type` |
 | `operation_timing` | `operation` (`chat_list`, `chat_open`, `search_chats`, `search_messages`), `count`, `p50_ms`, `p95_ms`, `max_ms`, plus the load buckets below |
@@ -64,7 +82,7 @@ Usage diagnostics use a random `installation_id` (UUIDv4) stored in `app_meta`. 
 | `conversation_count_bucket`, `message_count_bucket`, `largest_account_message_bucket` | `0`, `1_100`, `101_1k`, `1k_10k`, `10k_100k`, `100k_1m`, `gt_1m` |
 | `database_size_bucket` | `le_1mb`, `le_10mb`, `le_100mb`, `gt_100mb` |
 
-Timings are collected in memory per operation (last 200 calls) and sent as one summary per batch. Only the four listed operation names are recorded.
+Timings use the last 200 calls per operation and are sent as one summary per operation alongside the next performance snapshot. CPU percentages are rounded to one decimal place. Only the four listed operation names are recorded.
 
 See [PRIVACY.md](../PRIVACY.md) for the user-facing policy.
 
@@ -125,7 +143,7 @@ PostHog events receive an **environment** of `testing` or `production` from `SHU
    - **Shuttle production**
 2. Put the **testing** project API key in `.env`.
 3. Put the **production** project API key in the GitHub `production` environment.
-4. Every event also includes `$environment` and `environment` (`testing` | `production`) so you can filter inside a single project if needed.
+4. Filter by the `environment` property if you need to separate builds within a single project. Batched usage reports also retain `$environment` for existing insights.
 
 Do **not** reuse the production PostHog key in `.env`.
 

@@ -1,0 +1,80 @@
+diff --git a/src/infrastructure/whatsapp/event_message.go b/src/infrastructure/whatsapp/event_message.go
+index cffe99b..593de67 100644
+--- a/src/infrastructure/whatsapp/event_message.go
++++ b/src/infrastructure/whatsapp/event_message.go
+@@ -2,6 +2,7 @@ package whatsapp
+ 
+ import (
+ 	"context"
++	"encoding/base64"
+ 	"regexp"
+ 	"time"
+ 
+@@ -583,6 +584,10 @@ func buildMediaFields(ctx context.Context, client *whatsmeow.Client, msg *waE2E.
+ 		}
+ 	}
+ 
++	if thumb := embeddedMediaThumbnail(msg); len(thumb) > 0 {
++		payload["thumbnail"] = base64.StdEncoding.EncodeToString(thumb)
++	}
++
+ 	if mediaPaths := collectInteractiveMedia(ctx, client, msg.GetInteractiveMessage(), messageID); len(mediaPaths) > 0 {
+ 		// Stored separately from the singular image/video/document fields
+ 		// above (rather than reusing them) because a carousel can carry
+@@ -597,6 +602,23 @@ func buildMediaFields(ctx context.Context, client *whatsmeow.Client, msg *waE2E.
+ 	return nil
+ }
+ 
++// embeddedMediaThumbnail returns the small JPEG preview WhatsApp embeds in image,
++// video, video note and document messages. It arrives with the message,
++// so consumers can show a placeholder without downloading the media.
++func embeddedMediaThumbnail(msg *waE2E.Message) []byte {
++	switch {
++	case msg.GetImageMessage() != nil:
++		return msg.GetImageMessage().GetJPEGThumbnail()
++	case msg.GetVideoMessage() != nil:
++		return msg.GetVideoMessage().GetJPEGThumbnail()
++	case msg.GetPtvMessage() != nil:
++		return msg.GetPtvMessage().GetJPEGThumbnail()
++	case msg.GetDocumentMessage() != nil:
++		return msg.GetDocumentMessage().GetJPEGThumbnail()
++	}
++	return nil
++}
++
+ // collectInteractiveMedia extracts every image/video/document reachable from
+ // an InteractiveMessage: the root header (common for marketing CTA messages —
+ // a product photo above the button) and, recursively, each carousel card's
+diff --git a/src/infrastructure/whatsapp/event_message_thumbnail_test.go b/src/infrastructure/whatsapp/event_message_thumbnail_test.go
+new file mode 100644
+index 0000000..c82ac6f
+--- /dev/null
++++ b/src/infrastructure/whatsapp/event_message_thumbnail_test.go
+@@ -0,0 +1,27 @@
++package whatsapp
++
++import (
++	"testing"
++
++	"go.mau.fi/whatsmeow/proto/waE2E"
++)
++
++func TestEmbeddedMediaThumbnail(t *testing.T) {
++	jpeg := []byte{0xff, 0xd8, 0xff, 0xd9}
++	cases := map[string]*waE2E.Message{
++		"image":    {ImageMessage: &waE2E.ImageMessage{JPEGThumbnail: jpeg}},
++		"video":    {VideoMessage: &waE2E.VideoMessage{JPEGThumbnail: jpeg}},
++		"ptv":      {PtvMessage: &waE2E.VideoMessage{JPEGThumbnail: jpeg}},
++		"document": {DocumentMessage: &waE2E.DocumentMessage{JPEGThumbnail: jpeg}},
++	}
++	for name, msg := range cases {
++		if got := embeddedMediaThumbnail(msg); string(got) != string(jpeg) {
++			t.Errorf("%s: got %v", name, got)
++		}
++	}
++	if got := embeddedMediaThumbnail(&waE2E.Message{Conversation: strPtr("hi")}); got != nil {
++		t.Errorf("text message: got %v", got)
++	}
++}
++
++func strPtr(s string) *string { return &s }

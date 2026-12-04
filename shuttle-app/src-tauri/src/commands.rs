@@ -353,6 +353,19 @@ pub async fn translate_text(
 }
 
 #[tauri::command]
+pub async fn retry_message(
+    state: State<'_, AppState>,
+    account_id: String,
+    conversation_id: String,
+    message_id: String,
+) -> Result<Message, String> {
+    state
+        .connectors
+        .retry_message(&account_id, &conversation_id, &message_id)
+        .await
+}
+
+#[tauri::command]
 pub async fn send_attachment(
     state: State<'_, AppState>,
     account_id: String,
@@ -816,7 +829,7 @@ pub fn search_conversations(
 }
 
 #[tauri::command]
-pub fn search_messages(
+pub async fn search_messages(
     state: State<'_, AppState>,
     query: String,
     scope: String,
@@ -829,17 +842,16 @@ pub fn search_messages(
         _ => SearchScope::Global,
     };
     let started = std::time::Instant::now();
-    let result = state
-        .db
-        .search_messages(
-            &query,
-            scope,
-            account_id.as_deref(),
-            conversation_id.as_deref(),
-        )
-        .map_err(|e| e.to_string());
+    let has_query = !query.trim().is_empty();
+    let db = state.db.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        db.search_messages(&query, scope, account_id.as_deref(), conversation_id.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     state.telemetry.time("search_messages", started);
-    if result.is_ok() && !query.is_empty() {
+    if result.is_ok() && has_query {
         state.telemetry.track("search_used", serde_json::Map::new());
     }
     result
@@ -1032,7 +1044,24 @@ pub fn submit_auth(
 
 #[tauri::command]
 pub fn get_app_config(state: State<'_, AppState>) -> AppConfig {
-    state.config.get()
+    state.config.get().public_view()
+}
+
+/// Sets or (empty value) removes an API key. `kind` is `openrouter` or `giphy`.
+#[tauri::command]
+pub fn set_api_key(
+    state: State<'_, AppState>,
+    kind: String,
+    value: String,
+) -> Result<AppConfig, String> {
+    state.config.set_api_key(&kind, &value)
+}
+
+/// The Giphy key for the GIF picker, which searches from the WebView. Kept out of
+/// `get_app_config`, so Settings only ever sees the masked hint.
+#[tauri::command]
+pub fn get_giphy_key(state: State<'_, AppState>) -> String {
+    state.config.get().integrations.giphy_api_key
 }
 
 #[tauri::command]
@@ -1150,7 +1179,12 @@ pub fn telemetry_performance(
 
 #[tauri::command]
 pub fn telemetry_installation_id(state: State<'_, AppState>) -> String {
-    state.telemetry.installation_id().to_string()
+    state
+        .db
+        .get_app_meta("installation_id")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -1605,14 +1639,10 @@ pub fn init_state(app: &AppHandle) -> AppState {
     if std::env::var("SHUTTLE_SEED_DEMO").ok().as_deref() == Some("1") {
         db.seed_demo_if_empty().ok();
     }
-    let installation_id = db
-        .ensure_installation_id()
-        .expect("Failed to create installation id");
     let config = Arc::new(ConfigStore::open(&data_dir, db.clone()));
 
     let app_version = env!("CARGO_PKG_VERSION").to_string();
-    let telemetry =
-        TelemetryManager::new(&app_version, installation_id, config.clone(), db.clone());
+    let telemetry = TelemetryManager::new(&app_version, config.clone(), db.clone());
     telemetry.track("app_started", serde_json::Map::new());
     telemetry.emit_database_initialized();
     telemetry.spawn_background_tasks();

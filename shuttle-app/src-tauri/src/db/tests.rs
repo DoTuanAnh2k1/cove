@@ -2618,3 +2618,133 @@ fn an_edited_poll_keeps_the_votes_already_folded() {
     );
     assert_eq!(poll.options[0].voters[0].id, "ann@s.whatsapp.net");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Group chats and the @mentions in their previews
+// ---------------------------------------------------------------------------------------------
+
+const MEMBER: &str = "628111111111@s.whatsapp.net";
+
+fn mention_msg(id: &str, body: &str, ts: DateTime<Utc>, mentions: Value) -> Message {
+    let mut m = msg(id, body, ts, false);
+    m.metadata = json!({ "id": id, "text": body, "mentions": mentions });
+    m
+}
+
+#[test]
+fn a_group_with_no_messages_is_still_listed() {
+    let f = fx();
+    // The connector reports a joined group before anyone posts in it.
+    f.db.apply_conversation_event(
+        &f.account,
+        &ConversationEvent {
+            remote_id: WA_GROUP.into(),
+            names: names(json!({ "subject": "Community" })),
+            conversation_type: Some(ConversationType::Group),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let listed = f.db.list_conversations(Some(&f.account), None, None, false, 0, 30).unwrap();
+    let group = listed.iter().find(|c| c.remote_id == WA_GROUP).expect("the group is listed");
+    assert_eq!(group.title, "Community");
+    assert_eq!(group.last_message_at, None);
+    assert_eq!(group.last_message_preview, None);
+}
+
+#[test]
+fn a_group_preview_shows_the_name_a_mention_names() {
+    let f = fx();
+    f.db.upsert_contact(&f.account, MEMBER, "Sarah Chen").unwrap();
+    let m = mention_msg(
+        "M1",
+        "@628111111111 are we still on?",
+        at(&f, 10),
+        json!([{ "token": "628111111111", "jid": MEMBER }]),
+    );
+    ingest(&f, WA_GROUP, &[], false, m);
+    assert_eq!(
+        conv(&f, WA_GROUP).last_message_preview.as_deref(),
+        Some("@Sarah Chen are we still on?")
+    );
+}
+
+#[test]
+fn a_mention_nobody_known_names_keeps_its_number() {
+    let f = fx();
+    let m = mention_msg(
+        "M1",
+        "ask @628999999999 about it",
+        at(&f, 10),
+        json!([{ "token": "628999999999", "jid": "628999999999@s.whatsapp.net" }]),
+    );
+    ingest(&f, WA_GROUP, &[], false, m);
+    assert_eq!(
+        conv(&f, WA_GROUP).last_message_preview.as_deref(),
+        Some("ask @628999999999 about it")
+    );
+}
+
+#[test]
+fn a_mention_gains_its_name_when_the_address_book_arrives() {
+    let f = fx();
+    let m = mention_msg(
+        "M1",
+        "@628111111111 ping",
+        at(&f, 10),
+        json!([{ "token": "628111111111", "jid": MEMBER }]),
+    );
+    ingest(&f, WA_GROUP, &[], false, m);
+    assert_eq!(conv(&f, WA_GROUP).last_message_preview.as_deref(), Some("@628111111111 ping"));
+    f.db.upsert_contact(&f.account, MEMBER, "Sarah Chen").unwrap();
+    f.db.refresh_conversation_previews(&f.account).unwrap();
+    assert_eq!(conv(&f, WA_GROUP).last_message_preview.as_deref(), Some("@Sarah Chen ping"));
+}
+
+#[test]
+fn a_mention_of_this_account_reads_as_you_in_the_preview() {
+    let f = fx();
+    let m = mention_msg(
+        "M1",
+        "hey @15550001111 hello",
+        at(&f, 10),
+        json!([{ "token": "15550001111", "jid": WA_PHONE, "self": true }]),
+    );
+    ingest(&f, WA_GROUP, &[], false, m);
+    assert_eq!(conv(&f, WA_GROUP).last_message_preview.as_deref(), Some("hey @You hello"));
+}
+
+#[test]
+fn a_plain_at_sign_and_a_short_number_are_never_mentions() {
+    let f = fx();
+    let m = mention_msg("M1", "meet at @1234 today", at(&f, 10), json!([]));
+    ingest(&f, WA_GROUP, &[], false, m);
+    assert_eq!(conv(&f, WA_GROUP).last_message_preview.as_deref(), Some("meet at @1234 today"));
+}
+
+#[test]
+fn inbox_search_keeps_names_text_and_filenames_in_relevance_order() {
+    let f = fx();
+    f.db.upsert_contact(&f.account, WA_PHONE, "Sarah Chen").unwrap();
+    f.db.upsert_contact(&f.account, "15550002222@s.whatsapp.net", "Sarah").unwrap();
+    ingest(&f, WA_PHONE, &[], false, msg("mention", "Ask Sarah about it", at(&f, 1), false));
+    ingest(&f, WA_GROUP, &[], false, msg("exact", "Sarah", at(&f, 2), false));
+    let mut attachment = msg("attachment", "📎 Sarah.pdf", at(&f, 3), false);
+    attachment.metadata["filename"] = json!("Sarah.pdf");
+    ingest(&f, WA_GROUP, &[], false, attachment);
+    ingest(&f, WA_GROUP, &[], false, msg("unrelated", "Completely unrelated", at(&f, 4), false));
+
+    let results = f.db.search_messages("sarah", SearchScope::Global, None, None).unwrap();
+    assert!(matches!(&results.names[..], [SearchNameHit::Contact(contact), SearchNameHit::Conversation(chat)]
+        if contact.display_name == "Sarah" && chat.remote_id == WA_PHONE));
+    let ids: Vec<_> = results.messages.iter().map(|hit| hit.message.remote_id.as_deref().unwrap()).collect();
+    assert_eq!(ids, ["exact", "mention", "attachment"]);
+    assert_eq!(results.messages.last().unwrap().matched_filename.as_deref(), Some("Sarah.pdf"));
+    let typo = f.db.search_messages("sraah", SearchScope::Account, Some(&f.account), None).unwrap();
+    assert_eq!(typo.names.len(), 2);
+    let room = conv(&f, WA_GROUP);
+    let scoped = f.db.search_messages("sarah", SearchScope::Conversation, None, Some(&room.id)).unwrap();
+    assert_eq!(scoped.messages.len(), 2);
+    let literal = f.db.search_messages("%", SearchScope::Global, None, None).unwrap();
+    assert!(literal.names.is_empty() && literal.messages.is_empty());
+}

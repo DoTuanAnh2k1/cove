@@ -511,6 +511,16 @@ export async function sendMessage(
     : mockApi.sendMessage(accountId, conversationId, text, replyToMessageId ?? null);
 }
 
+/** Send a message that failed again, as the same bubble. */
+export async function retryMessage(
+  accountId: string,
+  conversationId: string,
+  messageId: string
+): Promise<Message> {
+  if (!isTauri()) throw new Error('Retrying needs the Shuttle desktop app');
+  return invoke('retry_message', { accountId, conversationId, messageId });
+}
+
 export async function sendAttachment(
   accountId: string,
   conversationId: string,
@@ -580,7 +590,7 @@ export async function searchMessages(
         accountId: accountId ?? null,
         conversationId: conversationId ?? null,
       })
-    : { conversations: await mockApi.searchConversations(query), messages: [] };
+    : mockApi.searchMessages(query, scope, accountId, conversationId);
 }
 
 /** React to, edit or delete messages of one chat. The stored result arrives as events. */
@@ -668,6 +678,19 @@ export async function hangupCall(accountId: string, callId: string): Promise<voi
   if (isTauri()) await invoke('hangup_call', { accountId, callId });
 }
 
+/**
+ * Open the embedded WhatsApp Web window for a call, created on demand and destroyed when it
+ * closes. `phone` is the contact's dialable digits, or empty for a caller whose number Shuttle
+ * cannot dial (a group call); `mode: 'none'` opens the chat without pressing a call button.
+ */
+export async function openWhatsAppCall(
+  accountId: string,
+  phone: string,
+  mode: 'audio' | 'video' | 'none'
+): Promise<void> {
+  if (isTauri()) await invoke('open_whatsapp_call', { accountId, phone, mode });
+}
+
 /** The call in progress, so a window rebuilt from the tray puts its call panel back. */
 export async function currentCall(): Promise<CallState | null> {
   return isTauri() ? invoke('current_call') : null;
@@ -690,6 +713,15 @@ export async function updateTrayUnread(count: number): Promise<void> {
 
 export async function getAppConfig(): Promise<AppConfig> {
   return isTauri() ? invoke('get_app_config') : mockApi.getAppConfig();
+}
+
+/** Sets or (empty value) removes an API key. The key goes to the OS keyring; the reply carries only the masked hint. */
+export async function setApiKey(kind: 'openrouter' | 'giphy', value: string): Promise<AppConfig> {
+  return isTauri() ? invoke('set_api_key', { kind, value }) : mockApi.setApiKey(kind, value);
+}
+
+export async function getGiphyKey(): Promise<string> {
+  return isTauri() ? invoke('get_giphy_key') : mockApi.getGiphyKey();
 }
 
 export async function saveAppConfig(config: AppConfig): Promise<AppConfig> {

@@ -325,14 +325,36 @@ pub fn note_event<R: Runtime>(app: &AppHandle<R>, event: &AppEvent) {
         crate::tray::set_unread(app, total);
     }
     match event.kind.as_str() {
-        "call.ringing" | "call.connected" => {
+        "call.ringing" => {
+            if let Ok(call) = serde_json::from_value::<CallState>(event.payload.clone()) {
+                let inbound = call.direction == "inbound";
+                STATE.lock().call = Some(call);
+                // The Answer and Reject buttons live in the main window, so an incoming call
+                // brings it back even after the tray unloaded it.
+                if inbound {
+                    show(app);
+                }
+            }
+        }
+        "call.connected" => {
             if let Ok(call) = serde_json::from_value::<CallState>(event.payload.clone()) {
                 STATE.lock().call = Some(call);
             }
         }
         "call.ended" | "call.error" => {
-            let was_in_call = STATE.lock().call.take().is_some();
-            if was_in_call {
+            let ended = serde_json::from_value::<CallState>(event.payload.clone()).ok();
+            let cleared = {
+                let mut state = STATE.lock();
+                let about_this_call = match (&state.call, &ended) {
+                    (Some(current), Some(ended)) => ends_call(current, ended),
+                    // A call slot can only be ended by an event that names it; an event naming
+                    // another account's call leaves this one ringing.
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                about_this_call && state.call.take().is_some()
+            };
+            if cleared {
                 rearm_after_call(app);
             }
         }
@@ -345,9 +367,24 @@ pub fn current_call() -> Option<CallState> {
     STATE.lock().call.clone()
 }
 
+/// Whether an end event is about the call in progress: the same account and the same call id.
+/// One account's reject must never take another account's ringing call off the screen. An event
+/// that carries no call id (a start that failed before it became a call) only ends the attempt
+/// in the same chat it named.
+fn ends_call(current: &CallState, ended: &CallState) -> bool {
+    if current.account_id != ended.account_id {
+        return false;
+    }
+    if !ended.call_id.is_empty() {
+        return current.call_id == ended.call_id;
+    }
+    !ended.conversation_id.is_empty() && current.conversation_id == ended.conversation_id
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{keeps_app_alive, should_unload, Phase, UnloadCheck, UnloadPolicy};
+    use super::{ends_call, keeps_app_alive, should_unload, Phase, UnloadCheck, UnloadPolicy};
+    use crate::models::CallState;
     use std::time::{Duration, Instant};
 
     fn policy(enabled: bool) -> UnloadPolicy {
@@ -410,5 +447,30 @@ mod tests {
         assert!(keeps_app_alive(None));
         assert!(!keeps_app_alive(Some(0)));
         assert!(!keeps_app_alive(Some(tauri::RESTART_EXIT_CODE)));
+    }
+
+    #[test]
+    fn only_the_call_that_ended_leaves_its_slot() {
+        fn call(account: &str, call_id: &str, conversation: &str) -> CallState {
+            CallState {
+                call_id: call_id.into(),
+                conversation_id: conversation.into(),
+                account_id: account.into(),
+                direction: "inbound".into(),
+                mode: "none".into(),
+                status: "ringing".into(),
+                remote_name: None,
+            }
+        }
+        let current = call("acc-a", "CALL1", "");
+        assert!(ends_call(&current, &call("acc-a", "CALL1", "")));
+        // Another call on the same account, and the same call id on another account.
+        assert!(!ends_call(&current, &call("acc-a", "CALL2", "")));
+        assert!(!ends_call(&current, &call("acc-b", "CALL1", "")));
+        // A failed start names its chat and no call id.
+        let outbound = call("acc-a", "", "chat-1");
+        assert!(ends_call(&outbound, &call("acc-a", "", "chat-1")));
+        assert!(!ends_call(&outbound, &call("acc-a", "", "chat-2")));
+        assert!(!ends_call(&outbound, &call("acc-b", "", "chat-1")));
     }
 }

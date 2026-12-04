@@ -1,26 +1,12 @@
-use super::privacy::{is_globally_allowed_key, sanitize_value};
+use super::{performance::TIMED_OPERATIONS, ERROR_CATEGORIES};
 use serde_json::{Map, Value};
 
-pub const APP_EVENTS: &[&str] = &[
-    "app_started",
-    "app_ready",
-    "app_closed",
-    "onboarding_started",
-    "onboarding_completed",
-    "account_add_completed",
-    "account_add_failed",
-    "account_removed",
-    "connector_sync_started",
-    "connector_sync_completed",
-    "connector_sync_failed",
-    "connector_crashed",
-    "database_initialized",
-    "database_migration_completed",
-    "database_error",
-    "performance_snapshot",
-    "search_used",
-    "command_failed",
-    "operation_timing",
+const LOAD_FIELDS: &[&str] = &[
+    "database_size_bucket",
+    "accounts_total",
+    "conversation_count_bucket",
+    "message_count_bucket",
+    "largest_account_message_bucket",
 ];
 
 const APP_EVENT_PROPS: &[(&str, &[&str])] = &[
@@ -42,7 +28,7 @@ const APP_EVENT_PROPS: &[(&str, &[&str])] = &[
         &["connector_type", "duration_ms", "error_category"],
     ),
     ("connector_crashed", &["connector_type", "error_category"]),
-    ("database_initialized", &["database_size_bucket"]),
+    ("database_initialized", &["connector_count"]),
     ("database_migration_completed", &[]),
     ("database_error", &["error_category"]),
     (
@@ -54,11 +40,22 @@ const APP_EVENT_PROPS: &[(&str, &[&str])] = &[
             "cpu_p95",
             "memory_avg_mb",
             "memory_p95_mb",
+            "sidecar_cpu_avg",
+            "sidecar_memory_avg_mb",
+            "sidecar_memory_p95_mb",
+            "sidecar_count",
+            "operation",
         ],
     ),
     ("search_used", &[]),
-    ("command_failed", &["operation", "error_category"]),
-    ("operation_timing", &["operation", "count", "p50_ms", "p95_ms", "max_ms"]),
+    (
+        "command_failed",
+        &["operation", "error_category", "connector_type"],
+    ),
+    (
+        "operation_timing",
+        &["operation", "count", "p50_ms", "p95_ms", "max_ms"],
+    ),
 ];
 
 const CONNECTOR_EVENTS: &[&str] = &["sync_started", "sync_completed", "sync_failed", "crashed"];
@@ -74,15 +71,21 @@ const CONNECTOR_TYPES: &[&str] = &[
 ];
 
 pub fn validate_app_event(name: &str, props: &Map<String, Value>) -> Option<Map<String, Value>> {
-    if !APP_EVENTS.contains(&name) {
-        return None;
-    }
-    let allowed = APP_EVENT_PROPS
-        .iter()
-        .find(|(event, _)| *event == name)
-        .map(|(_, keys)| *keys)
-        .unwrap_or(&[] as &[&str]);
-    Some(filter_props(props, allowed))
+    let (_, allowed) = APP_EVENT_PROPS.iter().find(|(event, _)| *event == name)?;
+    let load_fields = match name {
+        "database_initialized" | "performance_snapshot" | "operation_timing" => LOAD_FIELDS,
+        _ => &[],
+    };
+    Some(
+        props
+            .iter()
+            .filter(|(key, value)| {
+                let key = key.as_str();
+                (allowed.contains(&key) || load_fields.contains(&key)) && valid_property(key, value)
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
 }
 
 pub fn validate_connector_telemetry(payload: &Map<String, Value>) -> Option<Map<String, Value>> {
@@ -122,14 +125,27 @@ fn map_connector_event(event: &str) -> String {
     }
 }
 
-fn filter_props(props: &Map<String, Value>, allowed: &[&str]) -> Map<String, Value> {
-    let mut out = Map::new();
-    for (key, value) in props {
-        if allowed.contains(&key.as_str()) || is_globally_allowed_key(key) {
-            out.insert(key.clone(), sanitize_value(value));
+fn valid_property(key: &str, value: &Value) -> bool {
+    let allowed = match key {
+        "connector_type" => CONNECTOR_TYPES,
+        "operation" => TIMED_OPERATIONS,
+        "error_category" => ERROR_CATEGORIES,
+        "database_size_bucket" => &["le_1mb", "le_10mb", "le_100mb", "gt_100mb"],
+        "accounts_total" => &["0", "1", "2_3", "4_5", "6_10", "11_plus"],
+        "conversation_count_bucket" | "message_count_bucket" | "largest_account_message_bucket" => {
+            &[
+                "0", "1_100", "101_1k", "1k_10k", "10k_100k", "100k_1m", "gt_1m",
+            ]
         }
-    }
-    out
+        "sample_count" => &["0", "1_10", "11_100", "101_1000", "1000_plus"],
+        "foreground" => return value.is_boolean(),
+        "cpu_avg" | "cpu_p95" | "sidecar_cpu_avg" => {
+            return value.as_f64().is_some_and(|number| number >= 0.0);
+        }
+        // Every other registered field is an unsigned count or duration.
+        _ => return value.as_u64().is_some(),
+    };
+    value.as_str().is_some_and(|value| allowed.contains(&value))
 }
 
 #[cfg(test)]
@@ -141,6 +157,25 @@ mod tests {
     fn rejects_unknown_app_event() {
         let props = Map::new();
         assert!(validate_app_event("message_sent", &props).is_none());
+        assert!(validate_app_event("shuttle_installation_active", &props).is_none());
+    }
+
+    #[test]
+    fn rejects_free_text_and_nested_values_under_allowed_keys() {
+        let props = json!({
+            "operation": "meet me at five",
+            "p50_ms": { "label": "private chat" },
+            "p95_ms": 30,
+            "message_count_bucket": "1k_10k",
+            "conversation_count_bucket": "private chat title",
+            "os": "personal device",
+            "$process_person_profile": true
+        });
+        let props = validate_app_event("operation_timing", props.as_object().unwrap()).unwrap();
+        assert_eq!(
+            json!(props),
+            json!({ "p95_ms": 30, "message_count_bucket": "1k_10k" })
+        );
     }
 
     #[test]

@@ -25,6 +25,7 @@ mod notes;
 mod reactions;
 mod replies;
 mod schema;
+mod search;
 #[cfg(test)]
 mod tests;
 
@@ -564,142 +565,6 @@ impl Database {
             }
         }
         Err(DbError::NotFound(message_id.to_string()))
-    }
-
-    pub fn search_messages(
-        &self,
-        query: &str,
-        scope: SearchScope,
-        account_id: Option<&str>,
-        conversation_id: Option<&str>,
-    ) -> Result<SearchResults, DbError> {
-        let pattern = format!("%{query}%");
-        let mut conversations = Vec::new();
-        let mut messages = Vec::new();
-
-        match scope {
-            SearchScope::Conversation => {
-                let cid = conversation_id
-                    .ok_or_else(|| DbError::InvalidInput("conversation_id required".into()))?;
-                let conv = self.get_conversation(cid)?;
-                let inbox = self.inbox(&conv.account_id)?;
-                let conn = inbox.conn.lock();
-                if conv.title.to_lowercase().contains(&query.to_lowercase()) {
-                    conversations.push(conv.clone());
-                }
-                let mut stmt = conn.prepare(
-                    "SELECT m.id, m.conversation_id, m.remote_id, m.sender_id, m.sender_name, m.direction, m.body, m.timestamp, m.status, m.metadata, m.starred, m.pinned
-                     FROM messages m
-                     WHERE m.conversation_id = ?1 AND (m.body LIKE ?2 OR m.sender_name LIKE ?2)
-                     ORDER BY m.timestamp DESC LIMIT 50",
-                )?;
-                let rows = stmt.query_map(params![cid, &pattern], map_message_row)?;
-                for msg in rows {
-                    messages.push(SearchMessageHit {
-                        message: msg?,
-                        conversation_title: conv.title.clone(),
-                        account_id: conv.account_id.clone(),
-                    });
-                }
-            }
-            SearchScope::Account => {
-                let aid = account_id
-                    .ok_or_else(|| DbError::InvalidInput("account_id required".into()))?;
-                let inbox = self.inbox(aid)?;
-                let conn = inbox.conn.lock();
-                let mut stmt = conn.prepare(
-                    "SELECT DISTINCT c.id, c.account_id, c.remote_id, c.contact_id, c.title, c.conversation_type,
-                            c.unread_count, c.last_message_at, c.last_message_preview, c.pinned, c.archived, c.muted, c.metadata,
-                            c.workspace_id, c.priority_group, c.notes, c.notify_enabled, c.send_receipts,
-                            c.auto_download, c.last_message_from_me, c.last_message_sender_id, c.last_message_sender_name
-                     FROM conversations c
-                     LEFT JOIN messages m ON m.conversation_id = c.id
-                     WHERE c.account_id = ?1 AND (c.title LIKE ?2 OR m.body LIKE ?2 OR m.sender_name LIKE ?2)
-                     ORDER BY datetime(COALESCE(NULLIF(c.last_message_at, ''), c.updated_at, '1970-01-01')) DESC
-                     LIMIT 50",
-                )?;
-                conversations = stmt
-                    .query_map(params![aid, &pattern], map_conversation_row)?
-                    .collect::<Result<Vec<_>, _>>()?;
-                let mut stmt = conn.prepare(
-                    "SELECT m.id, m.conversation_id, m.remote_id, m.sender_id, m.sender_name, m.direction, m.body, m.timestamp, m.status, m.metadata, m.starred, m.pinned,
-                            c.title, c.account_id
-                     FROM messages m
-                     JOIN conversations c ON c.id = m.conversation_id
-                     WHERE c.account_id = ?1 AND (m.body LIKE ?2 OR m.sender_name LIKE ?2 OR c.title LIKE ?2)
-                     ORDER BY m.timestamp DESC LIMIT 50",
-                )?;
-                let rows = stmt.query_map(params![aid, &pattern], |row| {
-                    Ok(SearchMessageHit {
-                        message: Message {
-                            id: row.get(0)?,
-                            conversation_id: row.get(1)?,
-                            remote_id: row.get(2)?,
-                            sender_id: row.get(3)?,
-                            sender_name: row.get(4)?,
-                            direction: parse_direction(&row.get::<_, String>(5)?),
-                            body: row.get(6)?,
-                            timestamp: parse_stored_datetime(&row.get::<_, String>(7)?)
-                                .unwrap_or_else(Utc::now),
-                            status: parse_message_status(&row.get::<_, String>(8)?),
-                            metadata: serde_json::from_str(&row.get::<_, String>(9)?)
-                                .unwrap_or_default(),
-                            starred: row.get::<_, i64>(10)? != 0,
-                            pinned: row.get::<_, i64>(11)? != 0,
-                            reactions: Vec::new(),
-                            reply: None,
-                        },
-                        conversation_title: row.get(12)?,
-                        account_id: row.get(13)?,
-                    })
-                })?;
-                messages = rows.collect::<Result<Vec<_>, _>>()?;
-            }
-            SearchScope::Global => {
-                conversations = self.search(query)?;
-                messages = self.for_each_inbox(|aid, inbox| {
-                    let conn = inbox.conn.lock();
-                    let mut stmt = conn.prepare(
-                        "SELECT m.id, m.conversation_id, m.remote_id, m.sender_id, m.sender_name, m.direction, m.body, m.timestamp, m.status, m.metadata, m.starred, m.pinned,
-                                c.title
-                         FROM messages m
-                         JOIN conversations c ON c.id = m.conversation_id
-                         WHERE m.body LIKE ?1 OR m.sender_name LIKE ?1 OR c.title LIKE ?1
-                         ORDER BY m.timestamp DESC LIMIT 50",
-                    )?;
-                    let rows = stmt.query_map(params![&pattern], |row| {
-                        Ok(SearchMessageHit {
-                            message: Message {
-                                id: row.get(0)?,
-                                conversation_id: row.get(1)?,
-                                remote_id: row.get(2)?,
-                                sender_id: row.get(3)?,
-                                sender_name: row.get(4)?,
-                                direction: parse_direction(&row.get::<_, String>(5)?),
-                                body: row.get(6)?,
-                                timestamp: parse_stored_datetime(&row.get::<_, String>(7)?).unwrap_or_else(Utc::now),
-                                status: parse_message_status(&row.get::<_, String>(8)?),
-                                metadata: serde_json::from_str(&row.get::<_, String>(9)?).unwrap_or_default(),
-                                starred: row.get::<_, i64>(10)? != 0,
-                                pinned: row.get::<_, i64>(11)? != 0,
-                                reactions: Vec::new(),
-                                reply: None,
-                            },
-                            conversation_title: row.get(12)?,
-                            account_id: aid.to_string(),
-                        })
-                    })?;
-                    rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
-                })?;
-                messages.sort_by(|a, b| b.message.timestamp.cmp(&a.message.timestamp));
-                messages.truncate(50);
-            }
-        }
-
-        Ok(SearchResults {
-            conversations,
-            messages,
-        })
     }
 
     pub fn get_conversation_by_remote(
@@ -1799,14 +1664,11 @@ impl Database {
         Ok(())
     }
 
-    pub fn ensure_installation_id(&self) -> Result<String, DbError> {
-        if let Some(id) = self.get_app_meta("installation_id")? {
-            return Ok(id);
-        }
-        let id = Uuid::new_v4().to_string();
-        self.set_app_meta("installation_id", &id)?;
-        self.set_app_meta("installation_created_at", &Utc::now().to_rfc3339())?;
-        Ok(id)
+    /// Flushes the WAL and rewrites the catalog file so values that were just overwritten
+    /// (an API key moved to the keyring) are not left behind in free pages. One-off, best effort.
+    pub fn scrub_deleted_data(&self) {
+        let conn = self.catalog.conn.lock();
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
     }
 
     pub fn data_dir(&self) -> &Path {

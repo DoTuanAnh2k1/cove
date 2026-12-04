@@ -3,7 +3,8 @@
 # and verify its SHA-256 against connectors/gowa/checksums.txt before installing.
 #
 # Environment:
-#   SHUTTLE_GOWA_VERSION  release tag to fetch instead of the pinned one (empty = pinned)
+#   SHUTTLE_GOWA_VERSION   release tag to fetch instead of the pinned one (empty = pinned)
+#   SHUTTLE_GOWA_UPSTREAM  1 = skip the patched source build, download the stock release
 #
 # Flags:
 #   --print-version       print the release tag this script would fetch, then exit
@@ -18,7 +19,9 @@ cd "$DIR"
 
 # Pinned GOWA release. To move the pin, follow "Moving the pin" in README.md:
 # update this tag and regenerate checksums.txt in the same change.
-GOWA_PINNED_VERSION="v9.9.0"
+GOWA_PINNED_VERSION="v9.12.0"
+# Commit of that tag. build.sh refuses a tag that moved.
+GOWA_PINNED_COMMIT="9f6b760d33c08386158a38589efcee477d4099cd"
 GOWA_VERSION="${SHUTTLE_GOWA_VERSION:-$GOWA_PINNED_VERSION}"
 GOWA_REPO="aldinokemal/go-whatsapp-web-multidevice"
 CHECKSUMS="$DIR/checksums.txt"
@@ -26,6 +29,20 @@ CHECKSUMS="$DIR/checksums.txt"
 if [[ "${1:-}" == "--print-version" ]]; then
   echo "$GOWA_VERSION"
   exit 0
+fi
+
+# Preferred path: build the pinned commit with Shuttle's patches (webhook previews). Needs go,
+# git and a C compiler. SHUTTLE_GOWA_UPSTREAM=1 skips it; a build problem falls back to the
+# stock release below, which works but sends no previews for live media.
+if [[ "${SHUTTLE_GOWA_UPSTREAM:-}" != "1" && "$GOWA_VERSION" == "$GOWA_PINNED_VERSION" ]]; then
+  build_rc=0
+  "$DIR/build.sh" "$GOWA_VERSION" "$GOWA_PINNED_COMMIT" || build_rc=$?
+  case "$build_rc" in
+    0) exit 0 ;;
+    3) exit 3 ;;
+    2) echo "note: go or git not found; installing the stock GOWA (no live media previews)" >&2 ;;
+    *) echo "warning: patched GOWA build failed (exit $build_rc); installing the stock GOWA (no live media previews)" >&2 ;;
+  esac
 fi
 
 os="$(uname -s)"

@@ -1,0 +1,134 @@
+<script lang="ts">
+  import { rejectCall } from '$lib/api';
+  import type { CallState } from '$lib/types';
+
+  interface Props {
+    call: CallState | null;
+    /** Answer opens the embedded WhatsApp Web window on the caller's chat. */
+    onanswer: (call: CallState) => void;
+    /** Names the call it closes, so a newer call on another account keeps its card. */
+    onclose: (call: CallState) => void;
+  }
+
+  let { call, onanswer, onclose }: Props = $props();
+  let busy = $state(false);
+
+  /** WhatsApp rings for about 45 seconds. The connector reports a finished ring, but a card
+   *  must never outlive the call it names, so the same limit runs here too. */
+  const RING_MS = 45_000;
+  let ringTimer: number | undefined;
+
+  $effect(() => {
+    const ringing = call;
+    window.clearTimeout(ringTimer);
+    if (!ringing) return;
+    ringTimer = window.setTimeout(() => onclose(ringing), RING_MS);
+    return () => window.clearTimeout(ringTimer);
+  });
+
+  const kind = $derived(
+    call?.mode === 'video' ? 'Video call' : call?.mode === 'audio' ? 'Audio call' : 'Incoming call'
+  );
+
+  /** Reject travels to GOWA, which tells the caller. The card closes either way. */
+  async function reject() {
+    if (!call || busy) return;
+    const rejecting = call;
+    busy = true;
+    try {
+      await rejectCall(rejecting.account_id, rejecting.call_id);
+    } catch (e) {
+      console.error(e);
+    }
+    busy = false;
+    onclose(rejecting);
+  }
+</script>
+
+{#if call}
+  <div class="incoming" role="alertdialog" aria-label="{kind} from {call.remote_name ?? 'someone'}">
+    <div class="who">
+      <span class="kind">{kind}</span>
+      <span class="name">{call.remote_name ?? 'Unknown caller'}</span>
+    </div>
+    <div class="actions">
+      <button type="button" class="reject" onclick={reject} disabled={busy}>Reject</button>
+      <button type="button" class="answer" onclick={() => onanswer(call!)}>Answer</button>
+    </div>
+  </div>
+{/if}
+
+<style>
+  /* Not raised by a click, so it sits where a system notification would rather than next to a
+     button: bottom right of the window, above the chat but under a full-window panel. */
+  .incoming {
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    z-index: 240;
+    width: min(320px, calc(100vw - 32px));
+    padding: 14px 16px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: var(--bg-panel);
+    box-shadow: var(--shadow-md, 0 8px 24px rgba(0, 0, 0, 0.28));
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .who {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .kind {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+  }
+
+  .name {
+    font-size: 15px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .actions {
+    display: flex;
+    gap: 8px;
+    justify-content: flex-end;
+  }
+
+  .actions button {
+    padding: 8px 16px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text);
+    font-size: 13px;
+    cursor: pointer;
+  }
+
+  .actions .reject {
+    background: #ef4444;
+    border-color: transparent;
+    color: #fff;
+  }
+
+  .actions .answer {
+    background: #22c55e;
+    border-color: transparent;
+    color: #fff;
+  }
+
+  .actions button:disabled {
+    opacity: 0.6;
+    cursor: progress;
+  }
+</style>

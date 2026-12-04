@@ -5,12 +5,12 @@
     downloadMessageMediaAndWait,
     fetchContactProfile,
     getInitials,
-    openExternal,
+    openWhatsAppCall,
     readMessageMedia,
     updateConversation,
   } from '$lib/api';
   import { mediaNameOwner, saveMessageMediaFile } from '$lib/mediaSave';
-  import { whatsappCallFallback } from '$lib/whatsappLinks';
+  import { phoneDigitsFromRemoteId, whatsappCallFallback } from '$lib/whatsappLinks';
   import { toast as notify } from '$lib/toast.svelte';
   import NetworkIcon from '$lib/components/NetworkIcon.svelte';
   import MediaLightbox, { type LightboxItem } from '$lib/components/MediaLightbox.svelte';
@@ -161,9 +161,15 @@
       onstartcall?.(mode);
       return;
     }
-    const fallback = whatsappCallFallback(mode, conversation?.remote_id);
-    notify.info(fallback.message);
-    if (fallback.url) void openExternal(fallback.url);
+    const accountId = conversation?.account_id;
+    const digits = phoneDigitsFromRemoteId(conversation?.remote_id);
+    if (!accountId || !digits) {
+      notify.info(whatsappCallFallback(mode, conversation?.remote_id).message);
+      return;
+    }
+    void openWhatsAppCall(accountId, digits, mode).catch(() => {
+      notify.error('Could not open the WhatsApp call window.');
+    });
   }
 
   /** Downloaded media URL (what the viewer plays), if the file is cached. */

@@ -125,6 +125,7 @@ mod tests {
         AiConfig {
             openrouter_api_key: key.into(),
             model: model.into(),
+            ..Default::default()
         }
     }
 

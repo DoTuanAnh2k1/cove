@@ -101,19 +101,36 @@ On Linux, destroying the window is not enough on its own: WebKitGTK keeps its `W
 
 The unload is held off while a call is ringing or connected (`call.*` events tracked in Rust), and `RunEvent::ExitRequested` with no exit code is prevented, because losing the last window is not a quit: tray Quit and restart pass a code and still exit.
 
-### Microphone access (voice notes)
+### Microphone and camera access
 
-The recorder calls `navigator.mediaDevices.getUserMedia`, which every webview engine treats as a permission request. Shuttle answers it for its own UI in `src-tauri/src/permissions.rs` (`allow_microphone`, called from `setup` once the main window exists) and leaves every other request on the engine's default answer.
+The recorder and the embedded WhatsApp Web call window call `navigator.mediaDevices.getUserMedia`, which every webview engine treats as a permission request. Shuttle answers it in `src-tauri/src/permissions.rs` (`install`, called from `setup` for the main window and when the call window is built) and leaves every other request on the engine's default answer. The window label decides the grant, so no caller can hand the app UI the call window's permissions.
 
 | | Linux (WebKitGTK) | Windows (WebView2) | macOS (WKWebView) |
 | --- | --- | --- | --- |
 | Why it was denied | nothing handled the webview's `permission-request` signal, and WebKit denies an unhandled one | wry only answers clipboard requests, so WebView2 fell back to its own browser prompt | not denied: wry's UI delegate already grants media capture |
-| Caveat | none | none | wry's delegate grants the camera as well, and overriding it would drop its file picker and window handling; Shuttle's UI never asks for a camera |
-| What Shuttle does | connects the signal and allows audio capture from the app origin only, denying camera and everything else | adds a `PermissionRequested` handler that allows the microphone and denies the camera | nothing in code; the bundle needs a usage description |
-| Packaging requirement | none; capture needs PipeWire or PulseAudio at runtime | none | `Info.plist` (`NSMicrophoneUsageDescription`) plus `entitlements.plist` (`com.apple.security.device.audio-input`, applied when the bundle is signed and hardened) |
-| Verified | on Linux, by a real WebKitGTK webview: `cargo test --lib live_ -- --ignored --nocapture` | code review only | code review only |
+| Caveat | none | none | wry's delegate grants the camera to every origin, and overriding it would drop its file picker and window handling |
+| What Shuttle does | connects the signal and allows audio capture from the app origin, and audio plus video from `https://web.whatsapp.com` in the call window; denies everything else | adds a `PermissionRequested` handler with the same two rules | nothing in code; the bundle needs usage descriptions |
+| Packaging requirement | none; capture needs PipeWire or PulseAudio at runtime | none | `Info.plist` (`NSMicrophoneUsageDescription`, `NSCameraUsageDescription`) plus `entitlements.plist` (`com.apple.security.device.audio-input`, `com.apple.security.device.camera`, applied when the bundle is signed and hardened) |
+| Verified | on Linux, by a real WebKitGTK webview: `cargo test --lib live_ -- --ignored --nocapture` (microphone only) | code review only | code review only |
 
-The microphone is granted to `tauri://localhost`, `http://tauri.localhost`, `https://tauri.localhost` and the Vite dev server on `localhost:1420`. A page served from anywhere else is refused, so a link opened inside the app cannot record. On macOS the first recording shows the macOS prompt once and never again. The dialog text names the macOS or Windows switch on a real OS denial (`src/lib/micErrors.ts`), and says nothing about settings on Linux, which has no such switch.
+The microphone is granted to `tauri://localhost`, `http://tauri.localhost`, `https://tauri.localhost` and the Vite dev server on `localhost:1420`. A page served from anywhere else is refused, so a link opened inside the app cannot record. The camera never reaches the app UI on Linux or Windows. On macOS the first recording shows the macOS prompt once and never again. The dialog text names the macOS or Windows switch on a real OS denial (`src/lib/micErrors.ts`), and says nothing about settings on Linux, which has no such switch.
+
+### WhatsApp calls (audio and video)
+
+GOWA carries messages, not call media and has no outbound call route, so Shuttle runs a call in WhatsApp's own web client, in a window of its own (`src-tauri/src/whatsapp_call.rs`, command `open_whatsapp_call`). The call buttons still open their anchored menu: **Call in Shuttle** creates the window, **Open in WhatsApp** opens the same chat in WhatsApp's own apps.
+
+- **On demand only.** The window is created when the button is pressed and destroyed when it closes, so an idle Shuttle starts no extra renderer and idle RSS is unchanged.
+- **One browser profile per account.** Windows and Linux pass `<data dir>/whatsapp-web/<account>` as the webview's `data_directory`; macOS passes a `data_store_identifier` hashed from the account id (macOS 14 and later). The WhatsApp Web session is a separate linked device from GOWA and is linked once per account by scanning the QR code the window shows. Deleting the account deletes the profile.
+- **Window label and grants.** The label is `whatsapp-call-<account>`, which `permissions.rs` maps to its own surface, so microphone and camera are granted there and only while the page is on `https://web.whatsapp.com`.
+- **First run and automation.** An injected script waits while the QR code is on screen, opens `https://web.whatsapp.com/send?phone=<digits>` once the account is linked, and then clicks the audio or video call button. Every step is best effort: if the click does not land, the chat stays open for the person to press call.
+- **User agent.** Each platform sends a current desktop Chrome user agent, because WhatsApp Web answers WebKitGTK's own user agent with "update your browser". The engine underneath is still WebKit, so the WebKitGTK capture quirks above apply.
+- **Incoming calls.** GOWA's `call.offer` webhook becomes a `call.ringing` event carrying the account and the caller; the UI shows a notification-style card with **Reject** (GOWA `POST /call/reject` with `caller_jid` and `call_id`) and **Answer** (opens the call window on that chat). A `call.offer` carries no audio or video kind, so the window opens the chat and the person picks the call button. GOWA has no accept or hangup route, so the connector answers those requests with a `call.error` / `call.ended` event instead of dropping them. GOWA v9.9.0 also has no end-of-call webhook, so a ring nobody answers is ended by the connector after 45 seconds (WhatsApp's ring length), the card carries the same limit, and a `call.ended` only clears the call it names, by account and call id.
+- **Unverified here:** whether WhatsApp Web loads and a call connects inside WebKitGTK, WKWebView or WebView2. The window, the profile, the permission rule and the event path were tested; the live call was not.
+- **macOS gap:** WKWebView on macOS 13 and earlier cannot isolate a data store, so two accounts would share one WhatsApp Web session there. Capture is also not narrowed per window on macOS, because wry grants it for every origin.
+
+### Voice notes need ffmpeg
+
+The recorder produces a 16 kHz mono WAV and the WhatsApp gateway (GOWA) re-encodes it to Opus with `ffmpeg` before sending, so `ffmpeg` has to be on the machine. The `.deb` declares `Depends: ffmpeg` and the `.rpm` requires `/usr/bin/ffmpeg`, so the package manager installs it. An AppImage, macOS or Windows install does not: the connector (`find_ffmpeg` in `whatsapp-connector.py`) looks at `SHUTTLE_FFMPEG_BIN`, `PATH`, a copy in `components/native/ffmpeg/`, and the usual folders a GUI app does not see on `PATH` (`/opt/homebrew/bin`, `/usr/local/bin`), then puts its folder on GOWA's `PATH`. If none is found a voice note fails with a message naming the install command (`brew install ffmpeg`, `winget install ffmpeg`). Bundling static builds for macOS and Windows as a `native:ffmpeg` component is not done yet.
 
 ## Rust target triples
 

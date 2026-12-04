@@ -1292,6 +1292,35 @@ class WebhookTests(unittest.TestCase):
         # nothing was written for the other account
         self.assertEqual(self.a._chat_cache, {})
 
+    def test_live_media_webhook_stores_its_preview_and_keeps_it_out_of_the_text(self):
+        import base64
+        payload = message_webhook("acc-a", SELF_A, PHONE, "IMG9", T1, "")
+        payload["payload"]["image"] = {"url": "https://mmg.whatsapp.net/x", "caption": ""}
+        payload["payload"]["thumbnail"] = base64.b64encode(JPEG).decode()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(wa._account_files, {"acc-a": Path(tmp)}, clear=True):
+            with Capture() as cap:
+                self.a._handle_ws(payload)
+            msg = next(m for m in cap.out if m["event"] == "message.received")["payload"]["message"]
+            self.assertEqual(Path(msg["thumbnail_path"]).read_bytes(), JPEG)
+            self.assertEqual(msg["media_type"], "image")
+            self.assertNotIn("/9j", msg["text"])
+            self.assertNotIn(base64.b64encode(JPEG).decode(), msg["text"] + msg["preview"])
+
+    def test_live_status_webhook_stores_its_preview(self):
+        import base64
+        payload = message_webhook("acc-a", SELF_A, "status@broadcast", "ST9", T1, "")
+        payload["payload"]["from"] = PHONE
+        payload["payload"]["image"] = {"url": "https://mmg.whatsapp.net/x", "caption": ""}
+        payload["payload"]["media_type"] = "image"
+        payload["payload"]["thumbnail"] = base64.b64encode(JPEG).decode()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(wa._account_files, {"acc-a": Path(tmp)}, clear=True):
+            with Capture() as cap:
+                self.a._handle_ws(payload)
+            feed = next(m for m in cap.out if m["event"] == "status.feed")
+            post = feed["payload"]["upsert"]["posts"][0]
+            self.assertEqual(Path(post["thumbnail_path"]).read_bytes(), JPEG)
+            self.assertNotIn("/9j", post["text"])
+
     def test_own_messages_do_not_set_push_and_bad_rows_dropped(self):
         own = message_webhook("acc-a", SELF_A, PHONE, "M2", T1, "mine", from_name="My Name", is_from_me=True)
         own["payload"]["from"] = SELF_A
@@ -1327,6 +1356,154 @@ class WebhookTests(unittest.TestCase):
             {"remote_id": PHONE, "alt_remote_ids": [LID], "read_through": T2},
         )
         self.assertEqual(reads[0]["account_id"], "acc-a")
+
+
+class CallTests(unittest.TestCase):
+    """GOWA's `call.offer` rings in the UI, and a reject reaches GOWA with the caller it needs."""
+
+    def offer(self, account="acc-a", device=SELF_A, call_id="CALL1", frm=PHONE, **extra):
+        payload = {
+            "event": "call.offer",
+            "timestamp": T1,
+            "device_id": device,
+            "payload": {"call_id": call_id, "from": frm, "sender_display_name": "Bob", **extra},
+        }
+        return payload
+
+    def test_an_offer_rings_with_the_caller_and_the_account(self):
+        s = make_session("acc-a", SELF_A)
+        with Capture() as cap:
+            s._handle_ws(self.offer())
+        rings = cap.events("call.ringing")
+        self.assertEqual(len(rings), 1)
+        self.assertEqual(rings[0]["account_id"], "acc-a")
+        payload = rings[0]["payload"]
+        self.assertEqual(payload["call_id"], "CALL1")
+        self.assertEqual(payload["direction"], "inbound")
+        self.assertEqual(payload["status"], "ringing")
+        self.assertEqual(payload["remote_id"], PHONE)
+        self.assertEqual(payload["remote_name"], "Bob")
+        # A call.offer says nothing about audio or video, so the window must not press a button.
+        self.assertEqual(payload["mode"], "none")
+        self.assertEqual(s._incoming_calls, {"CALL1": PHONE})
+
+    def test_an_offer_without_a_call_id_or_caller_is_dropped(self):
+        s = make_session("acc-a", SELF_A)
+        with Capture() as cap:
+            s._handle_ws(self.offer(call_id=""))
+            s._handle_ws(self.offer(frm=""))
+        self.assertEqual(cap.events("call.ringing"), [])
+        self.assertEqual(s._incoming_calls, {})
+
+    def test_an_offer_gowa_already_rejected_does_not_ring(self):
+        s = make_session("acc-a", SELF_A)
+        with Capture() as cap:
+            s._handle_ws(self.offer(auto_rejected=True))
+        self.assertEqual(cap.events("call.ringing"), [])
+        self.assertEqual(s._incoming_calls, {})
+
+    def test_a_group_offer_names_the_group_so_nothing_is_dialled(self):
+        s = make_session("acc-a", SELF_A)
+        with Capture() as cap:
+            s._handle_ws(self.offer(group_jid="120363000000000000@g.us"))
+        rings = cap.events("call.ringing")
+        self.assertEqual(rings[0]["payload"]["remote_id"], "120363000000000000@g.us")
+        self.assertEqual(s._incoming_calls, {"CALL1": PHONE})
+
+    def test_rejecting_posts_the_caller_and_the_call_id_to_gowa(self):
+        s = make_session("acc-a", SELF_A)
+        g = s.client
+        with Capture() as cap:
+            s._handle_ws(self.offer())
+            s.reject_call("CALL1")
+        self.assertIn(
+            ("/call/reject", {"caller_jid": PHONE, "call_id": "CALL1"}),
+            g.posts,
+        )
+        ended = cap.events("call.ended")
+        self.assertEqual(len(ended), 1)
+        self.assertEqual(ended[0]["account_id"], "acc-a")
+        self.assertEqual(ended[0]["payload"]["call_id"], "CALL1")
+        self.assertEqual(ended[0]["payload"]["status"], "rejected")
+        self.assertEqual(s._incoming_calls, {})
+
+    def test_rejecting_a_call_that_is_no_longer_ringing_says_so(self):
+        s = make_session("acc-a", SELF_A)
+        with Capture() as cap:
+            s.reject_call("GONE")
+        errors = [m for m in cap.out if m["type"] == "error"]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["account_id"], "acc-a")
+
+    def test_rejecting_when_disconnected_says_so(self):
+        s = make_session("acc-a", SELF_A)
+        s.client = None
+        with Capture() as cap:
+            s._handle_ws(self.offer())
+            s.reject_call("CALL1")
+        errors = [m for m in cap.out if m["type"] == "error"]
+        self.assertEqual(errors[0]["account_id"], "acc-a")
+
+    def test_the_call_requests_from_rust_no_longer_vanish(self):
+        s = make_session("acc-a", SELF_A)
+        d = wa.Dispatcher()
+        d.sessions["acc-a"] = s
+        with Capture() as cap:
+            for req in (
+                {"type": "start_call", "account_id": "acc-a", "conversation_id": PHONE, "mode": "audio"},
+                {"type": "accept_call", "account_id": "acc-a", "call_id": "CALL1"},
+                {"type": "hangup_call", "account_id": "acc-a", "call_id": "CALL1"},
+            ):
+                d.handle(req, "acc-a")
+        self.assertTrue(cap.out)
+        self.assertTrue(all(m.get("account_id") == "acc-a" for m in cap.out))
+        self.assertEqual(len(cap.events("call.error")), 2)
+        self.assertEqual(len(cap.events("call.ended")), 1)
+        self.assertEqual(cap.events("call.error")[0]["payload"]["conversation_id"], PHONE)
+
+    def test_a_ring_no_event_ends_is_dropped_after_the_ring_timeout(self):
+        s = make_session("acc-a", SELF_A)
+        s.CALL_RING_SECONDS = 0.05
+        with Capture() as cap:
+            s._handle_ws(self.offer())
+            deadline = time.monotonic() + 5
+            while not cap.events("call.ended") and time.monotonic() < deadline:
+                time.sleep(0.02)
+        ended = cap.events("call.ended")
+        self.assertEqual(len(ended), 1)
+        self.assertEqual(ended[0]["account_id"], "acc-a")
+        self.assertEqual(ended[0]["payload"]["call_id"], "CALL1")
+        self.assertEqual(ended[0]["payload"]["status"], "missed")
+        self.assertEqual(s._incoming_calls, {})
+
+    def test_a_rejected_call_ends_once_and_its_timeout_never_fires(self):
+        s = make_session("acc-a", SELF_A)
+        s.CALL_RING_SECONDS = 0.3
+        with Capture() as cap:
+            s._handle_ws(self.offer())
+            s.reject_call("CALL1")
+            time.sleep(0.5)
+        ended = cap.events("call.ended")
+        self.assertEqual([m["payload"]["status"] for m in ended], ["rejected"])
+
+    def test_a_second_offer_for_the_same_call_rings_once(self):
+        s = make_session("acc-a", SELF_A)
+        with Capture() as cap:
+            s._handle_ws(self.offer())
+            s._handle_ws(self.offer())
+        self.assertEqual(len(cap.events("call.ringing")), 1)
+        self.assertEqual(s._incoming_calls, {"CALL1": PHONE})
+
+    def test_a_reject_gowa_refuses_still_drops_the_card(self):
+        s = make_session("acc-a", SELF_A)
+        s.client.post_code = 500
+        with Capture() as cap:
+            s._handle_ws(self.offer())
+            s.reject_call("CALL1")
+        self.assertEqual(len(cap.events("call.ended")), 1)
+        errors = [m for m in cap.out if m["type"] == "error"]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(s._incoming_calls, {})
 
 
 class CatchUpTests(unittest.TestCase):
@@ -1618,6 +1795,24 @@ class ProtocolTests(unittest.TestCase):
             json.loads(line)
 
 
+def sync_conversations(chats, groups):
+    """Run one connect sync against a fake GOWA; the conversations it reported, by remote id."""
+    g = FakeGowa()
+    g.chats = chats
+    g.groups = groups
+    s = make_session(client=g)
+    with mock.patch.object(wa, "load_self_profile", return_value=(SELF_A, "Me", {"Me"})), mock.patch.object(
+        wa, "load_lid_map", return_value={}
+    ), mock.patch.object(wa, "load_chat_settings", return_value={}), mock.patch.object(
+        wa, "history_files", return_value=[]
+    ), mock.patch.object(wa.time, "sleep"), mock.patch.object(s, "_prefetch_avatars"):
+        with Capture() as cap:
+            s.sync_history(force=True)
+            if s._backfill_thread:
+                s._backfill_thread.join(5)
+    return {m["payload"]["remote_id"]: m["payload"] for m in cap.events("conversation.updated")}
+
+
 class ConnectSyncTests(unittest.TestCase):
     def test_connect_sync_flags_and_no_legacy_fields(self):
         g = FakeGowa()
@@ -1658,6 +1853,14 @@ class ConnectSyncTests(unittest.TestCase):
         group = [m for m in cap.events("conversation.updated") if m["payload"]["remote_id"] == "120@g.us"][0]["payload"]
         self.assertEqual(group["names"], {"subject": "Team"})
         self.assertEqual(group["conversation_type"], "group")
+
+    def test_a_joined_group_with_no_chat_row_still_reaches_the_list(self):
+        convs = sync_conversations([], [{"JID": "120363427536439238@g.us", "Name": "Community"}])
+        self.assertIn("120363427536439238@g.us", convs)
+        group = convs["120363427536439238@g.us"]
+        self.assertEqual(group["names"], {"subject": "Community"})
+        self.assertEqual(group["conversation_type"], "group")
+        self.assertNotIn("last_message_at", group)
 
     def test_status_feed_only_when_changed(self):
         g = FakeGowa()
@@ -2337,6 +2540,17 @@ class ReplyTests(unittest.TestCase):
         self.assertEqual(files[0][0], "/send/image")
         self.assertEqual(files[0][1]["image"][1], b"jpeg-bytes")
 
+
+
+class GatewayAudioTests(unittest.TestCase):
+    def test_an_accepted_type_passes_through_untouched(self):
+        self.assertEqual(wa.gateway_audio(b"abc", "v.wav", "audio/wav"), (b"abc", "v.wav", "audio/wav"))
+        self.assertEqual(wa.gateway_audio(b"abc", None, "audio/ogg; codecs=opus")[2], "audio/ogg")
+
+    def test_webm_without_ffmpeg_fails_with_the_install_hint(self):
+        with mock.patch.object(wa, "find_ffmpeg", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "ffmpeg"):
+                wa.gateway_audio(b"abc", "voice.webm", "audio/webm; codecs=opus")
 
 if __name__ == "__main__":
     unittest.main()

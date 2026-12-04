@@ -347,8 +347,8 @@ pub struct ContactProfileBundle {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchMessageHit {
     pub message: Message,
-    pub conversation_title: String,
-    pub account_id: String,
+    pub conversation: Conversation,
+    pub matched_filename: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -360,12 +360,22 @@ pub enum SearchScope {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchNameHit {
+    Conversation(Conversation),
+    Contact(Contact),
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SearchResults {
-    pub conversations: Vec<Conversation>,
+    pub names: Vec<SearchNameHit>,
     pub messages: Vec<SearchMessageHit>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+// A connector reports what it knows about a call; a field it omits is not a reason to drop the
+// whole event (an `accept` failure carries no `remote_name`).
+#[serde(default)]
 pub struct CallState {
     pub call_id: String,
     pub conversation_id: String,

@@ -29,6 +29,8 @@
 
 <script lang="ts">
   import { openExternal } from '$lib/api';
+  import { playableUrl } from '$lib/playableMedia';
+  import AudioMessage from '$lib/components/AudioMessage.svelte';
   import { copyCachedMediaToClipboard } from '$lib/mediaSave';
   import { formatFileSize } from '$lib/messageMedia';
 
@@ -244,12 +246,14 @@
         {:else if item.kind === 'video'}
           {#key item.id}
             <!-- svelte-ignore a11y_media_has_caption -->
-            <video src={item.url} controls data-keep></video>
+            {#await playableUrl(item.url) then url}
+              <video src={url} controls autoplay data-keep></video>
+            {/await}
           {/key}
         {:else if item.kind === 'audio'}
           <div class="audio-wrap" data-keep>
             <span class="audio-label">{item.filename ?? 'Audio'}</span>
-            <audio src={item.url} controls></audio>
+            <AudioMessage src={item.url} />
           </div>
         {:else if isPdf && !pdfFailed}
           <iframe
@@ -449,10 +453,6 @@
   .audio-label {
     font-size: 14px;
     color: var(--text-muted);
-  }
-
-  .audio-wrap audio {
-    width: 100%;
   }
 
   .pending-media {

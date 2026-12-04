@@ -76,8 +76,15 @@ pub fn set_unread<R: Runtime>(app: &AppHandle<R>, count: i64) {
         } else {
             None
         });
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(target_os = "macos")]
         let _ = window.set_badge_count(if count > 0 { Some(count) } else { None });
+        #[cfg(target_os = "linux")]
+        {
+            let _ = window.set_badge_count(if count > 0 { Some(count) } else { None });
+            if let Ok(base) = Image::from_bytes(include_bytes!("../icons/icon-128.png")) {
+                let _ = window.set_icon(badged_icon(&base, count));
+            }
+        }
     }
     let Some(tray) = app.tray_by_id(TRAY_ID) else {
         return;
@@ -88,59 +95,81 @@ pub fn set_unread<R: Runtime>(app: &AppHandle<R>, count: i64) {
         "Shuttle".to_string()
     };
     let _ = tray.set_tooltip(Some(tooltip));
+    #[cfg(target_os = "linux")]
+    if let Ok(base) = Image::from_bytes(include_bytes!("../icons/icon-128.png")) {
+        let _ = tray.set_icon(Some(badged_icon(&base, count)));
+    }
 }
 
-// Windows taskbars support an overlay image rather than a native count badge.
-#[cfg(target_os = "windows")]
-fn unread_overlay(count: i64) -> Image<'static> {
-    const DIGITS: [[u8; 5]; 10] = [
-        [7, 5, 5, 5, 7],
-        [2, 6, 2, 2, 7],
-        [7, 1, 7, 4, 7],
-        [7, 1, 7, 1, 7],
-        [5, 5, 7, 1, 1],
-        [7, 4, 7, 1, 7],
-        [7, 4, 7, 5, 7],
-        [7, 1, 1, 1, 1],
-        [7, 5, 7, 5, 7],
-        [7, 5, 7, 1, 7],
-    ];
-    let label = if count > 99 {
-        "99+".to_string()
-    } else {
-        count.to_string()
-    };
-    let mut pixels = vec![0u8; 32 * 32 * 4];
-    for y in 0..32i32 {
-        for x in 0..32i32 {
-            if (x - 15).pow(2) + (y - 15).pow(2) <= 15 * 15 {
-                let i = ((y * 32 + x) * 4) as usize;
-                pixels[i..i + 4].copy_from_slice(&[220, 38, 38, 255]);
+const DIGITS: [[u8; 5]; 10] = [
+    [7, 5, 5, 5, 7],
+    [2, 6, 2, 2, 7],
+    [7, 1, 7, 4, 7],
+    [7, 1, 7, 1, 7],
+    [5, 5, 7, 1, 1],
+    [7, 4, 7, 1, 7],
+    [7, 4, 7, 5, 7],
+    [7, 1, 1, 1, 1],
+    [7, 5, 7, 5, 7],
+    [7, 5, 7, 1, 7],
+];
+
+/// Paint a red disc holding `count` (capped at "99+") into the RGBA buffer `px` (`w`x`h`),
+/// centred at `(cx, cy)` with radius `r`.
+fn paint_badge(px: &mut [u8], w: i32, h: i32, cx: i32, cy: i32, r: i32, count: i64) {
+    let label = if count > 99 { "99+".to_string() } else { count.to_string() };
+    for y in (cy - r).max(0)..(cy + r + 1).min(h) {
+        for x in (cx - r).max(0)..(cx + r + 1).min(w) {
+            if (x - cx).pow(2) + (y - cy).pow(2) <= r * r {
+                let i = ((y * w + x) * 4) as usize;
+                px[i..i + 4].copy_from_slice(&[220, 38, 38, 255]);
             }
         }
     }
-    let scale = 2usize;
-    let start = (32 - (label.len() * 4 - 1) * scale) / 2;
+    // Glyphs are 3x5 cells with a 1-cell gap; pick the largest cell that fits the disc.
+    let cols = label.len() as i32 * 4 - 1;
+    let cell = ((r * 2 * 8 / 10) / cols).max(1).min((r * 2 * 6 / 10) / 5).max(1);
+    let left = cx - cols * cell / 2;
+    let top = cy - 5 * cell / 2;
     for (n, c) in label.chars().enumerate() {
-        let glyph = if c == '+' {
-            [0, 2, 7, 2, 0]
-        } else {
-            DIGITS[c.to_digit(10).unwrap() as usize]
-        };
-        for (y, row) in glyph.iter().enumerate() {
-            for x in 0..3 {
-                if row & (1 << (2 - x)) != 0 {
-                    for dy in 0..scale {
-                        for dx in 0..scale {
-                            let px = start + n * 4 * scale + x * scale + dx;
-                            let py = 11 + y * scale + dy;
-                            let i = (py * 32 + px) * 4;
-                            pixels[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+        let glyph = if c == '+' { [0, 2, 7, 2, 0] } else { DIGITS[c.to_digit(10).unwrap() as usize] };
+        for (gy, row) in glyph.iter().enumerate() {
+            for gx in 0..3 {
+                if row & (1 << (2 - gx)) == 0 {
+                    continue;
+                }
+                for dy in 0..cell {
+                    for dx in 0..cell {
+                        let x = left + (n as i32 * 4 + gx) * cell + dx;
+                        let y = top + gy as i32 * cell + dy;
+                        if x >= 0 && y >= 0 && x < w && y < h {
+                            let i = ((y * w + x) * 4) as usize;
+                            px[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
                         }
                     }
                 }
             }
         }
     }
+}
+
+// Windows taskbars support an overlay image rather than a native count badge.
+#[cfg(target_os = "windows")]
+fn unread_overlay(count: i64) -> Image<'static> {
+    let mut pixels = vec![0u8; 32 * 32 * 4];
+    paint_badge(&mut pixels, 32, 32, 16, 16, 15, count);
     Image::new_owned(pixels, 32, 32)
+}
+
+/// `base` with the unread badge in its top-left corner. Linux desktops other than Unity
+/// have no badge API, so the count is drawn into the window and tray icons themselves.
+#[cfg(target_os = "linux")]
+pub(crate) fn badged_icon(base: &Image<'_>, count: i64) -> Image<'static> {
+    let (w, h) = (base.width() as i32, base.height() as i32);
+    let mut px = base.rgba().to_vec();
+    if count > 0 {
+        let r = w.min(h) * 3 / 10;
+        paint_badge(&mut px, w, h, r + 1, r + 1, r, count);
+    }
+    Image::new_owned(px, w as u32, h as u32)
 }

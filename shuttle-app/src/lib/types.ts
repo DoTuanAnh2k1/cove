@@ -126,12 +126,14 @@ export type SearchScope = 'global' | 'account' | 'conversation';
 
 export interface SearchMessageHit {
   message: Message;
-  conversation_title: string;
-  account_id: string;
+  conversation: Conversation;
+  matched_filename: string | null;
 }
 
+export type SearchNameHit = { conversation: Conversation } | { contact: Contact };
+
 export interface SearchResults {
-  conversations: Conversation[];
+  names: SearchNameHit[];
   messages: SearchMessageHit[];
 }
 
@@ -158,6 +160,8 @@ export interface CallState {
   mode: string;
   status: string;
   remote_name?: string | null;
+  /** The caller's or callee's JID, so an inbound call can open that chat. */
+  remote_id?: string | null;
 }
 
 export interface Message {
@@ -641,8 +645,9 @@ export interface AppConfig {
   channel_styles: Record<string, ChannelStyle>;
   media: MediaConfig;
   /** The user's own OpenRouter account for translation and later AI features. Empty key = off. */
-  ai?: { openrouter_api_key: string; model: string };
-  integrations?: { giphy_api_key: string };
+  ai?: { openrouter_key_hint: string; model: string };
+  /** Keys live in the OS keyring; Settings only gets a masked hint (first and last 3 characters). */
+  integrations?: { giphy_key_hint: string };
   /** Linux WebView tuning, read by the Rust core at startup. */
   performance?: {
     low_memory_webview: boolean;

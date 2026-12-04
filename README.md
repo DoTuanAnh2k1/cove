@@ -17,6 +17,7 @@ Shuttle aims to be the **no-thought answer** for low resource use: fast and resp
 - **Account sleep** — idle connectors hibernate after a few minutes; wake when you open that account (distinct from disable)
 - **Shared sidecars** — one Python process per network, not per account
 - **Media** — in-thread players, lightbox, canvas image editor on attach; downloads go to a private cache with per-account/per-chat auto-download rules and timed cleanup, and only files you save land in your save folder (never overwritten)
+- **Calls** — WhatsApp audio and video calls run in a small embedded WhatsApp Web window that exists only while the call window is open. Each account links it once (scan the QR code), then the call buttons open the contact's chat and press call. Incoming calls ring in Shuttle with Reject and Answer
 - **Backup / restore** — password-protected export/import with optional media; restart after restore
 - **Optional telemetry** (PostHog) — off by default, with Settings → Privacy toggles
 
@@ -83,11 +84,11 @@ Download the installer for your system from the [latest release](https://github.
 - **macOS.** Gatekeeper says the app is damaged or from an unidentified developer. Drag Shuttle to Applications, then run `xattr -dr com.apple.quarantine /Applications/Shuttle.app` once, or right-click the app and choose *Open*.
 - **Linux.** No warning. Check `SHA256SUMS` against the download.
 
-**Before you add WhatsApp.** Shuttle talks to WhatsApp through GOWA, an unofficial client. WhatsApp may restrict numbers that use unofficial clients, so use a spare number if the account matters to you. Calls cannot be placed from Shuttle; the call buttons hand off to WhatsApp.
+**Before you add WhatsApp.** Shuttle talks to WhatsApp through GOWA, an unofficial client. WhatsApp may restrict numbers that use unofficial clients, so use a spare number if the account matters to you. GOWA has no outbound call route: calls run in a small WhatsApp Web window that Shuttle opens for the call and closes with it, so each account links WhatsApp Web once by scanning a QR code the first time you call.
 
 **Bring your own keys.** GIF and sticker search needs your own free Giphy key, and Translate needs your OpenRouter key and model id. Both go in Settings. Shuttle ships with none.
 
-**Telemetry.** Privacy policy: [PRIVACY.md](PRIVACY.md). Anonymous usage and crash diagnostics go to Shuttle's own PostHog project only if you turn them on in Settings → Privacy. Both are off by default. What is sent: [docs/telemetry-events.md](docs/telemetry-events.md). Security reports: [SECURITY.md](SECURITY.md).
+**Telemetry.** Usage and crash diagnostics go to Shuttle's PostHog project only if you turn them on in Settings → Privacy. Usage diagnostics include a monthly active-installation count. Both switches are off by default. See the [privacy policy](PRIVACY.md), [event reference](docs/telemetry-events.md), and [security reporting instructions](SECURITY.md).
 
 ## Quick start
 

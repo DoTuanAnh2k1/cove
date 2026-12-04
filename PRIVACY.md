@@ -7,7 +7,7 @@ Shuttle is a local-first desktop app. Your messages, contacts and sessions stay 
 ## What stays on your computer
 
 - Messages, media, contacts, notes, settings and the sessions of every linked account, under the OS application data directory (on Linux `~/.local/share/shuttle`). See [docs/storage.md](docs/storage.md).
-- Your API keys (OpenRouter, Giphy), in the local settings file.
+- Your API keys (OpenRouter, Giphy), in your operating system's keyring (or a private 0600 file when none is available), never in the settings file.
 - The message database is not encrypted at rest. Use full-disk encryption.
 
 We never receive or read any of this.
@@ -18,26 +18,27 @@ Shuttle connects to WhatsApp, Telegram, Signal, Messenger, Instagram, Matrix and
 
 ## Anonymous diagnostics (off by default)
 
-Settings, Privacy has two switches. Both are off until you turn them on, and you can turn them off at any time. Turning one off stops sending and clears anything queued.
+Settings → Privacy has two switches. Both start off. Switching off usage diagnostics clears buffered samples and stops new usage reports.
 
 - **Crash reports.** When Shuttle crashes or hits an unhandled error, it sends a fixed error category and, for a Rust crash, the source file name and line number inside Shuttle's own code. Crash messages, stack traces and any text from your chats are discarded before sending.
 - **Usage and performance diagnostics.** Sent in batches every 30 seconds or so. Contents:
-  - App version, build channel (testing or production), OS name, CPU architecture, CPU core count and a RAM size range.
+  - App version, build channel (testing or production), OS name, CPU architecture, and ranges for CPU cores and RAM.
   - Start-up time, and whether an account was added or removed, with the network type (for example "telegram").
   - CPU and memory use of Shuttle and its helper programs, averaged over several minutes.
   - How long the chat list, opening a chat and search take (median, 95th percentile and slowest, per batch).
   - Size ranges, never exact numbers: number of linked accounts (1, 2-3, 4-5, 6-10, 11 or more), number of chats and messages (for example "1k-10k"), and database size (for example "10-100 MB").
   - Whether a sync worked, how long it took and how many items it handled, plus a fixed error category when it failed.
+  - A monthly active-installation event with the UTC month and build environment. It uses a random ID that changes each calendar month. That ID appears only on the monthly event.
 
 The full list of events and fields is in [docs/telemetry-events.md](docs/telemetry-events.md). The code allows only the fields in that list, so a field that is not listed cannot be sent.
 
 **Never collected:** message text or previews, names of people, chats or groups, phone numbers, email addresses, usernames, who sent or received anything, account, chat or message identifiers, contact lists, media, credentials, tokens, cookies, QR codes, your computer's name, your OS user name or file paths. Session replay and automatic click tracking are not used.
 
-**Who receives it.** PostHog, in its EU Cloud region (`eu.i.posthog.com`), in a project owned by Shuttle. Events carry a random installation ID (a UUID generated on first run) so we can see how one installation behaves over time. It is not linked to your name, email or accounts. Crash reports carry no installation ID. Like any network request, the request reveals your IP address to the receiving server. The Shuttle PostHog project is set to discard client IP addresses and to keep data for a limited period. PostHog's own policy: <https://posthog.com/privacy>.
+**Who receives it.** Shuttle's PostHog project in the EU Cloud region (`eu.i.posthog.com`). Each usage or crash report has a fresh random ID. Shuttle disables person-profile processing and IP-based location enrichment on every event. PostHog still sees the source IP when it receives the request. IP storage is controlled by the PostHog project. See [PostHog’s privacy policy](https://posthog.com/privacy).
 
 **What we use it for.** Finding crashes and making Shuttle faster and lighter, especially on low-end computers and for people who link many accounts.
 
-**Deleting your data.** Turn the switches off. To remove data already sent, open an issue or contact us with your installation ID (Settings, About) and we will delete it.
+**Deleting older diagnostics.** If Settings → About shows a legacy diagnostics ID, you can contact us with it to request deletion of events from older versions. Current diagnostic events have individual random IDs, so we lack an installation ID to look up those events.
 
 ## Other services Shuttle talks to
 

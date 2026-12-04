@@ -25,15 +25,22 @@
   import { displayName } from '$lib/displayName';
   import NetworkIcon from '$lib/components/NetworkIcon.svelte';
   import type { Snippet } from 'svelte';
-  import { CONNECTOR_COLORS, type Account, type Contact, type Conversation, type SearchMessageHit, type SearchScope } from '$lib/types';
+  import { CONNECTOR_COLORS, type Account, type Contact, type Conversation, type SearchMessageHit, type SearchNameHit, type SearchScope } from '$lib/types';
 
   interface Props {
     conversations: Conversation[];
     accounts: Account[];
     selectedAccountId: string | null;
     selectedId: string | null;
+    /** Unsent composer text per conversation id; a non-empty one shows as "Draft: ..." in place of the preview. */
+    drafts?: Record<string, string>;
     searchQuery: string;
     searchScope?: SearchScope;
+    searchLoading?: boolean;
+    searchError?: string;
+    searchNameHits?: SearchNameHit[];
+    onsearchname?: (hit: SearchNameHit) => void;
+    onsearchsubmit?: () => void;
     searchMessageHits?: SearchMessageHit[];
     showArchived?: boolean;
     onsearch: (q: string) => void;
@@ -65,6 +72,11 @@
     selectedId,
     searchQuery,
     searchScope = 'global',
+    searchLoading = false,
+    searchError = '',
+    searchNameHits = [],
+    onsearchname,
+    onsearchsubmit,
     searchMessageHits = [],
     showArchived = false,
     onsearch,
@@ -79,6 +91,7 @@
     onloadmore,
     hasMore = false,
     loadingMore = false,
+    drafts = {},
     oncontext,
     channelColor,
     datetimeFormat = '12h_full',
@@ -399,6 +412,20 @@
     return { destroy: () => observer.disconnect() };
   }
 
+  function matchPreview(hit: SearchMessageHit): string {
+    const text = hit.matched_filename ?? hit.message.body;
+    const match = text.toLowerCase().indexOf(searchQuery.trim().toLowerCase());
+    const start = Math.max(0, match - 28);
+    const end = start + 96;
+    return `${start ? '…' : ''}${text.slice(start, end)}${text.length > end ? '…' : ''}`;
+  }
+
+  function submitSearchKey(event: KeyboardEvent) {
+    if (event.key !== 'Enter' || event.isComposing) return;
+    event.preventDefault();
+    onsearchsubmit?.();
+  }
+
   function openSearch() {
     searchExpanded = true;
     requestAnimationFrame(() => searchInputEl?.focus());
@@ -434,10 +461,11 @@
   });
 </script>
 
-{#snippet convRow(conv: Conversation)}
+{#snippet convRow(conv: Conversation, open = () => onselect(conv.id))}
   {@const account = accountFor(conv.account_id)}
   {@const accountLabel = searchAcrossAccounts ? account?.name : undefined}
   {@const previewText = listPreview(conv.last_message_preview)}
+  {@const draftText = (drafts[conv.id] ?? '').trim()}
   {@const previewLine = previewText ? previewSenderPrefix(conv) + previewText : ''}
   <button
     class="conv-item"
@@ -448,7 +476,7 @@
     class:muted={conv.muted}
     class:account-stripe={!selectedAccountId && !!account}
     style="--account-color: {accountColor(account)}"
-    onclick={() => onselect(conv.id)}
+    onclick={open}
     oncontextmenu={(e) => {
       e.preventDefault();
       oncontext?.(conv, e.clientX, e.clientY);
@@ -491,10 +519,14 @@
         {/if}
       </div>
       <div class="row preview-row">
-        {#if previewText && conv.last_message_from_me != null}
-          <PreviewDirection fromMe={conv.last_message_from_me} />
+        {#if draftText}
+          <span class="preview" use:marquee title={draftText}><span><span class="draft-label">Draft:</span> {draftText.replace(/\s+/g, ' ')}</span></span>
+        {:else}
+          {#if previewText && conv.last_message_from_me != null}
+            <PreviewDirection fromMe={conv.last_message_from_me} />
+          {/if}
+          <span class="preview" use:marquee title={previewLine}><span>{previewLine}</span></span>
         {/if}
-        <span class="preview" use:marquee title={previewLine}><span>{previewLine}</span></span>
         <span class="time">{formatTime(conv.last_message_at, datetimeFormat)}</span>
       </div>
     </div>
@@ -588,7 +620,9 @@
           placeholder="Search conversations"
           value={searchQuery}
           oninput={(e) => onsearch(e.currentTarget.value)}
+          onkeydown={submitSearchKey}
           aria-label="Search conversations"
+          data-inbox-search
         />
         <button class="search-close" onclick={closeSearch} aria-label="Close search" type="button">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -646,7 +680,9 @@
           placeholder="Search conversations"
           value={searchQuery}
           oninput={(e) => onsearch(e.currentTarget.value)}
+          onkeydown={submitSearchKey}
           aria-label="Search conversations"
+          data-inbox-search
         />
         {#if searchQuery}
           <button
@@ -664,7 +700,7 @@
       {#if searchQuery}
         <div class="search-scope">
           <button type="button" class:active={searchScope === 'global'} onclick={() => onsearchscope?.('global')}>All</button>
-          <button type="button" class:active={searchScope === 'account'} onclick={() => onsearchscope?.('account')}>This network</button>
+          <button type="button" class:active={searchScope === 'account'} disabled={!selectedAccountId} onclick={() => onsearchscope?.('account')}>This network</button>
         </div>
       {/if}
     </div>
@@ -862,9 +898,27 @@
       {@render updates()}
     {/if}
 
-    {#each listConversations as conv (conv.id)}
-      {@render convRow(conv)}
-    {/each}
+    {#if searchQuery}
+      {#each searchNameHits as hit ('conversation' in hit ? hit.conversation.id : hit.contact.id)}
+        {#if 'conversation' in hit}
+          {@render convRow(hit.conversation, () => onsearchname?.(hit))}
+        {:else}
+          {@const account = accountFor(hit.contact.account_id)}
+          <button type="button" class="search-hit-row" onclick={() => onsearchname?.(hit)}>
+            <span class="search-hit-head">
+              <span class="search-hit-title">{contactTitle(hit.contact)}</span>
+              {#if account}
+                <span class="account-chip">{account.name}</span>
+              {/if}
+            </span>
+          </button>
+        {/if}
+      {/each}
+    {:else}
+      {#each listConversations as conv (conv.id)}
+        {@render convRow(conv)}
+      {/each}
+    {/if}
 
     {#if hasMore && !searchQuery}
       <div class="list-sentinel" bind:this={loadSentinel} aria-hidden="true">
@@ -875,9 +929,14 @@
     {/if}
 
     {#if searchMessageHits.length > 0}
-      <div class="section-label section-label-desktop">Messages</div>
-      {#each searchMessageHits as hit (hit.message.id)}
-        {@const account = accountFor(hit.account_id)}
+      {#each searchMessageHits as hit, index (hit.message.id)}
+        {#if index === 0 && !hit.matched_filename}
+          <div class="section-label section-label-desktop">Messages</div>
+        {/if}
+        {#if hit.matched_filename && !searchMessageHits[index - 1]?.matched_filename}
+          <div class="section-label section-label-desktop">Files and media</div>
+        {/if}
+        {@const account = accountFor(hit.conversation.account_id)}
         {@const accountLabel = searchAcrossAccounts ? account?.name : undefined}
         <button
           type="button"
@@ -887,25 +946,33 @@
           onclick={() => onsearchhit?.(hit)}
         >
           <span class="search-hit-head">
-            <span class="search-hit-title">{hit.conversation_title}</span>
+            <span class="search-hit-title">{displayTitle(hit.conversation)}</span>
             {#if accountLabel}
               <span class="account-chip" title={accountLabel}>{accountLabel}</span>
             {/if}
           </span>
-          <span class="search-hit-body">{hit.message.body.slice(0, 80)}</span>
+          <span class="search-hit-body">{matchPreview(hit)}</span>
         </button>
       {/each}
     {/if}
 
-    {#if conversations.length === 0 && searchMessageHits.length === 0}
+    {#if searchError}
+      <div class="list-loading" role="alert">{searchError}</div>
+    {:else if searchLoading}
+      <div class="list-loading" role="status">Searching…</div>
+    {:else if searchQuery.trim() ? searchNameHits.length === 0 && searchMessageHits.length === 0 : !searchQuery && conversations.length === 0}
       <div class="empty">
         <div class="empty-icon">
           <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
             <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
           </svg>
         </div>
-        <p>{showArchived ? 'No archived chats' : 'No conversations yet'}</p>
-        <p class="hint">{showArchived ? 'Archived chats for this account will show up here' : 'Connect an account to get started'}</p>
+        {#if searchQuery}
+          <p>No matches</p>
+        {:else}
+          <p>{showArchived ? 'No archived chats' : 'No conversations yet'}</p>
+          <p class="hint">{showArchived ? 'Archived chats for this account will show up here' : 'Connect an account to get started'}</p>
+        {/if}
       </div>
     {/if}
   </div>
@@ -1887,6 +1954,7 @@
   }
 
   .preview > span { display: inline-block; min-width: max-content; }
+  .draft-label { color: var(--danger, #e5484d); font-weight: 600; }
 
   /* The preview scrolls only while its row is hovered or focused, so no marquee runs at rest. */
   .conv-item:hover .preview:global(.overflowing) > span,

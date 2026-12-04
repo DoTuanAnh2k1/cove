@@ -604,6 +604,13 @@ impl ConnectorManager {
             .join(connector_id)
             .join(account_id);
         let _ = std::fs::remove_dir_all(dir);
+        // The linked WhatsApp Web session belongs to the account, so deleting the account
+        // deletes it too. Leaving it behind would keep a signed-in browser profile on disk.
+        let _ = std::fs::remove_dir_all(
+            self.data_dir
+                .join("whatsapp-web")
+                .join(crate::media_store::safe_dir_name(account_id)),
+        );
     }
 
     fn send_to_connector(&self, account_id: &str, req: &ConnectorRequest) -> Result<(), String> {
@@ -908,6 +915,116 @@ impl ConnectorManager {
         );
 
         Ok(msg)
+    }
+
+    /// Send a failed outbound message again, as the same row: the bubble goes back to pending
+    /// and settles on the connector's reply, so nothing is duplicated and the order holds.
+    pub async fn retry_message(
+        self: &Arc<Self>,
+        account_id: &str,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> Result<Message, String> {
+        let mut msg = self
+            .db
+            .get_message(conversation_id, message_id)
+            .map_err(|e| e.to_string())?;
+        if msg.direction != MessageDirection::Outbound || msg.status != MessageStatus::Failed {
+            return Err("Only a message that failed to send can be retried".into());
+        }
+        self.ensure_running(account_id)?;
+        let conv = self
+            .db
+            .get_conversation(conversation_id)
+            .map_err(|e| e.to_string())?;
+        let text = |key: &str| {
+            msg.metadata
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let reply_remote = msg
+            .metadata
+            .pointer("/reply_to/remote_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let reply_sender = msg
+            .metadata
+            .pointer("/reply_to/sender")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let forwarded = msg
+            .metadata
+            .get("forwarded")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let request = match text("media_type") {
+            None => ConnectorRequest::SendMessage {
+                account_id: account_id.to_string(),
+                conversation_id: conv.remote_id.clone(),
+                text: msg.body.clone(),
+                reply_to_id: reply_remote,
+                reply_to_sender: reply_sender,
+                request_id: Some(msg.id.clone()),
+                forwarded,
+            },
+            Some(kind) => {
+                // The body of a captionless attachment is a placeholder such as "[Audio]".
+                let caption = Some(msg.body.clone())
+                    .filter(|b| !(b.starts_with('[') && b.ends_with(']')) && !b.is_empty());
+                let data_base64 = text("media_data").and_then(|d| {
+                    d.split_once(";base64,").map(|(_, b64)| b64.to_string())
+                });
+                let options: Vec<String> = msg
+                    .metadata
+                    .get("options")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|o| o.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                ConnectorRequest::SendAttachment {
+                    account_id: account_id.to_string(),
+                    conversation_id: conv.remote_id.clone(),
+                    kind,
+                    text: caption.clone(),
+                    caption,
+                    filename: text("filename"),
+                    mime: text("mime"),
+                    data_base64,
+                    path: text("media_path"),
+                    latitude: msg.metadata.get("latitude").and_then(|v| v.as_f64()),
+                    longitude: msg.metadata.get("longitude").and_then(|v| v.as_f64()),
+                    question: text("question"),
+                    options,
+                    max_answer: None,
+                    reply_to_id: reply_remote,
+                    reply_to_sender: reply_sender,
+                    request_id: Some(msg.id.clone()),
+                    forwarded,
+                }
+            }
+        };
+        self.db
+            .update_message_status(conversation_id, &msg.id, MessageStatus::Pending)
+            .map_err(|e| e.to_string())?;
+        msg.status = MessageStatus::Pending;
+        let outcome = self.send_to_connector(account_id, &request);
+        if outcome.is_err() {
+            let _ = self
+                .db
+                .update_message_status(conversation_id, &msg.id, MessageStatus::Failed);
+            msg.status = MessageStatus::Failed;
+        }
+        self.emit(
+            "message.sent",
+            serde_json::json!({
+                "account_id": account_id,
+                "conversation_id": conversation_id,
+                "conversation": conv,
+                "message": msg,
+            }),
+        );
+        outcome.map(|_| msg)
     }
 
     pub async fn send_attachment(
@@ -2599,6 +2716,8 @@ async fn handle_connector_event(
                 }
             }
             let _ = db.refresh_titles(account_id);
+            // A mention in an old preview gains its name as soon as the address book lands.
+            let _ = db.refresh_conversation_previews(account_id);
             let _ = event_tx.send(AppEvent {
                 kind: "contacts.synced".into(),
                 payload: serde_json::json!({ "account_id": account_id }),
@@ -2609,6 +2728,14 @@ async fn handle_connector_event(
             });
         }
         e if e.starts_with("call.") => {
+            // A call event names the account it belongs to even when the connector omits it, so
+            // one account's end can never clear another account's call.
+            let mut payload = payload;
+            if payload.get("account_id").is_none() && !account_id.is_empty() {
+                if let Some(fields) = payload.as_object_mut() {
+                    fields.insert("account_id".into(), serde_json::json!(account_id));
+                }
+            }
             let _ = event_tx.send(AppEvent {
                 kind: e.to_string(),
                 payload,

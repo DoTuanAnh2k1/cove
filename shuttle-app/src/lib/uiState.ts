@@ -82,6 +82,11 @@ export function saveDraft(conversationId: string, body: string): void {
   write();
 }
 
+/** Every parked draft, for the conversation list's "Draft:" line. */
+export function allDrafts(): Record<string, string> {
+  return { ...state.drafts };
+}
+
 export function draftFor(conversationId: string | null): string {
   return conversationId ? state.drafts[conversationId] ?? '' : '';
 }
