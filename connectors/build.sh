@@ -4,7 +4,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/connectors/bin"
 mkdir -p "$BIN"
 
-for name in whatsapp telegram signal messenger instagram email matrix; do
+for name in whatsapp telegram signal messenger instagram email; do
   cat > "$BIN/${name}-connector" <<EOF
 #!/usr/bin/env bash
 export PYTHONPATH="$ROOT/connectors\${PYTHONPATH:+:\$PYTHONPATH}"

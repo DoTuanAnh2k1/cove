@@ -8,7 +8,7 @@ The installer ships only Shuttle itself plus license texts. Connector helpers (*
 
 The Shuttle name and logo (`shuttle-logov1.1.*`, `shuttle-app/static/shuttle-logo.*`) are not licensed under the AGPL for use as a brand; see [docs/licensing.md](docs/licensing.md#name-and-logo).
 
-Network names and logos (WhatsApp, Telegram, Signal, Messenger, Instagram, Facebook, Matrix, and others) are trademarks of their respective owners. Shuttle is an independent project and is not affiliated with, endorsed by, or sponsored by those companies.
+Network names and logos (WhatsApp, Telegram, Signal, Messenger, Instagram, Facebook, and others) are trademarks of their respective owners. Shuttle is an independent project and is not affiliated with, endorsed by, or sponsored by those companies.
 
 ## Connector backends
 
@@ -23,7 +23,6 @@ These are the libraries and binaries the sidecars use. Shuttle’s wrappers live
 | Signal | **signal-cli** | Local JSON-RPC client for Signal (separate sidecar, downloaded on demand) | GPL-3.0 | [AsamK/signal-cli](https://github.com/AsamK/signal-cli) |
 | Messenger | **fbchat** | Unofficial Facebook Messenger client | BSD-3-Clause | [fbchat-dev/fbchat](https://github.com/fbchat-dev/fbchat) |
 | Instagram | **instagrapi** | Unofficial Instagram private API client | MIT | [subzeroid/instagrapi](https://github.com/subzeroid/instagrapi) |
-| Matrix | Matrix Client-Server API | HTTPS messaging to a homeserver | Apache-2.0 (spec) · server-dependent | [spec.matrix.org](https://spec.matrix.org) |
 | Email | Python 3 stdlib (`imaplib`, `smtplib`) | IMAP over TLS and SMTP STARTTLS | PSF License | [python.org](https://docs.python.org/3/license.html) |
 
 ### WhatsApp / GOWA

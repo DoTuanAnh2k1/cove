@@ -44,7 +44,7 @@ impl Manifest {
 }
 
 pub fn manifest_url() -> Option<String> {
-    let base = option_env!("SHUTTLE_COMPONENTS_BASE_URL")?;
+    let base = crate::env::components_base_url()?;
     let trimmed = base.trim();
     if trimmed.is_empty() {
         return None;

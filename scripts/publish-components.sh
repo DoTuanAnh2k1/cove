@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${SHUTTLE_COMPONENTS_OUT:-$ROOT/dist/components}"
 VERSION="${SHUTTLE_COMPONENTS_VERSION:-$(node -p "require('$ROOT/shuttle-app/package.json').version")}"
-BASE_URL="${SHUTTLE_COMPONENTS_BASE_URL:-https://github.com/smsheese/shuttle/releases/download}"
+BASE_URL="${SHUTTLE_COMPONENTS_BASE_URL:-https://a.shuttle.shee.se/components}"
 PLATFORM="${SHUTTLE_COMPONENTS_PLATFORM:-}"
 
 platform_key() {
@@ -158,11 +158,11 @@ pack_python_deps() {
 if command -v python3 >/dev/null 2>&1; then
   echo "==> Python dependency packs"
   pack_python_deps messenger "fbchat>=2.0.0a5,<2.1"
-  pack_python_deps instagram "instagrapi>=2.1.0"
+  pack_python_deps instagram "instagrapi>=3.2.25"
 fi
 
 echo "==> Connector scripts"
-for script in shuttle_ipc.py whatsapp-connector.py telegram-connector.py signal-connector.py messenger-connector.py instagram-connector.py email-connector.py matrix-connector.py; do
+for script in shuttle_ipc.py whatsapp-connector.py telegram-connector.py signal-connector.py messenger-connector.py instagram-connector.py email-connector.py; do
   src="$ROOT/connectors/$script"
   [[ -f "$src" ]] || continue
   cp -f "$src" "$SCRIPTS_DIR/$script"

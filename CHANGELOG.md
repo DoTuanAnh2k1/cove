@@ -10,6 +10,17 @@ Versions **0.0.1–0.0.9** reconstruct the development history from Cursor agent
 ## [Unreleased]
 
 ### Changed
+- Components now ship the latest sidecars: TDLib 1.8.71 on Linux, macOS (Apple silicon) and Windows from the `tdjson` PyPI wheels (Linux/macOS were on an older `aiotdlib` build), signal-cli 0.14.10, GOWA 9.12.0 and `instagrapi>=3.2.25`.
+
+### Removed
+- Matrix connector removed for now (connector script, setup form, component entry, docs and site copy). Existing Matrix accounts are left untouched in the database but no longer have a connector.
+
+### Fixed
+- Selected text is visible again: the highlight was nearly the same colour as the background, and invisible inside outgoing (accent) bubbles.
+
+## [0.9.0] - 2026-12-04
+
+### Changed
 - GOWA moves from v9.9.0 to v9.12.0 and is built from the pinned commit with a small Shuttle patch (see `connectors/gowa/README.md`). The checksums cover the stock download used as a fallback. signal-cli and TDLib already fetch their latest release.
 - Opt-in diagnostics use fresh event IDs and disable PostHog person profiles and IP-based location enrichment. A separate monthly event counts active installations using a rotating random ID.
 - Inbox search ranks matching chat and contact names first, tolerates a one-character typo in longer names, and shows message text before filenames.
@@ -67,7 +78,7 @@ Versions **0.0.1–0.0.9** reconstruct the development history from Cursor agent
 - A new account is kept only once its login succeeds. If the QR scan, code or password fails, or you close the form or go back, the half-added account is deleted instead of staying in the sidebar, and one left behind by a crash is removed at the next start. Accounts that have logged in before are never touched.
 - Log in again: when an account is signed out (its session ended or it never finished logging in), selecting it shows a "Log in again" bar, and its right-click menu has "Log in again", which opens the QR code (or phone number) step for that same account without losing its chats.
 - Telegram can log in with a QR code, like Telegram Desktop: pick "QR code" (the default) in the Telegram form, enter your `api_id` / `api_hash`, and scan the code under Settings → Devices → Link Desktop Device on your phone. The code refreshes itself about every 30 seconds, and a two-step verification password is asked for afterwards if the account has one. "Phone number" still works. The connector sends the link with the new `qr_link` auth method, and the form draws it with `qrcode-generator` (MIT).
-- Shuttle can carry its own Telegram `api_id` / `api_hash` (`SHUTTLE_TELEGRAM_API_ID` / `SHUTTLE_TELEGRAM_API_HASH`, from `.env` or baked into release builds from the `TELEGRAM_API_ID` repository variable and `TELEGRAM_API_HASH` secret). When they are set the Telegram form shows only the QR code or phone number; when they are missing it still asks for them, because Telegram's library cannot start without them.
+- Shuttle carries its own Telegram `api_id` / `api_hash`, read from `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` in `.env` or baked into release builds from the `TELEGRAM_API_ID` repository variable and `TELEGRAM_API_HASH` secret (the `SHUTTLE_`-prefixed names also work). The Telegram form no longer asks for a key; it offers only the QR code or phone number.
 
 ### Changed
 - Message notifications say who wrote, where and on which account: the chat name for a direct chat, "Sender · Group" for groups and channels, then a line such as "Telegram · Work", then the message. Photos and other media show a short label instead of `[image]`.

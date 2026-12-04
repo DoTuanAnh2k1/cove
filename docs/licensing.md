@@ -23,7 +23,6 @@ Shuttle integrates with separate connector backends (GOWA, TDLib, signal-cli, Py
 | signal-cli | GPL-3.0 | downloaded on demand when adding Signal |
 | Embedded CPython (python-build-standalone) | MPL-2.0 / PSF | downloaded on demand when needed |
 | GOWA / TDLib | MIT / BSL-1.0 | downloaded on demand when adding WhatsApp / Telegram |
-| Matrix Client-Server API | Apache-2.0 (spec); server-dependent | HTTPS only, no extra binary |
 | fbchat, instagrapi | BSD-3-Clause / MIT | downloaded on demand (Messenger / Instagram) |
 
 Full credits: [ATTRIBUTION.md](../ATTRIBUTION.md) and **Settings → Attributions** in the app.

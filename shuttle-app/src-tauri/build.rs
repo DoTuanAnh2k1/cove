@@ -10,6 +10,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=SHUTTLE_GIT_COMMIT");
     emit_embedded("SHUTTLE_TELEGRAM_API_ID", "SHUTTLE_TELEGRAM_API_ID");
     emit_embedded("SHUTTLE_TELEGRAM_API_HASH", "SHUTTLE_TELEGRAM_API_HASH");
+    emit_embedded("TELEGRAM_API_ID", "SHUTTLE_TELEGRAM_API_ID");
+    emit_embedded("TELEGRAM_API_HASH", "SHUTTLE_TELEGRAM_API_HASH");
+    println!("cargo:rerun-if-env-changed=TELEGRAM_API_ID");
+    println!("cargo:rerun-if-env-changed=TELEGRAM_API_HASH");
     println!("cargo:rerun-if-env-changed=SHUTTLE_TELEGRAM_API_ID");
     println!("cargo:rerun-if-env-changed=SHUTTLE_TELEGRAM_API_HASH");
     emit_embedded("SHUTTLE_COMPONENTS_BASE_URL", "SHUTTLE_COMPONENTS_BASE_URL");

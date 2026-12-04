@@ -29,7 +29,6 @@ shuttle/
 ├── secrets/                 # only if the OS keyring is unavailable (mode 0600)
 │   └── <account-id>.json
 ├── connectors/
-│   ├── matrix/<account>/    # reserved for Matrix session state if persisted later
 │   ├── whatsapp/<account>/  # sync-state.json: backfilled chats, per-chat cursors, imported history dumps
 │   ├── telegram/<account>/  # TDLib database + files
 │   ├── signal/<account>/    # signal-cli config
@@ -51,7 +50,6 @@ shuttle/
 | WhatsApp session | GOWA sqlite | `gowa/storages/` (one GOWA store shared by all WhatsApp accounts) |
 | WhatsApp sync state (backfilled chats, per-chat cursors, imported history dump names, dumps re-read for reactions and for reply links, chats checked for reply links) | JSON | `connectors/whatsapp/<account-id>/sync-state.json` |
 | Telegram session | TDLib own DB | `connectors/telegram/<account>/` |
-| Matrix session | none yet beyond keyring token | access token in keyring; room state re-syncs from homeserver |
 | Signal identity keys | signal-cli files | `connectors/signal/<account>/config/` |
 | Messenger / Instagram sessions | pickle / JSON | `connectors/<network>/<account>/` mode `0600` |
 | Email | none on disk besides keyring | IMAP/SMTP over TLS |
@@ -173,7 +171,7 @@ Media transfers use 64 KiB chunks and publish a file only after the transfer fin
 - Linux without a running Secret Service falls back to a **0600 JSON file**, which is permission-protected, not encrypted.
 - `fbchat` and `instagrapi` talk to **unofficial private APIs**. Session cookies are as sensitive as a password; treat those accounts as higher risk than TDLib / IMAP.
 - `signal-cli` is **GPL-3.0** and unofficial. Release builds bundle it as a sidecar; see [licensing.md](licensing.md) and [ATTRIBUTION.md](../ATTRIBUTION.md).
-- Telegram needs **your own** `api_id` / `api_hash` from [my.telegram.org](https://my.telegram.org).
+- Telegram uses Shuttle's own `api_id` / `api_hash` (`TELEGRAM_API_ID` / `TELEGRAM_API_HASH` in `.env`, or baked into release builds by CI); users are not asked for one.
 - Restore copies backup files into the live data dir and expects a restart before open SQLite handles fully reflect the restored state.
 
 ## Linux Secret Service

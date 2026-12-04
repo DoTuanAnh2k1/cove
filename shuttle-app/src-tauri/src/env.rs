@@ -34,17 +34,34 @@ pub fn posthog_api_key() -> Option<String> {
 }
 
 /// Shuttle's own Telegram `api_id` / `api_hash` (from https://my.telegram.org), as a pair.
-/// Without them the Telegram form asks the person for their own.
+/// Read from `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` (the same names as the CI variable and
+/// secret), or the `SHUTTLE_`-prefixed ones baked into the build.
 pub fn telegram_api_credentials() -> Option<(String, String)> {
-    let id = runtime_or_embedded(
-        "SHUTTLE_TELEGRAM_API_ID",
-        option_env!("SHUTTLE_TELEGRAM_API_ID"),
-    )?;
-    let hash = runtime_or_embedded(
-        "SHUTTLE_TELEGRAM_API_HASH",
-        option_env!("SHUTTLE_TELEGRAM_API_HASH"),
-    )?;
+    let id = runtime_or_embedded("TELEGRAM_API_ID", None)
+        .or_else(|| {
+            runtime_or_embedded(
+                "SHUTTLE_TELEGRAM_API_ID",
+                option_env!("SHUTTLE_TELEGRAM_API_ID"),
+            )
+        })?;
+    let hash = runtime_or_embedded("TELEGRAM_API_HASH", None)
+        .or_else(|| {
+            runtime_or_embedded(
+                "SHUTTLE_TELEGRAM_API_HASH",
+                option_env!("SHUTTLE_TELEGRAM_API_HASH"),
+            )
+        })?;
     Some((id, hash))
+}
+
+/// Base URL of the published component bucket; the manifest lives at `{base}/v{version}/manifest.json`.
+/// Runtime env / `.env` first, then the value baked in at build time, then Shuttle's own bucket.
+pub fn components_base_url() -> Option<String> {
+    runtime_or_embedded(
+        "SHUTTLE_COMPONENTS_BASE_URL",
+        option_env!("SHUTTLE_COMPONENTS_BASE_URL"),
+    )
+    .or_else(|| Some("https://a.shuttle.shee.se/components".into()))
 }
 
 pub fn posthog_host() -> String {

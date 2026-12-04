@@ -210,14 +210,6 @@ fn default_channel_styles() -> HashMap<String, ChannelStyle> {
             font: None,
         },
     );
-    m.insert(
-        "matrix".into(),
-        ChannelStyle {
-            tag: Some("#0DBD8B".into()),
-            background: None,
-            font: None,
-        },
-    );
     m
 }
 

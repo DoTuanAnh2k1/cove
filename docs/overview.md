@@ -35,7 +35,7 @@ This document is the current architecture. For the public pitch and integrator t
 ```
 Svelte UI  ←→  Tauri IPC  ←→  Rust core (SQLite, events, keyring, telemetry)
                                     ↕ JSON-lines on stdin/stdout
-         WhatsApp · Telegram · Signal · Messenger · Instagram · Matrix · Email
+         WhatsApp · Telegram · Signal · Messenger · Instagram · Email
 ```
 
 1. The UI invokes Tauri commands (`list_conversations`, `send_message`, …) and listens on `shuttle-event`.
@@ -48,7 +48,7 @@ Protocol, commands, and schema: [core.md](core.md). Files on disk: [storage.md](
 ## What 0.1.0 includes
 
 - Unified inbox, multi-account setup (QR / phone / password / IMAP), search, unread badges
-- Seven connectors: WhatsApp (GOWA), Telegram (TDLib), Signal (signal-cli), Messenger, Instagram, Matrix, email
+- Six connectors: WhatsApp (GOWA), Telegram (TDLib), Signal (signal-cli), Messenger, Instagram, email
 - History sync into per-account SQLite; native notifications; read receipts off by default
 - Workspaces, priority groups, per-chat notes (with timers/alarms), todos
 - Text forwarding, forwarding rules, scheduled send

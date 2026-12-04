@@ -1,6 +1,6 @@
 # Shuttle
 
-**Lightweight, local-first unified messaging for the desktop.** One inbox for WhatsApp, Telegram, Signal, Messenger, Instagram DMs, Matrix, and email — on your machine, not in a Shuttle cloud.
+**Lightweight, local-first unified messaging for the desktop.** One inbox for WhatsApp, Telegram, Signal, Messenger, Instagram DMs, and email — on your machine, not in a Shuttle cloud.
 
 Shuttle aims to be the **no-thought answer** for low resource use: fast and responsive on Windows, Linux, and macOS (amd64 and arm64), with quality-of-life features that make multi-account messaging feel native — without the Chromium-per-service tax. The shell is [Tauri 2](https://tauri.app/) + [Svelte 5](https://svelte.dev/); the core is Rust and SQLite. Each network runs as an isolated sidecar so the UI never talks to providers directly. New connectors stay easy: one protocol, one process, no UI fork.
 
@@ -32,14 +32,13 @@ Sidecars are Python processes over a newline-delimited JSON protocol — **one p
 | Network | Integrator | Auth | Notes |
 | --- | --- | --- | --- |
 | WhatsApp | [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice) (local, `127.0.0.1`) | QR | MIT; uses [whatsmeow](https://github.com/tulir/whatsmeow) (MPL-2.0) |
-| Telegram | [TDLib](https://github.com/tdlib/td) `tdjson` | QR code, or phone + code | Official client library (BSL-1.0). You supply your own `api_id` / `api_hash` |
+| Telegram | [TDLib](https://github.com/tdlib/td) `tdjson` | QR code, or phone + code | Official client library (BSL-1.0). Uses Shuttle's own `api_id` / `api_hash`, set in `.env` or by CI |
 | Signal | [signal-cli](https://github.com/AsamK/signal-cli) JSON-RPC | Phone | Unofficial. **GPL-3.0**; downloaded on demand (~350 MB) |
 | Messenger | [fbchat](https://github.com/fbchat-dev/fbchat) | Email + password | Unofficial private API (BSD-3-Clause) |
 | Instagram | [instagrapi](https://github.com/subzeroid/instagrapi) | Username + password | Unofficial private API (MIT) |
-| Matrix | Matrix Client-Server API | Homeserver + password | Standard HTTPS API |
 | Email | IMAP + SMTP (Python stdlib, TLS) | Address + password | Common-host presets |
 
-Messenger and Instagram are unofficial and may conflict with those networks’ terms of service. Shuttle is not affiliated with Meta, WhatsApp, Telegram, Signal, or Matrix.
+Messenger and Instagram are unofficial and may conflict with those networks’ terms of service. Shuttle is not affiliated with Meta, WhatsApp, Telegram, or Signal.
 
 Full credits and redistribution notes: [ATTRIBUTION.md](ATTRIBUTION.md). Protocol and data model: [docs/core.md](docs/core.md).
 
@@ -60,7 +59,7 @@ See [docs/licensing.md](docs/licensing.md) for intent and obligations, and **Set
 ```
 Svelte UI  ←→  Tauri IPC  ←→  Rust Core (SQLite, events, keyring)
                                     ↕ JSON-lines on stdin/stdout
-         WhatsApp · Telegram · Signal · Messenger · Instagram · Matrix · Email
+         WhatsApp · Telegram · Signal · Messenger · Instagram · Email
 ```
 
 Messages and sessions live under the OS application data directory (on Linux, `~/.local/share/shuttle`). The message database is not encrypted at rest — use full-disk encryption. Details: [docs/storage.md](docs/storage.md).

@@ -258,15 +258,6 @@ impl ConnectorManager {
                 actions: message_actions("email"),
                 needs_api_keys: false,
             },
-            ConnectorInfo {
-                id: "matrix".into(),
-                name: "Matrix".into(),
-                description: "Log in to a Matrix homeserver".into(),
-                auth_type: "password".into(),
-                capabilities: vec!["text".into(), "groups".into(), "channels".into()],
-                actions: message_actions("matrix"),
-                needs_api_keys: false,
-            },
         ]
     }
 

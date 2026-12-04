@@ -263,6 +263,13 @@ input[type='search']::-webkit-search-results-decoration {
 }
 
 ::selection {
-  background: var(--accent-muted);
+  background: color-mix(in srgb, var(--accent) 55%, transparent);
   color: var(--text);
+}
+
+/* Outgoing bubbles are solid accent, so the accent highlight would vanish; use a contrasting one. */
+.outbound .bubble ::selection,
+.outbound .bubble::selection {
+  background: rgba(255, 255, 255, 0.45);
+  color: #1a1030;
 }

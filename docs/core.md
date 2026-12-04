@@ -31,7 +31,7 @@ An account binds a user-facing label to a connector implementation. Its optional
 | Field | Type | Notes |
 |-------|------|-------|
 | `id` | UUID string | Primary key |
-| `connector_id` | string | `whatsapp`, `telegram`, `signal`, `messenger`, `instagram`, `email`, `matrix` |
+| `connector_id` | string | `whatsapp`, `telegram`, `signal`, `messenger`, `instagram`, `email` |
 | `name` | string | Display name chosen by the user |
 | `identity` | string? | Phone, @handle, etc. after auth |
 | `status` | enum | `disconnected`, `connecting`, `connected`, `error`, `awaiting_auth`, `sleeping` |
@@ -186,7 +186,7 @@ A tokio interval (20s) loads due notes (`db.due_notes()`), shows a native notifi
 
 ### Connectors (registry table)
 
-Static rows seeded at migration: `whatsapp`, `telegram`, `signal`, `messenger`, `instagram`, `email`, `matrix`. Runtime metadata comes from `ConnectorManager::list_connectors()`.
+Static rows seeded at migration: `whatsapp`, `telegram`, `signal`, `messenger`, `instagram`, `email`. Runtime metadata comes from `ConnectorManager::list_connectors()`.
 
 Each `ConnectorInfo` carries `actions` (`MessageActions`), from the one table in `connectors/message_ops.rs`:
 
@@ -489,12 +489,11 @@ Built with `./connectors/build.sh` for local dev launchers, or run directly — 
 | Binary | Source | Auth | Backend |
 |--------|--------|------|---------|
 | `whatsapp-connector` | `connectors/whatsapp-connector.py` | Live QR via GOWA | [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice) REST, loopback webhook, and WebSocket on `127.0.0.1` |
-| `telegram-connector` | `connectors/telegram-connector.py` | QR code (scan under Settings → Devices) or phone + code, optional 2FA | TDLib `tdjson` (own `api_id` / `api_hash`) |
+| `telegram-connector` | `connectors/telegram-connector.py` | QR code (scan under Settings → Devices) or phone + code, optional 2FA | TDLib `tdjson` (Shuttle's `api_id` / `api_hash`) |
 | `signal-connector` | `connectors/signal-connector.py` | Phone registration | signal-cli JSON-RPC |
 | `messenger-connector` | `connectors/messenger-connector.py` | Email + password | `fbchat` (unofficial) |
 | `instagram-connector` | `connectors/instagram-connector.py` | Username + password, 2FA | `instagrapi` (unofficial) |
 | `email-connector` | `connectors/email-connector.py` | IMAP/SMTP | stdlib TLS (`IMAP4_SSL`, SMTP `STARTTLS`) |
-| `matrix-connector` | `connectors/matrix-connector.py` | Homeserver + username/password | Matrix Client-Server API over HTTPS |
 
 ### WhatsApp / GOWA
 

@@ -95,8 +95,7 @@ pub fn migrate_catalog(conn: &Connection) -> rusqlite::Result<()> {
             ('signal', 'Signal', '1.0.0'),
             ('messenger', 'Messenger', '1.0.0'),
             ('instagram', 'Instagram', '1.0.0'),
-            ('email', 'Email', '1.0.0'),
-            ('matrix', 'Matrix', '1.0.0');
+            ('email', 'Email', '1.0.0');
 
         INSERT OR IGNORE INTO workspaces (id, name, builtin, sort_order) VALUES
             ('default', 'Default', 1, 0);

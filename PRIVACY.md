@@ -14,7 +14,7 @@ We never receive or read any of this.
 
 ## Messaging networks
 
-Shuttle connects to WhatsApp, Telegram, Signal, Messenger, Instagram, Matrix and email directly from your computer, through local helper programs. Those networks receive and process your messages under their own terms and privacy policies. Shuttle is not affiliated with them. WhatsApp access uses an unofficial client, and WhatsApp may restrict numbers that use one.
+Shuttle connects to WhatsApp, Telegram, Signal, Messenger, Instagram and email directly from your computer, through local helper programs. Those networks receive and process your messages under their own terms and privacy policies. Shuttle is not affiliated with them. WhatsApp access uses an unofficial client, and WhatsApp may restrict numbers that use one.
 
 ## Anonymous diagnostics (off by default)
 

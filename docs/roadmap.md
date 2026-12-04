@@ -36,7 +36,7 @@ Architecture: [overview.md](overview.md). History: [CHANGELOG.md](../CHANGELOG.m
 | 6. Media & composer | Players, PDF, basic image editor, rich text per channel | partial (lightbox, canvas editor, Giphy, emoji; channel send-preview still open) |
 | 7. Backup | Encrypted export of config + secrets + session pointers | partial (pickers, optional media, restart prompt; in-place merge still needs restart) |
 | 8. AI replies | OpenAI / Claude / OpenRouter, personality, delay, sanitization | planned |
-| 9. More networks | X, iMessage, SMS, Google Chat, LinkedIn, then others | partial (Matrix added; rest planned) |
+| 9. More networks | X, iMessage, SMS, Google Chat, LinkedIn, then others | planned (Matrix removed for now) |
 | 10. Calls | Audio first, then video — network-dependent | partial (protocol kept; UI is honest — no fake WebRTC) |
 | 11. Platforms | amd64 + arm64 desktop on Windows, Linux, macOS; Android via [track 15](#15--headless-core-and-remote-clients) | partial (desktop CI + docs; Android future) |
 | 12. Telemetry | Opt-in PostHog, `.env` vs GitHub Environments | done (0.0.9–0.1.0) |
@@ -60,7 +60,7 @@ Use these instead of inventing parallel systems:
 - Downloaded media lives under `~/Documents/shuttle/<account>/`; message `metadata` JSON holds paths and MIME, not blobs.
 - Account sleep / hibernation, wake on open, and one sidecar process per connector type (multi-account attach).
 - System tray, Ctrl/Cmd+K quick switch, keyboard shortcuts; media lightbox + canvas image editor; backup pickers with optional media.
-- Connector catalog is a list in `ConnectorManager::list_connectors()` plus SQLite seed rows (including Matrix).
+- Connector catalog is a list in `ConnectorManager::list_connectors()` plus SQLite seed rows.
 - Telemetry commands and Privacy toggles; see [telemetry-events.md](telemetry-events.md).
 
 ---

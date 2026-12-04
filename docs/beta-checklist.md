@@ -10,7 +10,7 @@ Signing runs only when its secrets exist; without them builds are unsigned and t
 - [ ] Windows: `WINDOWS_CERTIFICATE` (base64 of a `.pfx`), `WINDOWS_CERTIFICATE_PASSWORD`. A normal certificate still shows SmartScreen warnings until it builds reputation; an EV certificate, or SignPath Foundation's free signing for open source, avoids that.
 - [ ] Linux: `GPG_PRIVATE_KEY` (armored), `GPG_PASSPHRASE`. Publish the public key in the README so people can verify `.asc` files and `SHA256SUMS`.
 - [ ] Telemetry: `POSTHOG_API_KEY`, `POSTHOG_HOST` in the `production` environment. Decide whether a public build should ship telemetry on by default, and say so in the README.
-- [ ] Optional: `SHUTTLE_COMPONENTS_BASE_URL` only if components are not served from the GitHub release.
+- [ ] Optional: `SHUTTLE_COMPONENTS_BASE_URL` only to override the default (https://a.shuttle.shee.se/components).
 
 ## Before tagging
 

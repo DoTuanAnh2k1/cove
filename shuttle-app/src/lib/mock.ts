@@ -964,14 +964,6 @@ const CONNECTORS: ConnectorInfo[] = [
     capabilities: ['text'],
     actions: NO_ACTIONS,
   },
-  {
-    id: 'matrix',
-    name: 'Matrix',
-    description: 'Log in to a Matrix homeserver',
-    auth_type: 'password',
-    capabilities: ['text', 'groups', 'channels'],
-    actions: NO_ACTIONS,
-  },
 ];
 
 let accounts = [...DEMO_ACCOUNTS];
@@ -1026,7 +1018,6 @@ let appConfig: AppConfig = {
     messenger: { tag: '#0084FF' },
     instagram: { tag: '#E1306C' },
     email: { tag: '#EA4335' },
-    matrix: { tag: '#0DBD8B' },
   },
   media: { save_dir: null, ask_each_time: false, keep_days: 60 },
   ai: { openrouter_key_hint: '', model: '' },
@@ -1121,15 +1112,6 @@ const MOCK_COMPONENTS: ComponentsOverview = {
         { id: 'script:shuttle_ipc', label: 'Shuttle Ipc connector', installed: false, optional: false, version: null, size: 12_000, source: null },
         { id: 'python-runtime', label: 'Python runtime', installed: true, optional: false, version: '3.13.2', size: 15_000_000, source: 'system' },
         { id: 'python:deps:instagram', label: 'Instagram libraries', installed: false, optional: false, version: null, size: 4_600_000, source: null },
-      ],
-    },
-    {
-      connector_id: 'matrix',
-      connector_label: 'Matrix',
-      components: [
-        { id: 'script:matrix', label: 'Matrix connector', installed: false, optional: false, version: null, size: 26_000, source: null },
-        { id: 'script:shuttle_ipc', label: 'Shuttle Ipc connector', installed: false, optional: false, version: null, size: 12_000, source: null },
-        { id: 'python-runtime', label: 'Python runtime', installed: false, optional: true, version: null, size: 15_000_000, source: null },
       ],
     },
     {

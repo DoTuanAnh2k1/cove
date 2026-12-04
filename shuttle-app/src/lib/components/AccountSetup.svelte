@@ -59,12 +59,9 @@
   let verificationCode = $state('');
   let username = $state('');
   let password = $state('');
-  let homeserver = $state('https://matrix.org');
   let emailAddress = $state('');
   let imapHost = $state('');
   let smtpHost = $state('');
-  let telegramApiId = $state('');
-  let telegramApiHash = $state('');
   /** Telegram: scan a code from the phone's Devices screen, or type the phone number. */
   let telegramMethod = $state<'qr' | 'phone'>('qr');
   let qrReady = $state(false);
@@ -115,10 +112,6 @@
     email: {
       gradient: 'linear-gradient(135deg, #EA4335 0%, #C5221F 100%)',
       tagline: 'Connect IMAP and SMTP',
-    },
-    matrix: {
-      gradient: 'linear-gradient(135deg, #0DBD8B 0%, #0A8F6A 100%)',
-      tagline: 'Log in to a Matrix homeserver',
     },
     slack: {
       gradient: 'linear-gradient(135deg, #4A154B 0%, #611f69 100%)',
@@ -204,8 +197,6 @@
       if (selectedConnector?.id === 'telegram') out.login_method = telegramMethod;
       const phone = phoneNumber.trim().startsWith('+') ? phoneNumber.trim() : `+${phoneNumber.trim()}`;
       if (phone.length > 1 && !(selectedConnector?.id === 'telegram' && telegramMethod === 'qr')) out.phone = phone;
-      if (telegramApiId.trim()) out.api_id = telegramApiId.trim();
-      if (telegramApiHash.trim()) out.api_hash = telegramApiHash.trim();
     }
     if (kind === 'password') {
       if (username.trim()) {
@@ -213,9 +204,6 @@
         out.email = username.trim();
       }
       if (password) out.password = password;
-      if (selectedConnector?.id === 'matrix' && homeserver.trim()) {
-        out.homeserver = homeserver.trim();
-      }
     }
     if (kind === 'email') {
       if (emailAddress.trim()) out.email = emailAddress.trim();
@@ -272,12 +260,9 @@
     verificationCode = '';
     username = '';
     password = '';
-    homeserver = 'https://matrix.org';
     emailAddress = '';
     imapHost = '';
     smtpHost = '';
-    telegramApiId = '';
-    telegramApiHash = '';
     telegramMethod = 'qr';
     qrReady = false;
     authStarted = false;
@@ -573,22 +558,9 @@
                 disabled={authStarted && authMethod === 'code'}
               />
             {/if}
-            {#if selectedConnector.id === 'telegram' && selectedConnector.needs_api_keys}
-              <p class="hint">
-                This build has no Telegram app key. Get your own at my.telegram.org (API development tools).
-              </p>
-              <label for="api-id">Telegram API ID</label>
-              <input id="api-id" bind:value={telegramApiId} placeholder="From my.telegram.org" disabled={authStarted} />
-              <label for="api-hash">Telegram API hash</label>
-              <input id="api-hash" bind:value={telegramApiHash} placeholder="From my.telegram.org" disabled={authStarted} />
-            {/if}
           {:else if selectedConnector.auth_type === 'password'}
             <label for="username">Email or username</label>
             <input id="username" bind:value={username} autocomplete="username" disabled={authStarted && !!authMethod} />
-            {#if selectedConnector.id === 'matrix'}
-              <label for="homeserver">Homeserver</label>
-              <input id="homeserver" bind:value={homeserver} placeholder="https://matrix.org" disabled={authStarted && !!authMethod} />
-            {/if}
             <label for="password">Password</label>
             <input id="password" type="password" bind:value={password} autocomplete="current-password" />
           {:else if selectedConnector.auth_type === 'email'}

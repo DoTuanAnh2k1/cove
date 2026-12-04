@@ -119,12 +119,6 @@ export const ATTRIBUTION_SECTIONS: AttributionSection[] = [
         notes: 'Unofficial Meta API — use at your own risk',
       },
       {
-        name: 'Matrix Client-Server API',
-        role: 'Matrix messaging over HTTPS',
-        license: 'Apache-2.0 (spec) · server-dependent',
-        url: 'https://spec.matrix.org',
-      },
-      {
         name: 'Python standard library',
         role: 'Email IMAP/SMTP connector',
         license: 'PSF License',
@@ -135,4 +129,4 @@ export const ATTRIBUTION_SECTIONS: AttributionSection[] = [
 ];
 
 export const TRADEMARK_NOTICE =
-  'WhatsApp, Telegram, Signal, Messenger, Instagram, Facebook, Matrix, and other network names/logos are trademarks of their respective owners. Shuttle is an independent project and is not affiliated with or endorsed by those companies.';
+  'WhatsApp, Telegram, Signal, Messenger, Instagram, Facebook, and other network names/logos are trademarks of their respective owners. Shuttle is an independent project and is not affiliated with or endorsed by those companies.';

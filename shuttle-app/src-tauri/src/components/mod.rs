@@ -96,11 +96,6 @@ const CONNECTORS: &[ConnectorComponents] = &[
         ],
     },
     ConnectorComponents {
-        id: "matrix",
-        label: "Matrix",
-        components: &["script:matrix", "script:shuttle_ipc", "python-runtime"],
-    },
-    ConnectorComponents {
         id: "email",
         label: "Email",
         components: &["script:email", "script:shuttle_ipc", "python-runtime"],
@@ -909,7 +904,7 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            vec!["whatsapp", "telegram", "signal", "messenger", "instagram", "matrix", "email"]
+            vec!["whatsapp", "telegram", "signal", "messenger", "instagram", "email"]
         );
         let telegram: Vec<&str> = row(&overview, "telegram")
             .components

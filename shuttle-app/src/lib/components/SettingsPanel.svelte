@@ -1350,7 +1350,7 @@
           <h2>About Shuttle</h2>
           <p class="about-lead">
             Shuttle is a local-first unified messaging desktop app. One inbox for WhatsApp, Telegram, Signal, Messenger,
-            Instagram, Matrix, and email — on your machine, not in the cloud.
+            Instagram, and email — on your machine, not in the cloud.
           </p>
           <p class="hint about-license">{SHUTTLE_LICENSE.summary}</p>
           <p class="hint">

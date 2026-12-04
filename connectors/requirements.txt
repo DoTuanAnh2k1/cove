@@ -3,4 +3,4 @@
 # Signal uses the signal-cli binary, not a Python package.
 
 fbchat>=2.0.0a5,<2.1
-instagrapi>=2.1.0
+instagrapi>=3.2.25

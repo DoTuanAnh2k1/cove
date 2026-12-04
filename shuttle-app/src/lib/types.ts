@@ -720,7 +720,6 @@ export const CONNECTOR_COLORS: Record<string, string> = {
   slack: '#4A154B',
   discord: '#5865F2',
   email: '#EA4335',
-  matrix: '#0DBD8B',
 };
 
 export const CONNECTOR_ICONS: Record<string, string> = {
@@ -729,7 +728,6 @@ export const CONNECTOR_ICONS: Record<string, string> = {
   signal: 'S',
   messenger: 'M',
   instagram: 'I',
-  matrix: 'X',
 };
 
 export const THEME_PRESETS = [
