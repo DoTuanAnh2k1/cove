@@ -24,6 +24,7 @@
   import { compareConversations } from '$lib/conversationOrder';
   import { displayName } from '$lib/displayName';
   import NetworkIcon from '$lib/components/NetworkIcon.svelte';
+  import FolderBar from '$lib/components/FolderBar.svelte';
   import type { Snippet } from 'svelte';
   import { CONNECTOR_COLORS, type Account, type Contact, type Conversation, type SearchMessageHit, type SearchNameHit, type SearchScope } from '$lib/types';
 
@@ -63,6 +64,10 @@
     highlightId?: string | null;
     /** Phone widths only: the Updates home (statuses, channels) rendered above the chat list. */
     updates?: Snippet;
+    /** Telegram folders of the selected account, shown as a row between the search and the pinned chats. */
+    folders?: { id: string; title: string }[];
+    selectedFolderId?: string | null;
+    onfolderselect?: (id: string | null) => void;
   }
 
   let {
@@ -98,6 +103,9 @@
     focusSearchNonce = 0,
     highlightId = null,
     updates,
+    folders = [],
+    selectedFolderId = null,
+    onfolderselect,
   }: Props = $props();
 
   let searchExpanded = $state(false);
@@ -838,6 +846,10 @@
         </div>
       </div>
     </div>
+  {/if}
+
+  {#if folders.length > 0}
+    <FolderBar {folders} selectedId={selectedFolderId} onselect={(id) => onfolderselect?.(id)} />
   {/if}
 
   {#if pinnedConversations.length > 0}
