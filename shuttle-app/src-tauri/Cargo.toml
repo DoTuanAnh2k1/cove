@@ -65,6 +65,8 @@ sysinfo = { version = "0.33", default-features = false, features = ["system", "d
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
+  # CreateJobObjectW takes SECURITY_ATTRIBUTES and only exists with this feature.
+  "Win32_Security",
   "Win32_System_JobObjects",
   "Win32_System_Registry",
   "Win32_System_Threading",
