@@ -8,6 +8,7 @@ NAME="llvm-mingw-$VERSION-ucrt-aarch64"
 cd "$RUNNER_TEMP"
 curl -fsSL --retry 3 -o "$NAME.zip" "https://github.com/mstorsjo/llvm-mingw/releases/download/$VERSION/$NAME.zip"
 echo "$SHA256  $NAME.zip" | sha256sum -c -
-unzip -q "$NAME.zip"
+# These runners have no unzip; the tar that ships with Windows reads zip files.
+/c/Windows/System32/tar.exe -xf "$NAME.zip"
 cygpath -w "$RUNNER_TEMP/$NAME/bin" >> "$GITHUB_PATH"
 echo "CC=aarch64-w64-mingw32-clang" >> "$GITHUB_ENV"
