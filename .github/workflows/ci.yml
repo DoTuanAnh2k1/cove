@@ -70,7 +70,11 @@ jobs:
   # Applies every GOWA patch to the pinned commit and runs the call engine's tests, so a patch
   # that no longer fits fails here and not on a person's machine.
   gowa:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -80,6 +84,7 @@ jobs:
           cache: false
 
       - name: Build and test the patched GOWA
+        shell: bash
         run: ./connectors/gowa/fetch.sh
 
   supply-chain:

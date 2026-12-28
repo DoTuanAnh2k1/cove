@@ -120,8 +120,11 @@ jobs:
             command -v perl >/dev/null || brew install perl
             command -v nasm >/dev/null || brew install nasm
           else
-            command -v perl >/dev/null || choco install -y strawberryperl
+            # Git Bash puts its own cut-down perl first on PATH; OpenSSL's Configure needs the full one.
+            [[ -x /c/Strawberry/perl/bin/perl.exe ]] || choco install -y strawberryperl
+            echo 'OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe' >> "$GITHUB_ENV"
             command -v nasm >/dev/null || choco install -y nasm
+            echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
           fi
 
       - name: Linux system dependencies

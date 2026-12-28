@@ -42,7 +42,8 @@ command -v go >/dev/null 2>&1 && command -v git >/dev/null 2>&1 || exit 2
 
 src="$(mktemp -d)"
 trap 'rm -rf "$src"' EXIT
-git clone -q --depth 1 --branch "$GOWA_TAG" "https://github.com/$GOWA_REPO.git" "$src/gowa"
+# Windows git defaults to CRLF checkouts, and the patches and Go module sources are LF.
+git clone -q -c core.autocrlf=false --depth 1 --branch "$GOWA_TAG" "https://github.com/$GOWA_REPO.git" "$src/gowa"
 actual="$(git -C "$src/gowa" rev-parse HEAD)"
 if [[ "$actual" != "$GOWA_COMMIT" ]]; then
   echo "error: GOWA $GOWA_TAG is $actual, expected $GOWA_COMMIT; refusing to build" >&2
@@ -64,7 +65,7 @@ for path in root.rglob("*.go"):
     new = text.replace("go.mau.fi/whatsmeow", "github.com/polymorfa/hypermeow")
     new = new.replace('"go.mau.fi/libsignal/logger"', '"github.com/polymorfa/libsignal-protocol-go/logger"')
     if new != text:
-        path.write_text(new, encoding="utf-8")
+        path.write_text(new, encoding="utf-8", newline="\n")
 PY
 
 # Hypermeow renumbered upstream's migration 16 (wasa root secret) to 19 and put three
@@ -108,9 +109,9 @@ for name, text in original.items():
         lines = text.split("\n")
         assert lines[0].startswith(old_header), (name, lines[0])
         lines[0] = new_header + lines[0][len(old_header):]
-        (root / new_name).write_text("\n".join(lines), encoding="utf-8")
+        (root / new_name).write_text("\n".join(lines), encoding="utf-8", newline="\n")
     else:
-        (root / name).write_text(text, encoding="utf-8")
+        (root / name).write_text(text, encoding="utf-8", newline="\n")
 # v19 added contact username; tolerate a DB that already applied it under the old
 # numbering (old v18) so the failed run recovers instead of stopping again.
 upgrades_go = root / "upgrades.go"
@@ -160,7 +161,7 @@ func buildTable() dbutil.UpgradeTable {
 		})
 	return ut.Finish()
 }
-''', encoding="utf-8")
+''', encoding="utf-8", newline="\n")
 PY
 
 # Shuttle's call video sends a WebCodecs H.264 access unit that can contain several slice
