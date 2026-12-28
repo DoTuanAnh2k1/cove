@@ -2,7 +2,8 @@
 [extend]
 useDefault = true
 
-[[allowlists]]
+# Singular on purpose: the gitleaks 8.24 that gitleaks-action runs ignores [[allowlists]].
+[allowlist]
 description = "Fixed fake keys in unit tests"
 regexTarget = "line"
 regexes = [
