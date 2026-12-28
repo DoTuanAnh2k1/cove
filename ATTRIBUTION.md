@@ -17,23 +17,40 @@ These are the libraries and binaries the sidecars use. Shuttle’s wrappers live
 | Shuttle connector | Third-party software | Role | License | Source |
 | --- | --- | --- | --- | --- |
 | WhatsApp | **GOWA** (`go-whatsapp-web-multidevice`) | Local REST + WebSocket gateway, bound to `127.0.0.1` | MIT | [aldinokemal/go-whatsapp-web-multidevice](https://github.com/aldinokemal/go-whatsapp-web-multidevice) |
-| WhatsApp | **whatsmeow** | WhatsApp Web multi-device protocol library used by GOWA | MPL-2.0 | [tulir/whatsmeow](https://github.com/tulir/whatsmeow) |
+| WhatsApp | **SQLite3 Multiple Ciphers** | Encrypted SQLite (SQLCipher 4 format) linked into the patched GOWA | MIT (bundles public-domain SQLite and other permissive code) | [utelle/SQLite3MultipleCiphers](https://github.com/utelle/SQLite3MultipleCiphers) |
+| WhatsApp | **whatsmeow** / **hypermeow** | WhatsApp Web multi-device protocol library used by GOWA; the hypermeow fork adds the exported call internals meowcaller uses | MPL-2.0 (hypermeow: MPL-2.0 upstream-derived files + MIT additions) | [tulir/whatsmeow](https://github.com/tulir/whatsmeow) · [polymorfa/hypermeow](https://github.com/polymorfa/hypermeow) |
+| WhatsApp | **meowcaller** | WhatsApp VoIP call stack linked into the patched GOWA for native audio/video calls (MLow codec, RTP/SRTP, call signaling); built from a local copy with Shuttle's RFC 6184 video packetization and upgrade reject/cancel patch (`connectors/gowa/meowcaller-video-nal.patch`); browser audio/video media runs in the Shuttle webview | MIT | [purpshell/meowcaller](https://github.com/purpshell/meowcaller) |
 | Telegram | **TDLib** (`tdjson`) | Official Telegram client library, loaded locally | Boost Software License 1.0 | [tdlib/td](https://github.com/tdlib/td) |
 | Telegram | **aiotdlib** release assets | Optional source of prebuilt `tdjson` shared libraries (`./connectors/tdlib/fetch.sh`) | MIT | [pylakey/aiotdlib](https://github.com/pylakey/aiotdlib) |
+| Telegram | **ntgcalls** | Telegram call engine, loaded by the connector for 1:1 audio and video calls | LGPL-3.0 | [pytgcalls/ntgcalls](https://github.com/pytgcalls/ntgcalls) |
 | Signal | **signal-cli** | Local JSON-RPC client for Signal (separate sidecar, downloaded on demand) | GPL-3.0 | [AsamK/signal-cli](https://github.com/AsamK/signal-cli) |
 | Messenger | **fbchat** | Unofficial Facebook Messenger client | BSD-3-Clause | [fbchat-dev/fbchat](https://github.com/fbchat-dev/fbchat) |
 | Instagram | **instagrapi** | Unofficial Instagram private API client | MIT | [subzeroid/instagrapi](https://github.com/subzeroid/instagrapi) |
-| Email | Python 3 stdlib (`imaplib`, `smtplib`) | IMAP over TLS and SMTP STARTTLS | PSF License | [python.org](https://docs.python.org/3/license.html) |
+| Email | Pimalaya IO and Stalwart mail-parser / mail-builder | Gmail, Microsoft Graph, IMAP, SMTP and MIME | MIT OR Apache-2.0 | [Pimalaya](https://github.com/pimalaya) · [Stalwart](https://github.com/stalwartlabs) |
 
 ### WhatsApp / GOWA
 
 Downloaded by `./connectors/gowa/fetch.sh` into `connectors/gowa/whatsapp`. Shuttle starts GOWA as `whatsapp rest --host=127.0.0.1` with HTTP basic auth and never binds it to the LAN.
 
-GOWA is MIT-licensed. It uses **whatsmeow** (MPL-2.0). MPL-2.0 is file-level copyleft: unmodified whatsmeow may be used in a larger work, but modifications to whatsmeow itself must stay under MPL-2.0.
+Shuttle builds GOWA from the pinned commit with the patches in `connectors/gowa/patches/` and links it against SQLite3 Multiple Ciphers (MIT). Patches 0001-0003 add no Go module. Patch 0004 (native WhatsApp calls) adds **meowcaller** (MIT; copied locally and patched by `connectors/gowa/meowcaller-video-nal.patch` for per-NAL video packetization and video-upgrade reject/cancel) and **hypermeow** (MPL-2.0 fork of whatsmeow, with Shuttle's build-time migration renumbering in `build.sh`), with their permissive transitive dependencies (pion, zerolog, protobuf, edwards25519 and go-mp3); it replaces GOWA's whatsmeow dependency with hypermeow and links the same GPL-3.0 libsignal-protocol-go library GOWA already used. The notices for the SQLite encryption code are in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), which also ships in the GOWA component package beside the executable and in the app bundle.
+
+GOWA is MIT-licensed. It uses **whatsmeow** / **hypermeow** (MPL-2.0). MPL-2.0 is file-level copyleft: unmodified whatsmeow/hypermeow may be used in a larger work, but modifications to those files must stay under MPL-2.0.
 
 ### Telegram / TDLib
 
 Downloaded by `./connectors/tdlib/fetch.sh` (prebuilt `tdjson` from aiotdlib releases) or built from [tdlib/td](https://github.com/tdlib/td). Telegram accounts also need your own `api_id` and `api_hash` from [my.telegram.org](https://my.telegram.org).
+
+### Telegram calls / ntgcalls
+
+**ntgcalls** (version 3.0.7, LGPL-3.0, [pytgcalls/ntgcalls](https://github.com/pytgcalls/ntgcalls)) is the call engine the Telegram connector loads for audio and video calls. It is a compiled Python extension module shipped as its own component, `python:deps:telegram-calls`, built by `./scripts/publish-components.sh` from the wheel PyPI publishes for each platform and CPython version. It is not linked into the Shuttle binary: it is downloaded on demand and loaded inside the connector process, which is a separate program that talks to the core over the stdin/stdout JSON protocol.
+
+Because LGPL-3.0 asks that a user be able to replace the library, keep these facts with any redistribution of that component:
+
+1. The library stays a separate, replaceable file in `components/python-deps/telegram-calls/`; nothing in Shuttle links it statically, and the connector imports it at runtime.
+2. Upstream source for the exact version is [pytgcalls/ntgcalls](https://github.com/pytgcalls/ntgcalls) (tag `v3.0.7`), and the wheel is unmodified.
+3. LGPL-3.0 requires the license text and copyright notices to travel with the library; the wheel ships `LICENSE` and `THIRD_PARTY_NOTICES.md` inside `ntgcalls-3.0.7.dist-info/licenses/`, which the pack keeps.
+
+Republish the component with its `dist-info` folder intact so the notices stay with the binary. Anyone who re-hosts the pack takes on the same duties.
 
 ### Signal / signal-cli
 
@@ -74,8 +91,11 @@ Major libraries used by the desktop app (not an exhaustive dependency list). Rus
 | Giphy JS SDK (`@giphy/js-fetch-api`) | GIF and sticker search | MIT | [Giphy/giphy-js](https://github.com/Giphy/giphy-js) |
 | SunCalc | Sunrise/sunset times for the automatic theme | BSD-2-Clause | [mourner/suncalc](https://github.com/mourner/suncalc) |
 | qrcode-generator | Draws the Telegram login QR code | MIT | [kazuhikoarase/qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) |
+| libphonenumber-js | Parses international phone numbers for the chat header's country | MIT | [catamphetamine/libphonenumber-js](https://github.com/catamphetamine/libphonenumber-js) |
+| countries-and-timezones | Country names and IANA timezones for the chat header's local time | MIT | [manuelmhtr/countries-and-timezones](https://github.com/manuelmhtr/countries-and-timezones) |
 | python-build-standalone | Embedded CPython for connector sidecars | MPL-2.0 (runtime) · PSF (CPython) | [astral-sh/python-build-standalone](https://github.com/astral-sh/python-build-standalone) |
-| rusqlite (bundled SQLite) | Local message store | MIT (rusqlite); SQLite is public domain | [rusqlite](https://github.com/rusqlite/rusqlite) |
+| rusqlite (bundled SQLCipher) | Local message store, encrypted at rest | MIT (rusqlite); SQLCipher is BSD-3-Clause; OpenSSL 3.x is Apache-2.0; LibTomCrypt is public domain | [rusqlite](https://github.com/rusqlite/rusqlite) |
+| RustCrypto (`chacha20poly1305`, `hkdf`, `zeroize`) and `getrandom` | Sealing files at rest with per-purpose subkeys | MIT OR Apache-2.0 | [RustCrypto](https://github.com/RustCrypto) |
 | tokio | Async runtime, sidecar processes | MIT | [tokio-rs/tokio](https://github.com/tokio-rs/tokio) |
 | serde / serde_json | Serialization | MIT OR Apache-2.0 | [serde-rs/serde](https://github.com/serde-rs/serde) |
 | keyring | OS credential store | MIT OR Apache-2.0 | [hwchen/keyring-rs](https://github.com/hwchen/keyring-rs) |
@@ -91,7 +111,7 @@ cd shuttle-app/src-tauri && cargo license
 ## Notices that apply when redistributing
 
 1. Include this file and [LICENSE](LICENSE) with source and binary distributions of Shuttle itself.
-2. If you ship GOWA, tdjson, signal-cli, fbchat, or instagrapi, include their license texts as well.
+2. If you ship GOWA, tdjson, signal-cli, fbchat, or instagrapi, include their license texts as well. Ship [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) with every Shuttle app build and with the patched GOWA package: it carries the SQLite3 Multiple Ciphers, SQLCipher, LibTomCrypt and OpenSSL notices.
 3. **Shuttle (AGPL-3.0-or-later):** keep the copyright and license notice and offer the corresponding source. See [docs/licensing.md](docs/licensing.md).
 4. **signal-cli (GPL-3.0):** published as a downloadable component; include GPL text and source availability as above.
 5. **whatsmeow (MPL-2.0):** if you modify whatsmeow (including via a patched GOWA), publish those file-level changes under MPL-2.0.

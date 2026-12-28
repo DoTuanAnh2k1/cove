@@ -110,6 +110,20 @@ jobs:
         with:
           targets: ${{ matrix.rust_targets || matrix.rust_target }}
 
+      - name: Vendored OpenSSL build tools
+        if: runner.os == 'macOS' || runner.os == 'Windows'
+        shell: bash
+        # rusqlite's bundled-sqlcipher-vendored-openssl compiles OpenSSL from source, which
+        # needs perl and nasm on these runners.
+        run: |
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            command -v perl >/dev/null || brew install perl
+            command -v nasm >/dev/null || brew install nasm
+          else
+            command -v perl >/dev/null || choco install -y strawberryperl
+            command -v nasm >/dev/null || choco install -y nasm
+          fi
+
       - name: Linux system dependencies
         if: runner.os == 'Linux'
         run: |
@@ -179,6 +193,7 @@ jobs:
           TELEGRAM_API_ID: ${{ vars.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
           # Shuttle's own Google OAuth desktop client, for calendar sign-in.
+          SHUTTLE_MICROSOFT_CLIENT_ID: ${{ vars.MICROSOFT_CLIENT_ID }}
           SHUTTLE_GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
           SHUTTLE_GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           SHUTTLE_COMPONENTS_BASE_URL: ${{ vars.SHUTTLE_COMPONENTS_BASE_URL || 'https://a.shuttle.shee.se/components' }}

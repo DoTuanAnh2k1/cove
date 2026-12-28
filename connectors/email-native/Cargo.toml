@@ -1,0 +1,27 @@
+[package]
+name = "shuttle-email-connector"
+version = "0.4.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[dependencies]
+io-imap = { version = "=0.12.0", default-features = false, features = ["rustls-ring"] }
+serde = {version="1",features=["derive"]}
+serde_json = "1"
+url = "2"
+io-smtp = "=0.10.0"
+io-sasl = "=0.3.0"
+io-gmail = "=0.10.0"
+io-msgraph = "=0.11.1"
+anyhow = "1"
+# Already linked through the io-* crates; io-smtp addresses need it to become owned.
+bounded-static = "0.8"
+base64 = "0.22"
+chrono = "0.4"
+mail-parser = "0.11"
+mail-builder = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls","blocking","json"] }
+uuid = { version = "1", features = ["v4"] }
+[profile.release]
+strip = true

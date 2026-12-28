@@ -4,7 +4,8 @@
 
   interface Props {
     call: CallState | null;
-    /** Answer opens the embedded WhatsApp Web window on the caller's chat. */
+    /** Answer hands the call to whoever can join it: a connector that carries calls accepts it
+     *  (native WhatsApp and Telegram calls) or the legacy fallback opens the web window. */
     onanswer: (call: CallState) => void;
     /** Names the call it closes, so a newer call on another account keeps its card. */
     onclose: (call: CallState) => void;
@@ -13,8 +14,8 @@
   let { call, onanswer, onclose }: Props = $props();
   let busy = $state(false);
 
-  /** WhatsApp rings for about 45 seconds. The connector reports a finished ring, but a card
-   *  must never outlive the call it names, so the same limit runs here too. */
+  /** A ring lasts about 45 seconds. The connector reports a finished ring, but a card must never
+   *  outlive the call it names, so the same limit runs here too. */
   const RING_MS = 45_000;
   let ringTimer: number | undefined;
 
@@ -30,7 +31,7 @@
     call?.mode === 'video' ? 'Video call' : call?.mode === 'audio' ? 'Audio call' : 'Incoming call'
   );
 
-  /** Reject travels to GOWA, which tells the caller. The card closes either way. */
+  /** Reject travels to the connector, which tells the caller. The card closes either way. */
   async function reject() {
     if (!call || busy) return;
     const rejecting = call;

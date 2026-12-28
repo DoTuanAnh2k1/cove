@@ -4,7 +4,10 @@ mod commands;
 mod components;
 mod config;
 mod connectors;
+mod crypto;
 mod db;
+mod diagnostics;
+mod email_auth;
 mod env;
 mod link_preview;
 mod main_window;
@@ -12,6 +15,7 @@ mod media_store;
 mod models;
 mod notifications;
 mod permissions;
+mod screen_capture;
 mod secrets;
 mod telemetry;
 mod translate;
@@ -69,10 +73,47 @@ fn apply_low_memory_webview<R: tauri::Runtime>(win: &tauri::WebviewWindow<R>) {
     });
 }
 
+/// Shuttle cannot run without its chat store: say why and quit, leaving every file as it is.
+fn report_startup_failure(app: &tauri::AppHandle, err: &str) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+    tracing::error!("Shuttle could not open its data: {err}");
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+    let handle = app.clone();
+    app.dialog()
+        .message(format!(
+            "Shuttle could not open your data, so it will close without changing anything.\n\n{err}"
+        ))
+        .title("Shuttle cannot start")
+        .kind(MessageDialogKind::Error)
+        .show(move |_| handle.exit(1));
+}
+
+/// Email housekeeping that must not hold up the window: sends a previous run never heard back
+/// about become "uncertain", and the recipient index is filled from older mail.
+fn prepare_mail(db: std::sync::Arc<db::Database>) {
+    let started = chrono::Utc::now();
+    std::thread::spawn(move || {
+        let accounts = match db.list_accounts() {
+            Ok(accounts) => accounts,
+            Err(e) => return tracing::warn!("could not prepare mail accounts: {e}"),
+        };
+        for account in accounts.iter().filter(|a| a.connector_id == "email") {
+            if let Err(e) = db.settle_interrupted_email_sends(&account.id, started) {
+                tracing::warn!("could not settle interrupted sends: {e}");
+            }
+            if let Err(e) = db.backfill_email_contacts(&account.id) {
+                tracing::warn!("could not index mail recipients: {e}");
+            }
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     crate::env::load_dotenv();
-    tracing_subscriber::fmt::init();
+    crate::diagnostics::init_logging();
 
     let mut builder = tauri::Builder::default();
 
@@ -88,7 +129,13 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            let state = init_state(app.handle());
+            let state = match init_state(app.handle()) {
+                Ok(state) => state,
+                Err(err) => {
+                    report_startup_failure(app.handle(), &err);
+                    return Ok(());
+                }
+            };
             notifications::register_app_identity(state.db.data_dir());
             // Downloads live in the app-private cache; older builds wrote to Documents, and
             // those files stay viewable.
@@ -102,6 +149,7 @@ pub fn run() {
             app.asset_protocol_scope().allow_directory(&cache, true)?;
             app.asset_protocol_scope()
                 .allow_directory(media_store::shuttle_documents_root(), true)?;
+            prepare_mail(state.db.clone());
             app.manage(state);
             *APP_HANDLE.lock() = Some(app.handle().clone());
             // macOS uses the application bundle icon (.icns, up to 1024 px) for the Dock. On
@@ -146,6 +194,7 @@ pub fn run() {
             commands::delete_account,
             commands::discard_pending_account,
             commands::update_account,
+            commands::reorder_accounts,
             commands::list_conversations,
             commands::count_conversations,
             commands::list_contacts,
@@ -156,6 +205,8 @@ pub fn run() {
             commands::download_status_media,
             commands::media_social,
             commands::read_message_media,
+            commands::read_inline_message_media,
+            commands::read_dropped_file,
             commands::save_media_file,
             commands::copy_media_to_clipboard,
             commands::reveal_in_file_manager,
@@ -165,6 +216,21 @@ pub fn run() {
             commands::sync_conversation,
             commands::get_messages,
             commands::send_message,
+            commands::send_email_message,
+            commands::find_sent_message,
+            commands::apply_mail_action,
+            commands::save_email_draft,
+            commands::delete_email_draft,
+            commands::discard_email_compose,
+            commands::email_contacts,
+            commands::load_compose_drafts,
+            commands::save_compose_drafts,
+            commands::set_aside_compose_drafts,
+            commands::get_email_account_settings,
+            commands::set_email_account_settings,
+            commands::respond_email_invite,
+            commands::unsubscribe_email,
+            commands::save_attachment_data,
             commands::send_attachment,
             commands::retry_message,
             commands::apply_message_op,
@@ -174,6 +240,8 @@ pub fn run() {
             commands::update_conversation,
             commands::search_conversations,
             commands::search_messages,
+            commands::search_inbox,
+            commands::stop_inbox_search,
             commands::star_message,
             commands::pin_message,
             commands::fetch_contact_profile,
@@ -182,11 +250,17 @@ pub fn run() {
             commands::accept_call,
             commands::reject_call,
             commands::hangup_call,
+            commands::set_call_muted,
+            commands::set_call_video,
+            commands::set_call_screen_share,
+            screen_capture::start_screen_capture,
+            screen_capture::stop_screen_capture,
             whatsapp_call::open_whatsapp_call,
             commands::total_unread,
             commands::current_call,
             commands::unread_by_account,
             commands::connect_account,
+            commands::get_email_shared_mailbox,
             commands::submit_auth,
             commands::get_app_config,
             commands::save_app_config,
@@ -245,6 +319,7 @@ pub fn run() {
             calendar::commands::calendar_delete_entry,
             calendar::commands::calendar_mark_done,
             commands::wake_account,
+            commands::revoke_account_session,
             commands::set_active_account,
             commands::fetch_tweakcn_theme,
             commands::get_connector_requirements,
@@ -256,6 +331,9 @@ pub fn run() {
             commands::run_update_installer,
             commands::ensure_connector_components,
             commands::cancel_component_install,
+            diagnostics::diagnostics_report,
+            diagnostics::diagnostics_logs,
+            diagnostics::diagnostics_report_text,
             tray::update_tray_unread,
         ])
         .build(tauri::generate_context!())
@@ -268,6 +346,7 @@ pub fn run() {
                 }
             }
             RunEvent::Exit => {
+                screen_capture::stop_all_screen_captures();
                 if let Some(state) = app.try_state::<AppState>() {
                     state.connectors.shutdown_all();
                 }

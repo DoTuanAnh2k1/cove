@@ -18,6 +18,10 @@ const APP_EVENT_PROPS: &[(&str, &[&str])] = &[
     ("account_add_completed", &["connector_type"]),
     ("account_add_failed", &["connector_type", "error_category"]),
     ("account_removed", &["connector_type"]),
+    (
+        "account_session_revoked",
+        &["connector_type", "status", "terminate_other_sessions", "chats_deleted"],
+    ),
     ("connector_sync_started", &["connector_type", "duration_ms"]),
     (
         "connector_sync_completed",

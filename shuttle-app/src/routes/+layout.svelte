@@ -5,6 +5,7 @@
   import { applyAppConfig } from '$lib/theme';
   import { ensureThemeConfig } from '$lib/tweakcn';
   import { startWindowTitle } from '$lib/windowTitle';
+  import { primeCallAudio } from '$lib/callMedia';
   import Toasts from '$lib/components/Toasts.svelte';
 
   /** Longest the static boot screen may stay up if the config round-trip hangs. */
@@ -15,6 +16,7 @@
   }
 
   onMount(() => {
+    primeCallAudio();
     const block = (e: Event) => e.preventDefault();
     document.addEventListener('contextmenu', block, true);
     const onKey = (e: KeyboardEvent) => {
@@ -24,6 +26,17 @@
       }
     };
     window.addEventListener('keydown', onKey);
+    // A file dropped outside the composer must never navigate the webview to the file (it would
+    // replace the app with an image/PDF viewer and no way back).
+    const external = (e: DragEvent) => {
+      const t = Array.from(e.dataTransfer?.types ?? []);
+      return t.includes('Files') || t.includes('text/uri-list');
+    };
+    const swallow = (e: DragEvent) => {
+      if (external(e)) e.preventDefault();
+    };
+    window.addEventListener('dragover', swallow, true);
+    window.addEventListener('drop', swallow, true);
     void startWindowTitle();
     const bootFallback = window.setTimeout(removeBootSplash, BOOT_SPLASH_FALLBACK_MS);
     getAppConfig()
@@ -48,6 +61,8 @@
       window.clearTimeout(bootFallback);
       document.removeEventListener('contextmenu', block, true);
       window.removeEventListener('keydown', onKey);
+      window.removeEventListener('dragover', swallow, true);
+      window.removeEventListener('drop', swallow, true);
       mq.removeEventListener('change', onScheme);
     };
   });

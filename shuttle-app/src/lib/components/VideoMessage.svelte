@@ -1,15 +1,17 @@
 <script lang="ts">
+  import { onDestroy, tick, untrack } from 'svelte';
   import { formatClock } from '$lib/recorder';
   import { playableUrl } from '$lib/playableMedia';
 
   interface Props {
-    src: string;
+    load: () => Promise<string | null>;
+    poster?: string;
     autoplay?: boolean;
     onstarted?: () => void;
     onfail?: () => void;
   }
 
-  let { src, autoplay = false, onstarted, onfail }: Props = $props();
+  let { load, poster, autoplay = false, onstarted, onfail }: Props = $props();
 
   /** Only one video plays at a time. */
   let current: HTMLVideoElement | null = null;
@@ -17,6 +19,8 @@
   let box = $state<HTMLDivElement | null>(null);
   let video = $state<HTMLVideoElement | null>(null);
   let playUrl = $state<string | null>(null);
+  let loading = $state(false);
+  let destroyed = false;
   let playing = $state(false);
   let muted = $state(false);
   let full = $state(false);
@@ -24,23 +28,10 @@
   let totalS = $state(0);
 
   $effect(() => {
-    const url = src;
-    let live = true;
-    playUrl = null;
-    void playableUrl(url).then((resolved) => {
-      if (live) playUrl = resolved;
-    });
-    return () => {
-      live = false;
-    };
+    if (autoplay) untrack(() => void play());
   });
 
-  $effect(() => {
-    if (autoplay && video && playUrl) {
-      void play();
-      onstarted?.();
-    }
-  });
+  onDestroy(() => { destroyed = true; });
 
   // Leaving the page or the chat while full screen must not strand the overlay.
   $effect(() => () => {
@@ -49,6 +40,25 @@
   });
 
   async function play() {
+    if (loading) return;
+    if (!playUrl) {
+      loading = true;
+      try {
+        const url = await load();
+        if (!url) throw new Error('Video is unavailable');
+        if (destroyed) return;
+        const resolved = await playableUrl(url);
+        if (destroyed) return;
+        playUrl = resolved;
+        await tick();
+      } catch {
+        if (!destroyed) onfail?.();
+      } finally {
+        if (!destroyed) loading = false;
+      }
+    }
+    if (destroyed) return;
+    onstarted?.();
     const el = video;
     if (!el) return;
     if (current && current !== el) current.pause();
@@ -61,8 +71,7 @@
   }
 
   function toggle() {
-    if (!video) return;
-    if (video.paused) void play();
+    if (!video || video.paused) void play();
     else video.pause();
   }
 
@@ -119,8 +128,9 @@
     <video
       bind:this={video}
       src={playUrl}
+      {poster}
       playsinline
-      preload="metadata"
+      preload="none"
       bind:muted
       onclick={toggle}
       ondblclick={toggleFull}
@@ -132,16 +142,17 @@
       onended={() => (playing = false)}
       onerror={() => onfail?.()}
     ></video>
-  {:else}
-    <div class="loading" aria-hidden="true"></div>
+  {:else if poster}
+    <img class="poster" src={poster} alt="" decoding="async" />
   {/if}
 
   {#if !playing}
-    <button type="button" class="big" onclick={toggle} aria-label="Play video" disabled={!playUrl}>
+    <button type="button" class="big" onclick={toggle} aria-label={loading ? 'Loading video' : 'Play video'} disabled={loading}>
       <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z" /></svg>
     </button>
   {/if}
 
+  {#if playUrl}
   <div class="bar" class:show={!playing || full}>
     <button type="button" class="ctl" onclick={toggle} aria-label={playing ? 'Pause' : 'Play'}>
       {#if playing}
@@ -176,14 +187,16 @@
       </svg>
     </button>
   </div>
+  {/if}
 </div>
 
 <style>
   .vid {
     position: relative;
     display: inline-block;
-    max-width: min(240px, 100%);
-    min-width: 160px;
+    width: 220px;
+    max-width: 100%;
+    height: 160px;
     border-radius: 10px;
     overflow: hidden;
     background: #000;
@@ -204,11 +217,10 @@
   }
 
   video,
-  .loading {
+  .poster {
     display: block;
     max-width: 100%;
-    max-height: 280px;
-    min-height: 120px;
+    height: 100%;
     width: 100%;
     object-fit: contain;
     cursor: pointer;

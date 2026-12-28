@@ -1,4 +1,4 @@
-import { readMessageMedia } from './api';
+import { readInlineMessageMedia, readMessageMedia } from './api';
 import type { MediaNameOwner } from './api';
 import { isTauri } from './mock';
 import type { Message } from './types';
@@ -56,26 +56,28 @@ export function mediaDataFromMessage(msg: Message): string | null {
   return typeof data === 'string' && data.startsWith('data:') ? data : null;
 }
 
+export function hasInlineMedia(msg: Message): boolean {
+  return msg.metadata?.media_inline === true || !!mediaDataFromMessage(msg);
+}
+
 export function mediaPathFromMessage(msg: Message): string | null {
   const path = msg.metadata?.media_path;
   return typeof path === 'string' && path.trim() ? path.trim() : null;
 }
 
 export async function resolveMediaUrl(msg: Message): Promise<string | null> {
-  const inline = mediaDataFromMessage(msg);
-  if (inline) return inline;
   const path = mediaPathFromMessage(msg);
-  if (!path) return null;
-  const cached = mediaUrlCache.get(path);
-  if (cached) return cached;
-  if (!isTauri()) return null;
-  try {
-    const url = await readMessageMedia(path);
-    mediaUrlCache.set(path, url);
-    return url;
-  } catch {
-    return null;
+  if (path && isTauri()) {
+    try {
+      return await readMessageMedia(path);
+    } catch {
+      // A retained inline copy can still be used after the cache entry goes away.
+    }
   }
+  const data = mediaDataFromMessage(msg);
+  if (data) return data;
+  if (!isTauri() || !hasInlineMedia(msg)) return null;
+  return readInlineMessageMedia(msg).catch(() => null);
 }
 
 /** Cached preview image (WhatsApp's own tiny thumbnail), if one is known for this message. */

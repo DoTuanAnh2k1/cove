@@ -64,6 +64,7 @@
   });
 
   const sourceIds = $derived(sources.map((m) => m.id));
+  const hasEmailSource = $derived(sources.some((m) => m.metadata?.email === true));
   const scheduleLabel = $derived(
     sendAt ? new Date(sendAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : ''
   );
@@ -232,6 +233,13 @@
       </div>
     {/if}
 
+    {#if hasEmailSource}
+      <p class="format-note">
+        Email content is converted for each destination: WhatsApp styling, plain text for other
+        chats, and rich HTML for email recipients.
+      </p>
+    {/if}
+
     <input
       bind:this={searchEl}
       class="search"
@@ -360,6 +368,12 @@
     background: var(--accent);
     color: var(--text-on-accent, #fff);
     font-weight: 600;
+  }
+  .format-note {
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: var(--text-muted);
   }
   .chips {
     display: flex;

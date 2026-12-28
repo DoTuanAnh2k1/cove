@@ -677,6 +677,36 @@ fn local_send(f: &Fx, conv_id: &str, body: &str, secs: i64) -> Message {
 }
 
 #[test]
+fn receipts_move_outbound_status_forward_only() {
+    let f = fx();
+    f.db.apply_conversation_event(&f.account, &conv_ev(WA_PHONE, Some(json!({}))))
+        .unwrap();
+    let cid = conv(&f, WA_PHONE).id;
+    let a = local_send(&f, &cid, "a", 10);
+    let b = local_send(&f, &cid, "b", 20);
+    f.db.reconcile_send_ok(Some(&f.account), &a.id, "A").unwrap();
+    f.db.reconcile_send_ok(Some(&f.account), &b.id, "B").unwrap();
+    let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let apply = |ids: &[String], through, st: MessageStatus| {
+        f.db.apply_outbound_receipt(&f.account, WA_PHONE, &[], ids, through, &st)
+            .unwrap()
+    };
+
+    let out = apply(&ids(&["A"]), None, MessageStatus::Delivered);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].status, MessageStatus::Delivered);
+    // A repeat, or a lower status, changes nothing.
+    assert!(apply(&ids(&["A"]), None, MessageStatus::Delivered).is_empty());
+    // A read marker covers every older sent message, and only those.
+    let out = apply(&[], Some(at(&f, 15)), MessageStatus::Read);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].remote_id.as_deref(), Some("A"));
+    assert!(apply(&ids(&["A"]), None, MessageStatus::Delivered).is_empty());
+    let out = apply(&ids(&["B"]), None, MessageStatus::Read);
+    assert_eq!(out[0].status, MessageStatus::Read);
+}
+
+#[test]
 fn send_ok_error_and_echo_adoption() {
     let f = fx();
     f.db.apply_conversation_event(&f.account, &conv_ev(WA_PHONE, Some(json!({}))))
@@ -709,12 +739,12 @@ fn send_ok_error_and_echo_adoption() {
 
     // error with request id: failed (only while pending).
     let m2 = local_send(&f, &cid, "oops", 20);
-    match f.db.reconcile_send_error(None, &m2.id).unwrap() {
+    match f.db.reconcile_send_error(None, &m2.id, false).unwrap() {
         SendReconcile::Updated { message, .. } => assert_eq!(message.status, MessageStatus::Failed),
         other => panic!("{other:?}"),
     }
     assert!(matches!(
-        f.db.reconcile_send_error(None, &m.id).unwrap(),
+        f.db.reconcile_send_error(None, &m.id, false).unwrap(),
         SendReconcile::Nothing
     ));
 
@@ -975,8 +1005,68 @@ fn sql_pagination_matches_the_rust_comparator() {
     assert_eq!(listed.len(), 10);
 }
 
+#[test]
+fn mail_sync_window_is_per_account_and_clearable() {
+    let f = fx();
+    let mail = f.db.create_account("email", "Inbox").unwrap();
+    let patch = |months| AccountPatch {
+        mail_sync_months: Some(months),
+        ..empty_account_patch()
+    };
+    f.db.patch_account(&mail.id, &patch(12)).unwrap();
+    assert!(f.db.patch_account(&mail.id, &patch(1201)).is_err());
+    assert_eq!(f.db.get_account(&mail.id).unwrap().metadata["mail_sync_months"], 12);
+    assert_eq!(f.db.patch_account(&mail.id, &patch(0)).unwrap().metadata["mail_sync_months"], 0);
+}
+
 fn empty_account_patch() -> AccountPatch {
     serde_json::from_value(json!({})).unwrap()
+}
+
+#[test]
+fn inline_attachments_are_read_on_demand_after_insert_and_upgrade() {
+    let f = fx();
+    let data = format!("data:video/mp4;base64,{}", "AAAA".repeat(128 * 1024));
+    let mut sent = msg("video", "[Video]", at(&f, 10), true);
+    let id = sent.id.clone();
+    sent.metadata = json!({"media_type": "video", "media_data": data, "filename": "clip.mp4"});
+    let outcome = ingest(&f, WA_PHONE, &[], false, sent);
+    assert!(outcome.message.unwrap().metadata.get("media_data").is_none());
+    let cid = conv(&f, WA_PHONE).id;
+    let other_cid = ingest(&f, WA_GROUP, &[], true, msg("other", "Hey", at(&f, 1), false))
+        .conversation.unwrap().id;
+
+    let check = || {
+        let page = newest(&f.db, &cid, 50).unwrap();
+        assert_eq!(page[0].metadata, json!({
+            "media_type": "video", "media_inline": true, "filename": "clip.mp4"
+        }));
+        assert_eq!(f.db.inline_message_media(&cid, &id).unwrap().as_deref(), Some(data.as_str()));
+        assert_eq!(f.db.inline_message_media(&other_cid, &id).unwrap(), None);
+    };
+    check();
+
+    {
+        let inbox = f.db.inbox(&f.account).unwrap();
+        let conn = inbox.conn.lock();
+        conn.execute_batch(
+            "DROP TRIGGER message_inline_media_insert;
+             DROP TRIGGER message_inline_media_extract;
+             DROP TRIGGER message_inline_media_revoke;
+             DROP TABLE message_inline_media;
+             DELETE FROM inbox_meta WHERE key = 'inline_media_v1';",
+        ).unwrap();
+        conn.execute(
+            "UPDATE messages SET metadata = ?1 WHERE id = ?2",
+            params![json!({"media_type": "video", "media_data": data, "filename": "clip.mp4"}).to_string(), id],
+        ).unwrap();
+        schema::migrate_inbox(&conn).unwrap();
+        schema::migrate_inbox(&conn).unwrap();
+    }
+    check();
+
+    change(&f, WA_PHONE, "video", MessageChange::Revoked { at: at(&f, 20) });
+    assert_eq!(f.db.inline_message_media(&cid, &id).unwrap(), None);
 }
 
 #[test]
@@ -1585,7 +1675,7 @@ fn preview_source_survives_migration_for_existing_rows() {
     // Simulate a database from before the columns: unknown source, migration not yet run.
     let path = dir.path().join("accounts").join(&account).join("inbox.sqlite");
     {
-        let raw = rusqlite::Connection::open(&path).unwrap();
+        let raw = super::cipher::open(&path, &super::inbox_db_purpose(&account)).unwrap();
         raw.execute(
             "UPDATE conversations SET last_message_from_me = NULL,
                 last_message_sender_id = NULL, last_message_sender_name = NULL",
@@ -1641,6 +1731,36 @@ fn remote_ids(page: &MessagePage) -> Vec<String> {
         .iter()
         .map(|m| m.remote_id.clone().unwrap_or_default())
         .collect()
+}
+
+#[test]
+fn opening_chat_pages_around_oldest_unread_beyond_the_newest_page() {
+    let f = fx();
+    let cid = seed_long_chat(&f, 80, 0);
+    f.db.apply_chat_read(&f.account, WA_PHONE, &[], at(&f, 20))
+        .unwrap();
+    assert_eq!(conv(&f, WA_PHONE).unread_count, 60);
+
+    let latest = f.db.message_page(&cid, &MessageAnchor::Newest, 50).unwrap();
+    assert_eq!(latest.messages[0].remote_id.as_deref(), Some("M030"));
+
+    let opened = f.db.message_page(&cid, &MessageAnchor::Open, 50).unwrap();
+    let first_unread = opened
+        .messages
+        .iter()
+        .find(|m| Some(&m.id) == opened.first_unread_message_id.as_ref())
+        .unwrap();
+    assert_eq!(first_unread.remote_id.as_deref(), Some("M020"));
+    assert_eq!(opened.messages.len(), 46);
+    assert_eq!(opened.messages[20].id, first_unread.id);
+    assert!(opened.has_newer);
+
+    f.db.mark_conversation_read(&cid).unwrap();
+    f.db.mark_unread(&cid).unwrap();
+    let reopened = f.db.message_page(&cid, &MessageAnchor::Open, 50).unwrap();
+    assert!(reopened.first_unread_message_id.is_none());
+    assert_eq!(remote_ids(&reopened), remote_ids(&latest));
+    assert!(!reopened.has_newer);
 }
 
 #[test]
@@ -2751,7 +2871,7 @@ fn a_telegram_folder_lists_and_counts_only_its_chats() {
 
     let titles = |folder: Option<&str>| -> Vec<String> {
         let mut t: Vec<String> = db
-            .list_conversations_in(Some(&acct), None, None, folder, false, 0, 50)
+            .list_conversations_in(Some(&acct), None, None, folder, false, 0, 50, &[])
             .unwrap()
             .into_iter()
             .map(|c| c.title)
@@ -2764,11 +2884,11 @@ fn a_telegram_folder_lists_and_counts_only_its_chats() {
     assert_eq!(titles(Some("11")), ["Ben"]);
     assert!(titles(Some("99")).is_empty());
     assert_eq!(
-        db.count_conversations_in(Some(&acct), None, None, Some("10"), false).unwrap(),
+        db.count_conversations_in(Some(&acct), None, None, Some("10"), false, &[]).unwrap(),
         2
     );
     assert_eq!(
-        db.count_conversations_in(Some(&acct), None, None, None, false).unwrap(),
+        db.count_conversations_in(Some(&acct), None, None, None, false, &[]).unwrap(),
         3
     );
 }
@@ -2810,31 +2930,142 @@ fn a_plain_at_sign_and_a_short_number_are_never_mentions() {
     assert_eq!(conv(&f, WA_GROUP).last_message_preview.as_deref(), Some("meet at @1234 today"));
 }
 
+/// Everything an inbox search hands over, batch by batch.
+fn search_batches(db: &Database, query: &str, accounts: Option<&[String]>) -> Vec<SearchResults> {
+    let mut batches = Vec::new();
+    db.search_inboxes(query, accounts, &mut |found| {
+        batches.push(found);
+        true
+    })
+    .unwrap();
+    batches
+}
+
+fn message_ids(batches: &[SearchResults]) -> Vec<&str> {
+    let hits = batches.iter().flat_map(|b| &b.messages);
+    hits.map(|hit| hit.message.remote_id.as_deref().unwrap()).collect()
+}
+
 #[test]
-fn inbox_search_keeps_names_text_and_filenames_in_relevance_order() {
+fn inbox_search_gives_names_first_then_messages_newest_first() {
     let f = fx();
     f.db.upsert_contact(&f.account, WA_PHONE, "Sarah Chen").unwrap();
     f.db.upsert_contact(&f.account, "15550002222@s.whatsapp.net", "Sarah").unwrap();
-    ingest(&f, WA_PHONE, &[], false, msg("mention", "Ask Sarah about it", at(&f, 1), false));
-    ingest(&f, WA_GROUP, &[], false, msg("exact", "Sarah", at(&f, 2), false));
+    ingest(&f, WA_GROUP, &[], false, msg("exact", "Sarah", at(&f, 1), false));
+    ingest(&f, WA_PHONE, &[], false, msg("mention", "Ask Sarah about it", at(&f, 2), false));
     let mut attachment = msg("attachment", "📎 Sarah.pdf", at(&f, 3), false);
     attachment.metadata["filename"] = json!("Sarah.pdf");
     ingest(&f, WA_GROUP, &[], false, attachment);
-    ingest(&f, WA_GROUP, &[], false, msg("unrelated", "Completely unrelated", at(&f, 4), false));
+    ingest(&f, WA_GROUP, &[], false, msg("slip", "Is Sarha there?", at(&f, 4), false));
+    ingest(&f, WA_GROUP, &[], false, msg("unrelated", "Completely unrelated", at(&f, 5), false));
 
-    let results = f.db.search_messages("sarah", SearchScope::Global, None, None).unwrap();
-    assert!(matches!(&results.names[..], [SearchNameHit::Contact(contact), SearchNameHit::Conversation(chat)]
+    let found = search_batches(&f.db, "sarah", None);
+    assert!(matches!(&found[0].names[..], [SearchNameHit::Contact(contact), SearchNameHit::Conversation(chat)]
         if contact.display_name == "Sarah" && chat.remote_id == WA_PHONE));
-    let ids: Vec<_> = results.messages.iter().map(|hit| hit.message.remote_id.as_deref().unwrap()).collect();
-    assert_eq!(ids, ["exact", "mention", "attachment"]);
-    assert_eq!(results.messages.last().unwrap().matched_filename.as_deref(), Some("Sarah.pdf"));
-    let typo = f.db.search_messages("sraah", SearchScope::Account, Some(&f.account), None).unwrap();
-    assert_eq!(typo.names.len(), 2);
+    assert!(found[0].messages.is_empty() && found[1..].iter().all(|b| b.names.is_empty()));
+    assert_eq!(message_ids(&found), ["slip", "attachment", "mention", "exact"]);
+    let hits = &found[1].messages;
+    assert_eq!(hits.iter().map(|h| h.typo).collect::<Vec<_>>(), [true, false, false, false]);
+    assert_eq!(hits[1].matched_filename.as_deref(), Some("Sarah.pdf"));
+
+    assert_eq!(search_batches(&f.db, "sraah", None)[0].names.len(), 2);
+    assert_eq!(message_ids(&search_batches(&f.db, "about sarah", None)), ["mention"]);
+    assert!(message_ids(&search_batches(&f.db, "%", None)).is_empty());
+
     let room = conv(&f, WA_GROUP);
-    let scoped = f.db.search_messages("sarah", SearchScope::Conversation, None, Some(&room.id)).unwrap();
-    assert_eq!(scoped.messages.len(), 2);
-    let literal = f.db.search_messages("%", SearchScope::Global, None, None).unwrap();
-    assert!(literal.names.is_empty() && literal.messages.is_empty());
+    let scoped = f.db.search_chat("sarah", &room.id).unwrap();
+    let ids: Vec<_> = scoped.iter().map(|h| h.message.remote_id.as_deref().unwrap()).collect();
+    assert_eq!(ids, ["exact", "attachment"]);
+}
+
+#[test]
+fn names_that_match_equally_well_start_with_the_chat_used_last() {
+    let f = fx();
+    for (jid, name, secs) in [(WA_PHONE, "Sarah Able", 1), ("15550002222@s.whatsapp.net", "Sarah Zed", 2)] {
+        f.db.upsert_contact(&f.account, jid, name).unwrap();
+        ingest(&f, jid, &[], false, msg(name, "hello", at(&f, secs), false));
+    }
+    let found = search_batches(&f.db, "sarah", None);
+    let chats: Vec<_> = found[0].names.iter().map(|hit| match hit {
+        SearchNameHit::Conversation(chat) => chat.remote_id.as_str(),
+        SearchNameHit::Contact(contact) => contact.remote_id.as_str(),
+    }).collect();
+    assert_eq!(chats, ["15550002222@s.whatsapp.net", WA_PHONE]);
+}
+
+/// Two inboxes with `count` messages each, a second apart, alternating between them.
+fn two_long_inboxes(count: i64) -> (tempfile::TempDir, Database, [String; 2]) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let ids = ["A", "B"].map(|name| db.create_account("telegram", name).unwrap().id);
+    let start = Utc::now() - Duration::days(400);
+    for (n, id) in ids.iter().enumerate() {
+        let inbox = db.inbox(id).unwrap();
+        let conn = inbox.conn.lock();
+        conn.execute("INSERT INTO conversations (id, account_id, remote_id, title) VALUES ('c' || ?1, ?1, 'r', 'Chat')", [id]).unwrap();
+        conn.execute_batch("BEGIN").unwrap();
+        for i in 0..count {
+            let text = if i % 500 == 0 { "the needle is here" } else { "ordinary words in an ordinary message" };
+            conn.execute(
+                "INSERT INTO messages (id, conversation_id, remote_id, direction, body, timestamp)
+                 VALUES (?1, 'c' || ?2, ?1, 'inbound', ?3, ?4)",
+                params![format!("{n}-{i}"), id, text, (start + Duration::seconds(i * 2 + n as i64)).to_rfc3339()],
+            ).unwrap();
+        }
+        conn.execute_batch("COMMIT").unwrap();
+    }
+    (dir, db, ids)
+}
+
+#[test]
+fn a_long_search_shows_the_newest_first_and_stops_when_told() {
+    let (_dir, db, ids) = two_long_inboxes(3500);
+    let found = search_batches(&db, "needle", None);
+    let filled: Vec<_> = found.iter().filter(|b| !b.messages.is_empty()).collect();
+    assert!(filled.len() > 4, "results came in {} parts", filled.len());
+    assert_eq!(message_ids(&found[1..2]), ["0-3000", "0-2500"]);
+    let mut all = message_ids(&found);
+    assert_eq!(all.len(), 14);
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len(), 14, "no message twice");
+
+    let only = search_batches(&db, "needle", Some(&ids[1..]));
+    assert!(message_ids(&only).iter().all(|id| id.starts_with("1-")));
+    assert_eq!(message_ids(&only).len(), 7);
+
+    let mut calls = 0;
+    db.search_inboxes("needle", None, &mut |_| {
+        calls += 1;
+        calls < 2
+    }).unwrap();
+    assert_eq!(calls, 2);
+
+    // Enough recent matches: the old history is never read.
+    let common = search_batches(&db, "ordinary", None);
+    assert_eq!(common.len(), 3, "names, then one page of each inbox");
+    assert!(common.iter().all(|b| b.messages.len() <= 100));
+}
+
+#[test]
+fn inbox_search_walks_the_time_index() {
+    let (_dir, db, ids) = two_long_inboxes(1);
+    let inbox = db.inbox(&ids[0]).unwrap();
+    let conn = inbox.conn.lock();
+    for from in ["", "AND (unixepoch(timestamp, 'subsec'), id) < (1.0, 'x')"] {
+        let plan: Vec<String> = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT id, body FROM messages WHERE unixepoch(timestamp, 'subsec') IS NOT NULL {from}
+                 ORDER BY unixepoch(timestamp, 'subsec') DESC, id DESC LIMIT 1000"
+            ))
+            .unwrap()
+            .query_map([], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(plan.iter().any(|s| s.contains("idx_messages_epoch")), "{plan:?}");
+        assert!(!plan.iter().any(|s| s.contains("TEMP B-TREE")), "{plan:?}");
+    }
 }
 
 #[test]
@@ -2847,7 +3078,7 @@ fn alias_lookup_only_reads_chats_that_have_aliases() {
         .join("accounts")
         .join(&account)
         .join("inbox.sqlite");
-    let conn = rusqlite::Connection::open(path).unwrap();
+    let conn = super::cipher::open(&path, &super::inbox_db_purpose(&account)).unwrap();
     let sql = format!(
         "EXPLAIN QUERY PLAN SELECT id FROM conversations WHERE {}",
         super::chat::ALIAS_FILTER
@@ -2876,4 +3107,1330 @@ fn a_shared_post_preview_names_the_post_instead_of_its_link() {
         message_preview(&format!("look at this\n{url}"), &meta),
         "look at this"
     );
+}
+
+// ---- SQLCipher at rest ---------------------------------------------------------------
+
+fn plaintext_inbox_with_messages(path: &std::path::Path, account: &str, count: i64) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let conn = Connection::open(path).unwrap();
+    super::schema::migrate_inbox(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO conversations (id, account_id, remote_id, title) VALUES ('c1', ?1, 'r@x', 'Chat')",
+        params![account],
+    )
+    .unwrap();
+    for i in 0..count {
+        conn.execute(
+            "INSERT INTO messages (id, conversation_id, remote_id, direction, body, timestamp)
+             VALUES (?1, 'c1', ?2, 'inbound', ?3, ?4)",
+            params![
+                format!("m{i}"),
+                format!("r{i}"),
+                format!("secret body {i}"),
+                Utc::now().to_rfc3339()
+            ],
+        )
+        .unwrap();
+    }
+}
+
+fn add_secret_message(path: &std::path::Path, account: &str) {
+    let conn = super::cipher::open(path, &super::inbox_db_purpose(account)).unwrap();
+    conn.execute(
+        "INSERT INTO conversations (id, account_id, remote_id, title) VALUES ('c1', ?1, 'r@x', 'Chat')",
+        params![account],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (id, conversation_id, remote_id, direction, body, timestamp)
+         VALUES ('m1', 'c1', 'r1', 'inbound', 'secret body 0', ?1)",
+        params![Utc::now().to_rfc3339()],
+    )
+    .unwrap();
+}
+
+#[test]
+fn core_databases_are_not_plaintext_and_only_this_install_key_opens_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let account;
+    {
+        let db = Database::open(dir.path()).unwrap();
+        account = db.create_account("whatsapp", "WA").unwrap().id;
+    }
+    let inbox = dir.path().join("accounts").join(&account).join("inbox.sqlite");
+    add_secret_message(&inbox, &account);
+    let app = dir.path().join("app.sqlite");
+    for path in [app.as_path(), inbox.as_path()] {
+        let bytes = std::fs::read(path).unwrap();
+        assert_ne!(&bytes[..15], b"SQLite format 3", "{}", path.display());
+    }
+    let bytes = std::fs::read(&inbox).unwrap();
+    assert!(
+        !bytes.windows(13).any(|w| w == b"secret body 0"),
+        "message text is not readable in the file"
+    );
+    let purpose = super::inbox_db_purpose(&account);
+    assert!(!super::opens_with_data_key(&inbox, &purpose, &[9u8; 32]));
+    assert!(super::opens_with_data_key(&inbox, &purpose, &[7u8; 32]));
+}
+
+#[test]
+fn a_plaintext_inbox_is_encrypted_once_and_keeps_every_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let account = "acc-legacy";
+    let inbox = dir.path().join("accounts").join(account).join("inbox.sqlite");
+    plaintext_inbox_with_messages(&inbox, account, 40);
+
+    let conn = crate::db::open_test_db(&inbox, &super::inbox_db_purpose(account));
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 40);
+    drop(conn);
+    assert_ne!(
+        std::fs::read(&inbox).unwrap()[..15],
+        *b"SQLite format 3",
+        "the first open seals it"
+    );
+    let stray = format!("{}.plaintext-bak", inbox.display());
+    assert!(!std::path::Path::new(&stray).exists(), "the plaintext copy is gone");
+
+    // A later open reads the sealed file and rewrites nothing.
+    let conn = crate::db::open_test_db(&inbox, &super::inbox_db_purpose(account));
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 40, "migration is idempotent");
+}
+
+#[test]
+fn an_interrupted_encryption_leaves_the_original_readable_and_the_next_start_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let account = "acc-crash";
+    let inbox = dir.path().join("accounts").join(account).join("inbox.sqlite");
+    plaintext_inbox_with_messages(&inbox, account, 7);
+    // A crash after the encrypted copy was written leaves that copy next to the original.
+    let stray = format!("{}.enc-migrating", inbox.display());
+    std::fs::copy(&inbox, &stray).unwrap();
+
+    let conn = crate::db::open_test_db(&inbox, &super::inbox_db_purpose(account));
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 7, "no row is lost across the finished migration");
+    drop(conn);
+    assert!(!std::path::Path::new(&stray).exists(), "the stray copy is gone");
+    assert_ne!(
+        std::fs::read(&inbox).unwrap()[..15],
+        *b"SQLite format 3",
+        "the next start completes the encryption"
+    );
+}
+
+#[test]
+fn a_database_with_a_key_this_install_lacks_is_reported_and_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let account;
+    {
+        let db = Database::open(dir.path()).unwrap();
+        account = db.create_account("whatsapp", "WA").unwrap().id;
+    }
+    let inbox = dir.path().join("accounts").join(&account).join("inbox.sqlite");
+    let plain = dir.path().join("plain.sqlite");
+    plaintext_inbox_with_messages(&plain, &account, 3);
+    std::fs::copy(&plain, &inbox).unwrap();
+    super::rewrite_database(
+        &inbox,
+        &super::inbox_db_purpose(&account),
+        None,
+        &[5u8; 32],
+    )
+    .unwrap();
+    let before = std::fs::read(&inbox).unwrap();
+
+    let db = Database::open(dir.path()).unwrap();
+    match db.inbox(&account) {
+        Ok(_) => panic!("a foreign key must not open"),
+        Err(e) => assert!(
+            e.to_string().contains("encrypted with a key this install does not have"),
+            "{e}"
+        ),
+    }
+    assert_eq!(std::fs::read(&inbox).unwrap(), before, "the file is untouched");
+}
+
+/// Run with `cargo test --lib --release -- --ignored --nocapture a_synthetic_100mb_plaintext_inbox`.
+#[test]
+#[ignore]
+fn a_synthetic_100mb_plaintext_inbox_reports_its_encryption_cost() {
+    use std::time::Instant;
+    crate::crypto::use_test_key();
+    let dir = tempfile::tempdir().unwrap();
+    let account = "acc-big";
+    let inbox = dir.path().join("accounts").join(account).join("inbox.sqlite");
+    std::fs::create_dir_all(inbox.parent().unwrap()).unwrap();
+    let body = "x".repeat(4096);
+    const ROWS: i64 = 25_000;
+    {
+        let conn = Connection::open(&inbox).unwrap();
+        super::schema::migrate_inbox(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO conversations (id, account_id, remote_id, title) VALUES ('c1', ?1, 'r@x', 'Big')",
+            params![account],
+        )
+        .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 0..ROWS {
+            tx.execute(
+                "INSERT INTO messages (id, conversation_id, remote_id, direction, body, timestamp)
+                 VALUES (?1, 'c1', ?2, 'inbound', ?3, ?4)",
+                params![format!("m{i}"), format!("r{i}"), body, Utc::now().to_rfc3339()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let size = std::fs::metadata(&inbox).unwrap().len();
+    let plain_copy = dir.path().join("plain-copy.sqlite");
+    std::fs::copy(&inbox, &plain_copy).unwrap();
+    let started = Instant::now();
+    {
+        let conn = crate::db::open_test_db(&inbox, &super::inbox_db_purpose(account));
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, ROWS);
+    }
+    let migrate = started.elapsed();
+    let started = Instant::now();
+    {
+        let conn = crate::db::open_test_db(&inbox, &super::inbox_db_purpose(account));
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, ROWS);
+    }
+    let reopen = started.elapsed();
+    // The UI's hot path: the newest 50 messages of a chat.
+    let query = "SELECT id, body FROM messages WHERE conversation_id = 'c1' \
+                 ORDER BY unixepoch(timestamp, 'subsec') DESC LIMIT 50";
+    let plain = Connection::open(&plain_copy).unwrap();
+    let sealed = crate::db::open_test_db(&inbox, &super::inbox_db_purpose(account));
+    let (mut plain_times, mut sealed_times) = (Vec::new(), Vec::new());
+    let run = |conn: &Connection, times: &mut Vec<std::time::Duration>| {
+        let started = Instant::now();
+        let rows: Vec<(String, String)> = conn
+            .prepare(query)
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 50);
+        times.push(started.elapsed());
+    };
+    for round in 0..10 {
+        if round % 2 == 0 {
+            run(&plain, &mut plain_times);
+            run(&sealed, &mut sealed_times);
+        } else {
+            run(&sealed, &mut sealed_times);
+            run(&plain, &mut plain_times);
+        }
+    }
+    let mut p = plain_times.clone();
+    let mut s2 = sealed_times.clone();
+    p.sort();
+    s2.sort();
+    println!(
+        "chat open query (50 rows) median of 10: plain {:?}, sealed {:?} (+{:.1}%)",
+        p[p.len() / 2],
+        s2[s2.len() / 2],
+        (s2[s2.len() / 2].as_secs_f64() / p[p.len() / 2].as_secs_f64() - 1.0) * 100.0
+    );
+    let write = |conn: &Connection, base: i64| {
+        let started = Instant::now();
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 0..200 {
+            tx.execute(
+                "INSERT INTO messages (id, conversation_id, remote_id, direction, body, timestamp)
+                 VALUES (?1, 'c1', ?2, 'inbound', ?3, '2026-03-01T00:00:00Z')",
+                params![format!("w{}", base + i), format!("rw{}", base + i), body],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        started.elapsed()
+    };
+    let read = |conn: &Connection, base: i64| {
+        let started = Instant::now();
+        for i in 0..200 {
+            let got: String = conn
+                .query_row(
+                    "SELECT body FROM messages WHERE id = ?1",
+                    params![format!("w{}", base + i)],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(got.len(), body.len());
+        }
+        started.elapsed()
+    };
+    let (mut wp, mut ws, mut rp, mut rs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for round in 0..5 {
+        let base = round * 200;
+        if round % 2 == 0 {
+            wp.push(write(&plain, base));
+            ws.push(write(&sealed, base));
+        } else {
+            ws.push(write(&sealed, base));
+            wp.push(write(&plain, base));
+        }
+        if round % 2 == 0 {
+            rp.push(read(&plain, base));
+            rs.push(read(&sealed, base));
+        } else {
+            rs.push(read(&sealed, base));
+            rp.push(read(&plain, base));
+        }
+    }
+    wp.sort();
+    ws.sort();
+    rp.sort();
+    rs.sort();
+    println!(
+        "on the synthetic DB, 200 inserts + 200 point reads, median of 5: write {:?} -> {:?} (+{:.1}%), read {:?} -> {:?} (+{:.1}%)",
+        wp[2],
+        ws[2],
+        (ws[2].as_secs_f64() / wp[2].as_secs_f64() - 1.0) * 100.0,
+        rp[2],
+        rs[2],
+        (rs[2].as_secs_f64() / rp[2].as_secs_f64() - 1.0) * 100.0
+    );
+    println!(
+        "plaintext {:.1} MB: first open (encrypt + verify) {:?}, later open {:?}",
+        size as f64 / (1024.0 * 1024.0),
+        migrate,
+        reopen
+    );
+}
+
+/// Run with `cargo test --lib --release -- --ignored --nocapture a_sealed_inbox_micro_benchmark`.
+#[test]
+#[ignore]
+fn a_sealed_inbox_micro_benchmark() {
+    use std::time::{Duration, Instant};
+    crate::crypto::use_test_key();
+    const ROWS: usize = 3_000;
+    const ROUNDS: usize = 5;
+
+    fn bench(conn: &Connection, rows: usize, body: &str) -> (Duration, Duration) {
+        let started = Instant::now();
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 0..rows {
+            tx.execute(
+                "INSERT INTO messages (id, conversation_id, remote_id, direction, body, timestamp)
+                 VALUES (?1, 'c1', ?2, 'inbound', ?3, '2026-01-01T00:00:00Z')",
+                params![format!("m{i}"), format!("r{i}"), body],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let write = started.elapsed();
+
+        let started = Instant::now();
+        for i in 0..rows {
+            let text: String = conn
+                .query_row(
+                    "SELECT body FROM messages WHERE id = ?1",
+                    params![format!("m{i}")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(text.len(), body.len());
+        }
+        (write, started.elapsed())
+    }
+
+    fn seeded(conn: &Connection) {
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
+            .unwrap();
+        super::schema::migrate_inbox(conn).unwrap();
+        conn.execute(
+            "INSERT INTO conversations (id, account_id, remote_id, title) VALUES ('c1', 'a', 'r@x', 'Chat')",
+            [],
+        )
+        .unwrap();
+    }
+
+    fn median(mut values: Vec<Duration>) -> Duration {
+        values.sort();
+        values[values.len() / 2]
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let body = "x".repeat(1024);
+    let (mut pw, mut pr, mut sw, mut sr) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for round in 0..ROUNDS {
+        let plain_path = dir.path().join(format!("plain{round}.sqlite"));
+        let plain = Connection::open(&plain_path).unwrap();
+        seeded(&plain);
+        if round % 2 == 0 {
+            let (w, r) = bench(&plain, ROWS, &body);
+
+            pw.push(w);
+            pr.push(r);
+        }
+        let sealed_path = dir.path().join(format!("sealed{round}.sqlite"));
+        let sealed = crate::db::open_test_db(&sealed_path, "sqlcipher:inbox:bench");
+        seeded(&sealed);
+        let (w, r) = bench(&sealed, ROWS, &body);
+        sw.push(w);
+        sr.push(r);
+        if round % 2 == 1 {
+            let (w, r) = bench(&plain, ROWS, &body);
+            pw.push(w);
+            pr.push(r);
+        }
+    }
+    let pct = |a: Duration, b: Duration| (b.as_secs_f64() / a.as_secs_f64() - 1.0) * 100.0;
+    println!(
+        "{ROWS} inserts + {ROWS} point reads, median of {ROUNDS} alternating rounds: write {:?} -> {:?} (+{:.1}%), read {:?} -> {:?} (+{:.1}%)",
+        median(pw.clone()),
+        median(sw.clone()),
+        pct(median(pw.clone()), median(sw.clone())),
+        median(pr.clone()),
+        median(sr.clone()),
+        pct(median(pr.clone()), median(sr.clone()))
+    );
+    println!(
+        "range write plain {:?}..{:?} sealed {:?}..{:?}; read plain {:?}..{:?} sealed {:?}..{:?}",
+        pw.iter().min().unwrap(),
+        pw.iter().max().unwrap(),
+        sw.iter().min().unwrap(),
+        sw.iter().max().unwrap(),
+        pr.iter().min().unwrap(),
+        pr.iter().max().unwrap(),
+        sr.iter().min().unwrap(),
+        sr.iter().max().unwrap()
+    );
+}
+
+/// A single-file database as builds before the split wrote it, plus `extra` SQL.
+fn write_legacy_db(path: &Path, extra: &str) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(
+            "CREATE TABLE accounts (id TEXT PRIMARY KEY, connector_id TEXT NOT NULL, name TEXT NOT NULL,
+                identity TEXT, status TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             CREATE TABLE conversations (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, remote_id TEXT NOT NULL,
+                contact_id TEXT, title TEXT NOT NULL, conversation_type TEXT NOT NULL, unread_count INTEGER NOT NULL,
+                last_message_at TEXT, last_message_preview TEXT, pinned INTEGER NOT NULL, archived INTEGER NOT NULL,
+                muted INTEGER NOT NULL, metadata TEXT NOT NULL DEFAULT '{}', updated_at TEXT);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, remote_id TEXT,
+                sender_id TEXT, sender_name TEXT, direction TEXT NOT NULL, body TEXT NOT NULL,
+                timestamp TEXT NOT NULL, status TEXT NOT NULL, metadata TEXT NOT NULL DEFAULT '{}');
+             INSERT INTO accounts VALUES ('old-1', 'whatsapp', 'Old', '+1555', 'connected', '{}', '2026-01-01', '2026-01-01');
+             INSERT INTO conversations VALUES ('c1', 'old-1', 'r@x', NULL, 'Chat', 'direct', 0, '2026-01-02', 'hi',
+                0, 0, 0, '{}', '2026-01-02');
+             INSERT INTO messages VALUES ('m1', 'c1', 'r1', NULL, 'Sam', 'inbound', 'legacy secret', '2026-01-02', 'delivered', '{}');",
+        )
+        .unwrap();
+    conn.execute_batch(extra).unwrap();
+}
+
+fn is_plaintext_sqlite(path: &Path) -> bool {
+    std::fs::read(path).unwrap()[..15] == *b"SQLite format 3"
+}
+
+#[test]
+fn splitting_the_legacy_single_database_encrypts_the_inboxes_and_removes_the_plaintext_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("database.sqlite");
+    write_legacy_db(&legacy, "");
+    let db = Database::open(dir.path()).unwrap();
+    let account = db.list_accounts().unwrap().remove(0).id;
+    let inbox = dir.path().join("accounts").join(&account).join("inbox.sqlite");
+    let conn = super::cipher::open(&inbox, &super::inbox_db_purpose(&account)).unwrap();
+    let body: String = conn
+        .query_row("SELECT body FROM messages WHERE id = 'm1'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(body, "legacy secret");
+    drop(conn);
+    drop(db);
+    assert!(!legacy.exists(), "the plaintext original is removed");
+    assert!(!dir.path().join("database.sqlite.legacy").exists());
+    assert_ne!(std::fs::read(&inbox).unwrap()[..15], *b"SQLite format 3");
+}
+
+#[test]
+fn a_legacy_database_holding_rows_the_split_does_not_copy_is_kept_sealed() {
+    let cases = [
+        (
+            "an extra table",
+            "CREATE TABLE reminders (id TEXT, body TEXT); INSERT INTO reminders VALUES ('r', 'call mum');",
+        ),
+        (
+            "a chat whose account is gone",
+            "INSERT INTO conversations VALUES ('c2', 'gone', 'g@x', NULL, 'Orphan', 'direct', 0, NULL, NULL, 0, 0, 0, '{}', NULL);",
+        ),
+        (
+            "a message whose chat is gone",
+            "INSERT INTO messages VALUES ('m2', 'nochat', NULL, NULL, 'Sam', 'inbound', 'lost', '2026-01-03', 'delivered', '{}');",
+        ),
+        (
+            "a column the split does not copy",
+            "ALTER TABLE conversations ADD COLUMN notes TEXT; UPDATE conversations SET notes = 'remember this';",
+        ),
+    ];
+    for (name, extra) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        write_legacy_db(&dir.path().join("database.sqlite"), extra);
+        let db = Database::open(dir.path()).unwrap();
+        assert_eq!(db.list_accounts().unwrap().len(), 1, "{name}");
+        drop(db);
+        let kept = dir.path().join("database.sqlite.legacy");
+        assert!(!dir.path().join("database.sqlite").exists(), "{name}");
+        assert!(kept.exists(), "{name}: the original is kept");
+        assert!(!is_plaintext_sqlite(&kept), "{name}: the kept copy is sealed");
+        let conn = super::cipher::open(&kept, "sqlcipher:legacy").unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert!(rows >= 1, "{name}: the sealed copy still reads");
+    }
+}
+
+#[test]
+fn a_plaintext_catalog_left_from_an_older_build_becomes_the_sealed_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = dir.path().join("catalog.sqlite");
+    {
+        let conn = Connection::open(&catalog).unwrap();
+        super::schema::migrate_catalog(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, connector_id, name, status, metadata, created_at, updated_at)
+             VALUES ('cat-1', 'telegram', 'From catalog', 'connected', '{}', '2026-01-01', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+    }
+    let db = Database::open(dir.path()).unwrap();
+    let names: Vec<String> = db.list_accounts().unwrap().into_iter().map(|a| a.name).collect();
+    assert_eq!(names, vec!["From catalog".to_string()]);
+    drop(db);
+    assert!(!catalog.exists());
+    assert!(!is_plaintext_sqlite(&dir.path().join("app.sqlite")));
+}
+
+/// A plaintext catalog whose newest rows live only in its `-wal`, copied (as a crash would leave
+/// it) into `dir` as `catalog.sqlite` plus companions.
+fn stage_catalog_with_wal_only_rows(dir: &Path) {
+    let source = tempfile::tempdir().unwrap();
+    let live = source.path().join("catalog.sqlite");
+    let conn = Connection::open(&live).unwrap();
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    super::schema::migrate_catalog(&conn).unwrap();
+    conn.execute(
+        "INSERT INTO accounts (id, connector_id, name, status, metadata, created_at, updated_at)
+         VALUES ('wal-only', 'telegram', 'Only in the WAL', 'connected', '{}', '2026-01-01', '2026-01-01')",
+        [],
+    )
+    .unwrap();
+    let wal_len = std::fs::metadata(format!("{}-wal", live.display())).unwrap().len();
+    assert!(wal_len > 0, "the account is committed in the log");
+    for suffix in ["", "-wal", "-shm"] {
+        let from = format!("{}{suffix}", live.display());
+        if Path::new(&from).exists() {
+            std::fs::copy(&from, dir.join(format!("catalog.sqlite{suffix}"))).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_catalog_whose_rows_live_only_in_its_wal_moves_whole_to_app_sqlite() {
+    crate::crypto::use_test_key();
+    let dir = tempfile::tempdir().unwrap();
+    stage_catalog_with_wal_only_rows(dir.path());
+
+    let db = Database::open(dir.path()).unwrap();
+    let names: Vec<String> = db.list_accounts().unwrap().into_iter().map(|a| a.name).collect();
+    assert_eq!(names, vec!["Only in the WAL".to_string()]);
+    drop(db);
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        assert!(
+            !dir.path().join(format!("catalog.sqlite{suffix}")).exists(),
+            "catalog.sqlite{suffix} is gone"
+        );
+    }
+}
+
+#[test]
+fn an_interruption_between_the_catalog_rename_and_its_wal_rename_loses_no_rows() {
+    crate::crypto::use_test_key();
+    let dir = tempfile::tempdir().unwrap();
+    stage_catalog_with_wal_only_rows(dir.path());
+    // What an older build left when it stopped after renaming the main file only.
+    std::fs::rename(
+        dir.path().join("catalog.sqlite"),
+        dir.path().join("app.sqlite"),
+    )
+    .unwrap();
+    std::fs::remove_file(dir.path().join("catalog.sqlite-shm")).ok();
+    assert!(dir.path().join("catalog.sqlite-wal").exists());
+    assert!(!dir.path().join("app.sqlite-wal").exists());
+
+    let db = Database::open(dir.path()).unwrap();
+    let names: Vec<String> = db.list_accounts().unwrap().into_iter().map(|a| a.name).collect();
+    assert_eq!(names, vec!["Only in the WAL".to_string()], "the stranded rows are recovered");
+    drop(db);
+    assert!(!dir.path().join("catalog.sqlite-wal").exists());
+    assert!(!is_plaintext_sqlite(&dir.path().join("app.sqlite")));
+}
+
+#[test]
+fn a_plaintext_rollback_journal_does_not_survive_the_encryption() {
+    crate::crypto::use_test_key();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.sqlite");
+    {
+        let conn = Connection::open(&path).unwrap();
+        super::schema::migrate_catalog(&conn).unwrap();
+    }
+    let journal = dir.path().join("app.sqlite-journal");
+    std::fs::write(&journal, b"plaintext pages that must not outlive the migration").unwrap();
+
+    super::cipher::prepare(&path, super::APP_DB_PURPOSE).unwrap();
+    assert!(!journal.exists(), "the stale journal of the plaintext file is removed");
+    assert!(!dir.path().join("app.sqlite.plaintext-bak").exists());
+    assert!(!is_plaintext_sqlite(&path));
+}
+
+#[test]
+fn plaintext_leftovers_next_to_the_sealed_catalog_are_sealed_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(Database::open(dir.path()).unwrap());
+    let catalog = dir.path().join("catalog.sqlite");
+    Connection::open(&catalog)
+        .unwrap()
+        .execute_batch("CREATE TABLE accounts (id TEXT); INSERT INTO accounts VALUES ('old');")
+        .unwrap();
+    let legacy = dir.path().join("database.sqlite.legacy");
+    write_legacy_db(&legacy, "");
+    drop(Database::open(dir.path()).unwrap());
+    for (path, purpose) in [(&catalog, "sqlcipher:app"), (&legacy, "sqlcipher:legacy")] {
+        assert!(path.exists(), "{} is kept", path.display());
+        assert!(!is_plaintext_sqlite(path), "{} is sealed", path.display());
+        let conn = super::cipher::open(path, purpose).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+}
+
+#[test]
+fn migrating_a_plaintext_wal_database_keeps_the_rows_that_only_lived_in_its_wal() {
+    crate::crypto::use_test_key();
+    let dir = tempfile::tempdir().unwrap();
+    let account = "acc-wal";
+    let source = tempfile::tempdir().unwrap();
+    let live = source.path().join("inbox.sqlite");
+    {
+        plaintext_inbox_with_messages(&live, account, 2);
+        let conn = Connection::open(&live).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+            .unwrap();
+        for i in 2..5 {
+            conn.execute(
+                "INSERT INTO messages (id, conversation_id, remote_id, direction, body, timestamp)
+                 VALUES (?1, 'c1', ?2, 'inbound', ?3, ?4)",
+                params![
+                    format!("m{i}"),
+                    format!("r{i}"),
+                    format!("secret body {i}"),
+                    Utc::now().to_rfc3339()
+                ],
+            )
+            .unwrap();
+        }
+        // A crash leaves the WAL (and the rows committed only there) next to the main file.
+        let dest = dir.path().join("accounts").join(account).join("inbox.sqlite");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let from = format!("{}{suffix}", live.display());
+            if std::path::Path::new(&from).exists() {
+                std::fs::copy(&from, format!("{}{suffix}", dest.display())).unwrap();
+            }
+        }
+    }
+
+    let conn = crate::db::open_test_db(
+        &dir.path().join("accounts").join(account).join("inbox.sqlite"),
+        &super::inbox_db_purpose(account),
+    );
+    let count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 5, "the WAL's rows are part of the sealed copy");
+}
+
+#[test]
+fn a_plaintext_catalog_from_the_previous_version_is_encrypted_and_keeps_its_accounts() {
+    crate::crypto::use_test_key();
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app.sqlite");
+    {
+        let conn = Connection::open(&app).unwrap();
+        super::schema::migrate_catalog(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, connector_id, name, status, created_at, updated_at)
+             VALUES ('acct-old', 'whatsapp', 'Old phone', 'connected', '2026-01-01', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(&std::fs::read(&app).unwrap()[..15], b"SQLite format 3");
+
+    let db = Database::open(dir.path()).unwrap();
+    let accounts = db.list_accounts().unwrap();
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].id, "acct-old");
+    drop(db);
+    assert_ne!(
+        std::fs::read(&app).unwrap()[..15],
+        *b"SQLite format 3",
+        "the catalog is sealed once it is opened"
+    );
+    assert!(!dir.path().join("app.sqlite.plaintext-bak").exists());
+}
+
+/// The rows a store still holds when only its main file survives: a crash that loses the `-wal`
+/// beside it. Reading that copy is what proves the rows reached the database file itself.
+fn rows_in_main_file_only(path: &Path, purpose: &str, sql: &str) -> i64 {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("main-only.sqlite");
+    std::fs::copy(path, &copy).unwrap();
+    let conn = super::cipher::open(&copy, purpose).unwrap();
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn the_legacy_source_is_shredded_only_after_its_rows_reach_the_files_that_keep_them() {
+    crate::crypto::use_test_key();
+    let dir = tempfile::tempdir().unwrap();
+    write_legacy_db(&dir.path().join("database.sqlite"), "");
+    // The real open holds the catalog connection for the whole session, so the split is driven
+    // on a catalog that is never closed and never gets a clean-close checkpoint.
+    let catalog =
+        super::Conn::open(&super::app_db_path(dir.path()), false, "sqlcipher:app").unwrap();
+    super::migrate_legacy(dir.path(), &catalog).unwrap();
+    assert!(
+        !dir.path().join("database.sqlite").exists(),
+        "a complete split removes the plaintext original"
+    );
+
+    assert_eq!(
+        rows_in_main_file_only(
+            &dir.path().join("app.sqlite"),
+            "sqlcipher:app",
+            "SELECT COUNT(*) FROM accounts"
+        ),
+        1,
+        "the account row lives in the catalog file itself, not only in its write-ahead log"
+    );
+    assert_eq!(
+        rows_in_main_file_only(
+            &dir.path().join("accounts").join("old-1").join("inbox.sqlite"),
+            "sqlcipher:inbox:old-1",
+            "SELECT COUNT(*) FROM messages"
+        ),
+        1,
+        "the copied message lives in the inbox file itself"
+    );
+}
+
+
+#[test]
+fn a_split_whose_rows_could_not_be_flushed_keeps_the_legacy_file_sealed_aside() {
+    crate::crypto::use_test_key();
+    let dir = tempfile::tempdir().unwrap();
+    write_legacy_db(&dir.path().join("database.sqlite"), "");
+    let catalog =
+        super::Conn::open(&super::app_db_path(dir.path()), false, "sqlcipher:app").unwrap();
+    // The split's checkpoint waits out a busy timeout before it answers; the test does not.
+    catalog.conn.lock().busy_timeout(std::time::Duration::ZERO).unwrap();
+
+    // Hold the catalog's write-ahead log so the split cannot confirm its rows reached the file.
+    let holder = crate::db::open_test_db(&super::app_db_path(dir.path()), "sqlcipher:app");
+    holder.busy_timeout(std::time::Duration::ZERO).unwrap();
+    holder
+        .execute_batch("PRAGMA journal_mode=WAL; BEGIN; SELECT * FROM accounts;")
+        .unwrap();
+    super::migrate_legacy(dir.path(), &catalog).unwrap();
+    holder.execute_batch("COMMIT;").unwrap();
+    drop(holder);
+    // `Database::open` seals the kept copy right after the split gives up on it.
+    super::seal_legacy_copy(dir.path());
+
+    // The plaintext original was not destroyed: it is kept, sealed, beside the data directory.
+    let kept = dir.path().join(super::LEGACY_KEPT);
+    assert!(
+        !dir.path().join("database.sqlite").exists(),
+        "the plaintext name is gone"
+    );
+    assert!(kept.exists(), "the original is kept");
+    assert!(!is_plaintext_sqlite(&kept), "the kept copy is sealed");
+}
+
+#[test]
+fn a_busy_write_ahead_log_is_reported_as_a_failed_checkpoint() {
+    crate::crypto::use_test_key();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.sqlite");
+    let writer = crate::db::open_test_db(&path, "sqlcipher:app");
+    // A FULL checkpoint waits out a busy timeout before it answers; the test does not.
+    writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE accounts (id TEXT);
+             INSERT INTO accounts VALUES ('a');",
+        )
+        .unwrap();
+
+    // A reader that started before the last write holds an older read mark, so a FULL
+    // checkpoint cannot copy that write into the database file and must say so.
+    super::checkpoint(&writer).unwrap();
+    let holder = crate::db::open_test_db(&path, "sqlcipher:app");
+    holder.execute_batch("BEGIN; SELECT * FROM accounts;").unwrap();
+    writer
+        .execute_batch("INSERT INTO accounts VALUES ('b');")
+        .unwrap();
+    let err = super::checkpoint(&writer).unwrap_err();
+    holder.execute_batch("COMMIT;").unwrap();
+    drop(holder);
+
+    assert!(err.to_string().contains("write-ahead log"), "{err}");
+}
+
+#[test]
+fn an_idle_write_ahead_log_checkpoints_cleanly() {
+    crate::crypto::use_test_key();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.sqlite");
+    let conn = crate::db::open_test_db(&path, "sqlcipher:app");
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; CREATE TABLE accounts (id TEXT);
+         INSERT INTO accounts VALUES ('a');",
+    )
+    .unwrap();
+    super::checkpoint(&conn).unwrap();
+}
+
+#[test]
+fn accounts_follow_the_saved_order_and_new_ones_go_last() {
+    let fx = fx();
+    let w = fx.account.clone();
+    let a = fx.db.create_account("whatsapp", "Alpha").unwrap().id;
+    let b = fx.db.create_account("telegram", "Beta").unwrap().id;
+    let c = fx.db.create_account("email", "Gamma").unwrap().id;
+    let ids = |fx: &Fx| fx.db.list_accounts().unwrap().into_iter().map(|x| x.id).collect::<Vec<_>>();
+    assert_eq!(ids(&fx), vec![w.clone(), a.clone(), b.clone(), c.clone()]);
+
+    fx.db.reorder_accounts(&[c.clone(), a.clone(), b.clone(), w.clone()]).unwrap();
+    assert_eq!(ids(&fx), vec![c.clone(), a.clone(), b.clone(), w.clone()]);
+
+    let d = fx.db.create_account("signal", "Aardvark").unwrap().id;
+    assert_eq!(ids(&fx), vec![c, a, b, w, d]);
+}
+
+#[test]
+fn mail_folders_and_unread_are_scoped_to_the_mailbox() {
+    let fx = fx();
+    let a = fx.db.create_account("email", "A").unwrap().id;
+    let b = fx.db.create_account("email", "B").unwrap().id;
+    let chat = "mail:root@example.org";
+    for account in [&a,&b] {
+        fx.db.ensure_conversation(account, chat, "Subject", ConversationType::Direct).unwrap();
+    }
+    let folders = json!(["Inbox", "Work"]);
+    let conv = fx.db.apply_mail_state(&a, chat, &folders, 2).unwrap().unwrap();
+    assert_eq!(conv.unread_count, 2);
+    assert_eq!(conv.metadata["mail_folders"], folders);
+    assert!(fx.db.apply_mail_state(&a, chat, &folders, 2).unwrap().is_none());
+    let other = fx.db.apply_mail_state(&b, chat, &json!(["Archive"]), 0).unwrap().unwrap();
+    assert_ne!(conv.id, other.id);
+    assert_eq!(fx.db.get_conversation(&conv.id).unwrap().unread_count, 2);
+    assert_eq!(fx.db.apply_mail_state(&a, chat, &folders, 0).unwrap().unwrap().unread_count, 0);
+}
+
+#[test]
+fn an_email_folder_lists_and_counts_only_threads_carrying_its_id() {
+    let fx = fx();
+    let acct = fx.db.create_account("email", "Mail").unwrap().id;
+    let mail = [
+        ("mail:1", "Ann", json!(["INBOX", "Label_work"])),
+        ("mail:2", "Ben", json!(["Label_work"])),
+        ("mail:3", "Cy", json!(["__archive__"])),
+    ];
+    for (remote, title, folders) in &mail {
+        fx.db.ensure_conversation(&acct, remote, title, ConversationType::Direct).unwrap();
+        fx.db.apply_mail_state(&acct, remote, folders, 0).unwrap();
+    }
+    let titles = |folder: Option<&str>| -> Vec<String> {
+        let mut t: Vec<String> = fx
+            .db
+            .list_conversations_in(Some(&acct), None, None, folder, false, 0, 50, &[])
+            .unwrap()
+            .into_iter()
+            .map(|c| c.title)
+            .collect();
+        t.sort();
+        t
+    };
+    assert_eq!(titles(None), ["Ann", "Ben", "Cy"]);
+    assert_eq!(titles(Some("INBOX")), ["Ann"]);
+    assert_eq!(titles(Some("Label_work")), ["Ann", "Ben"]);
+    assert_eq!(titles(Some("__archive__")), ["Cy"]);
+    assert!(titles(Some("Label_missing")).is_empty());
+    let count = |folder: Option<&str>| {
+        fx.db.count_conversations_in(Some(&acct), None, None, folder, false, &[]).unwrap()
+    };
+    assert_eq!(count(Some("Label_work")), 2);
+    assert_eq!(count(Some("INBOX")), 1);
+    assert_eq!(count(None), 3);
+}
+
+#[test]
+fn an_email_attachment_row_is_found_by_parent_and_index() {
+    let fx = fx();
+    let account = fx.db.create_account("email", "Mail").unwrap().id;
+    let now = Utc::now();
+    let conv = fx
+        .db
+        .ensure_conversation(&account, "mail:thread", "Subject", ConversationType::Direct)
+        .unwrap();
+    for (id, index) in [("a1", 0), ("a2", 1)] {
+        fx.db
+            .insert_message(&Message {
+                id: format!("row-{id}"),
+                conversation_id: conv.id.clone(),
+                remote_id: Some(format!("parent:file:{id}")),
+                sender_id: None,
+                sender_name: None,
+                direction: MessageDirection::Inbound,
+                body: "file".into(),
+                timestamp: now,
+                status: MessageStatus::Delivered,
+                metadata: json!({
+                    "email_attachment_of": "parent",
+                    "email_attachment_index": index,
+                    "filename": format!("{id}.pdf")
+                }),
+                starred: false,
+                pinned: false,
+                reactions: Vec::new(),
+                reply: None,
+            })
+            .unwrap();
+    }
+    let found = fx
+        .db
+        .email_attachment_row(&conv.id, "parent", 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.id, "row-a2");
+    assert!(fx.db.email_attachment_row(&conv.id, "parent", 9).unwrap().is_none());
+}
+
+#[test]
+fn email_rows_gain_html_in_place_and_owner_events_retitle_the_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let account = db.create_account("email", "Mail").unwrap().id;
+    let remote = "mail:thread-1";
+    let now = Utc::now();
+
+    let out = db
+        .apply_conversation_event(
+            &account,
+            &ConversationEvent {
+                remote_id: remote.into(),
+                legacy_title: Some("Quarterly update — alice@example.org".into()),
+                conversation_type: Some(ConversationType::Direct),
+                retitle: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let conversation_id = out.conversation.unwrap().id;
+
+    // The old connector stored subject + plain text; the new one sends structured mail metadata.
+    let mut legacy = msg("m1@example.org", "Quarterly update\n\nHello team", now, false);
+    legacy.conversation_id = conversation_id.clone();
+    legacy.metadata = json!({ "id": "m1@example.org", "text": "Hello team" });
+    db.ingest_message(&account, remote, &[], false, legacy, "Quarterly update\n\nHello team", "Alice")
+        .unwrap();
+
+    let mut rich = msg("m1@example.org", "Hello team", now, false);
+    rich.conversation_id = conversation_id.clone();
+    rich.sender_id = Some("alice@example.org".into());
+    rich.sender_name = Some("Alice".into());
+    rich.metadata = json!({
+        "id": "m1@example.org",
+        "text": "Hello team",
+        "email": true,
+        "email_subject": "Quarterly update",
+        "email_from": [{ "name": "Alice", "email": "alice@example.org" }],
+        "email_html": "<p>Hello <b>team</b></p><img src=\"data:image/png;base64,AA==\">"
+    });
+    let outcome = db
+        .ingest_message(&account, remote, &[], false, rich, "Hello team", "Alice")
+        .unwrap();
+    assert_eq!(outcome.kind, IngestKind::Adopted);
+    let page = db
+        .message_page(&conversation_id, &MessageAnchor::Newest, 10)
+        .unwrap();
+    assert_eq!(page.messages.len(), 1);
+    let stored = &page.messages[0];
+    assert_eq!(stored.body, "Hello team");
+    assert_eq!(stored.sender_name.as_deref(), Some("Alice"));
+    assert!(stored.metadata["email_html"]
+        .as_str()
+        .unwrap()
+        .contains("<b>team</b>"));
+
+    // An owner title update replaces the old sender/title format.
+    let out = db
+        .apply_conversation_event(
+            &account,
+            &ConversationEvent {
+                remote_id: remote.into(),
+                legacy_title: Some("Re: Quarterly update".into()),
+                retitle: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(out.changed);
+    assert_eq!(
+        db.get_conversation(&conversation_id).unwrap().title,
+        "Re: Quarterly update"
+    );
+    let _ = now;
+}
+
+#[test]
+fn email_contacts_prefer_saved_contacts_and_recent_mail_without_own_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let account = db.create_account("email", "Mail").unwrap().id;
+    db.update_account_identity(&account, "me@example.org").unwrap();
+    db.upsert_contact(&account, "saved@example.org", "Saved Person")
+        .unwrap();
+    let conv = db
+        .ensure_conversation(&account, "mail:thread", "Subject", ConversationType::Direct)
+        .unwrap();
+    let mut m = msg("m1@example.org", "Hello", Utc::now(), false);
+    m.conversation_id = conv.id.clone();
+    m.metadata = json!({
+        "id": "m1@example.org",
+        "text": "Hello",
+        "email": true,
+        "email_subject": "Subject",
+        "email_from": [{ "name": "Recent Sender", "email": "recent@example.org" }],
+        "email_to": [
+            { "name": "Me", "email": "me@example.org" },
+            { "name": "Saved Person", "email": "saved@example.org" }
+        ],
+        "email_cc": [{ "name": "Cee", "email": "cc@example.org" }]
+    });
+    db.insert_message(&m).unwrap();
+
+    let all = db.email_contacts(&account, "", 10).unwrap();
+    assert_eq!(all[0].email, "saved@example.org");
+    assert!(all
+        .iter()
+        .any(|c| c.email == "recent@example.org" && c.name == "Recent Sender"));
+    assert!(all
+        .iter()
+        .any(|c| c.email == "cc@example.org" && c.name == "Cee"));
+    assert!(!all.iter().any(|c| c.email == "me@example.org"));
+    let recent = db.email_contacts(&account, "recent", 10).unwrap();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].email, "recent@example.org");
+    let saved = db.email_contacts(&account, "saved", 10).unwrap();
+    assert_eq!(saved[0].email, "saved@example.org");
+}
+
+#[test]
+fn email_conversation_metadata_uses_latest_mail_and_empty_compose_discards() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let account = db.create_account("email", "Mail").unwrap().id;
+    let conv = db
+        .ensure_conversation(&account, "mail:thread", "Old title", ConversationType::Direct)
+        .unwrap();
+    let now = Utc::now();
+    let mut m = msg("m1@example.org", "Hello", now, false);
+    m.conversation_id = conv.id.clone();
+    m.metadata = json!({
+        "id": "m1@example.org",
+        "text": "Hello",
+        "email": true,
+        "email_subject": "Latest subject",
+        "email_from": [{ "name": "Alice", "email": "alice@example.org" }],
+        "email_to": [{ "name": "Me", "email": "me@example.org" }]
+    });
+    db.insert_message(&m).unwrap();
+    db.refresh_conversation_previews(&account).unwrap();
+    let stored = db.get_conversation(&conv.id).unwrap();
+    assert_eq!(stored.metadata["email_last_from"][0]["email"], "alice@example.org");
+    assert_eq!(stored.metadata["email_last_to"][0]["email"], "me@example.org");
+    assert_eq!(stored.metadata["email_last_subject"], "Latest subject");
+
+    let compose = db
+        .ensure_conversation(&account, "compose:temp:", "New email", ConversationType::Direct)
+        .unwrap();
+    assert!(db
+        .delete_empty_compose_conversation(&account, &compose.id)
+        .unwrap());
+    assert!(db.get_conversation(&compose.id).is_err());
+
+    let used = db
+        .ensure_conversation(
+            &account,
+            "compose:used:friend@example.org",
+            "New email",
+            ConversationType::Direct,
+        )
+        .unwrap();
+    let mut sent = msg("sent", "Hi", now, true);
+    sent.conversation_id = used.id.clone();
+    sent.metadata = json!({ "id": "sent", "text": "Hi", "email": true });
+    db.insert_message(&sent).unwrap();
+    assert!(!db
+        .delete_empty_compose_conversation(&account, &used.id)
+        .unwrap());
+    assert!(db.get_conversation(&used.id).is_ok());
+    assert!(!db
+        .delete_empty_compose_conversation(&account, &conv.id)
+        .unwrap());
+}
+
+#[test]
+fn all_chats_defaults_email_accounts_to_inbox_only() {
+    let fx = fx();
+    fx.db
+        .ensure_conversation(&fx.account, WA_PHONE, "Chat", ConversationType::Direct)
+        .unwrap();
+    let work = fx.db.create_account("email", "Work").unwrap().id;
+    let home = fx.db.create_account("email", "Home").unwrap().id;
+    fx.db
+        .merge_account_metadata(
+            &work,
+            &json!({
+                "mail_provider": "gmail",
+                "mail_folders": [
+                    { "id": "INBOX", "name": "Inbox", "role": "inbox" },
+                    { "id": "Label_work", "name": "Work", "role": "label" },
+                    { "id": "SENT", "name": "Sent", "role": "sent" }
+                ]
+            }),
+        )
+        .unwrap();
+    fx.db
+        .merge_account_metadata(
+            &home,
+            &json!({
+                "mail_provider": "graph",
+                "mail_folders": [
+                    { "id": "g-inbox", "name": "Inbox", "role": "inbox" },
+                    { "id": "g-archive", "name": "Archive", "role": "archive" }
+                ]
+            }),
+        )
+        .unwrap();
+    for (account, remote, folders) in [
+        (&work, "mail:inbox", json!(["INBOX", "Label_work"])),
+        (&work, "mail:label", json!(["Label_work"])),
+        (&work, "mail:sent", json!(["SENT", "__all__"])),
+        (&home, "mail:home", json!(["g-inbox", "__all__"])),
+        (&home, "mail:arch", json!(["g-archive", "__all__"])),
+    ] {
+        fx.db
+            .ensure_conversation(account, remote, remote, ConversationType::Direct)
+            .unwrap();
+        fx.db.apply_mail_state(account, remote, &folders, 0).unwrap();
+    }
+    fx.db
+        .ensure_conversation(&work, "compose:draft:", "New email", ConversationType::Direct)
+        .unwrap();
+
+    let titles = |account: Option<&str>, folder: Option<&str>| -> Vec<String> {
+        let mut rows: Vec<String> = fx
+            .db
+            .list_conversations_in(account, None, None, folder, false, 0, 50, &[])
+            .unwrap()
+            .into_iter()
+            .map(|c| c.title)
+            .collect();
+        rows.sort();
+        rows
+    };
+    // All Chats keeps chat networks and Inbox mail only, plus a local compose draft.
+    assert_eq!(
+        titles(None, None),
+        ["Chat", "New email", "mail:home", "mail:inbox"]
+    );
+    assert_eq!(
+        fx.db
+            .count_conversations_in(None, None, None, None, false, &[])
+            .unwrap(),
+        4
+    );
+    // Opening a mail account on All mail (folder None) keeps every folder.
+    assert_eq!(
+        titles(Some(&work), None),
+        ["New email", "mail:inbox", "mail:label", "mail:sent"]
+    );
+    // Opening a mail account on Inbox narrows to Inbox plus the local compose draft.
+    assert_eq!(titles(Some(&work), Some("INBOX")), ["New email", "mail:inbox"]);
+    assert_eq!(
+        fx.db
+            .count_conversations_in(Some(&work), None, None, Some("INBOX"), false, &[])
+            .unwrap(),
+        2
+    );
+}
+
+/// An email row as the connector reports it.
+fn mail(id: &str, from: &str, subject: &str, body: &str, ts: DateTime<Utc>) -> Message {
+    let mut m = msg(id, body, ts, false);
+    m.sender_id = Some(from.into());
+    m.metadata = json!({ "id": id, "text": body, "email": true, "email_subject": subject });
+    m
+}
+
+#[test]
+fn a_second_mail_with_a_stored_id_never_replaces_the_first() {
+    let fx = fx();
+    let original = mail("a@x", "bob@example.org", "Plan", "original", at(&fx, 0));
+    ingest(&fx, "mail:t", &[], false, original);
+    let stored = || newest(&fx.db, &conv(&fx, "mail:t").id, 10).unwrap();
+
+    let other_sender = mail("a@x", "eve@example.org", "Plan", "forged", at(&fx, 0));
+    let other_subject = mail("a@x", "bob@example.org", "Pay now", "forged", at(&fx, 0));
+    let much_later = mail("a@x", "bob@example.org", "Plan", "forged", at(&fx, 3 * 86_400));
+    let mut ours = mail("a@x", "bob@example.org", "Plan", "forged", at(&fx, 0));
+    ours.direction = MessageDirection::Outbound;
+    for mut forged in [other_sender, other_subject, much_later, ours] {
+        forged.metadata["email_html"] = json!("<p>forged</p>");
+        ingest(&fx, "mail:t", &[], false, forged);
+        let rows = stored();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].body, "original");
+        assert!(rows[0].metadata.get("email_html").is_none());
+    }
+
+    let mut richer = mail("a@x", "Bob@Example.org", "Plan", "original", at(&fx, 0));
+    richer.metadata["email_html"] = json!("<p>original</p>");
+    ingest(&fx, "mail:t", &[], false, richer);
+    assert_eq!(stored()[0].metadata["email_html"], "<p>original</p>");
+}
+
+#[test]
+fn our_own_sent_copy_may_come_back_rewritten_and_later() {
+    let fx = fx();
+    let mut sent = mail("s@x", "me@example.org", "", "hi", at(&fx, 0));
+    sent.direction = MessageDirection::Outbound;
+    ingest(&fx, "mail:t", &[], false, sent);
+    let mut echo = mail("s@x", "me@example.org", "(no subject)", "hi", at(&fx, 3 * 86_400));
+    echo.direction = MessageDirection::Outbound;
+    echo.metadata["email_html"] = json!("<div>hi</div>");
+    ingest(&fx, "mail:t", &[], false, echo);
+    let rows = newest(&fx.db, &conv(&fx, "mail:t").id, 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].metadata["email_html"], "<div>hi</div>");
+}
+
+#[test]
+fn sends_left_pending_by_an_earlier_run_become_uncertain() {
+    let fx = fx();
+    let account = fx.db.create_account("email", "Mail").unwrap().id;
+    let chat = fx
+        .db
+        .ensure_conversation(&account, "mail:t", "Plan", ConversationType::Direct)
+        .unwrap();
+    let pending = |ts| {
+        let mut m = msg("unused", "hi", ts, true);
+        m.conversation_id = chat.id.clone();
+        m.remote_id = None;
+        m.status = MessageStatus::Pending;
+        m.metadata = json!({ "email": true });
+        fx.db.insert_message(&m).unwrap();
+        m.id
+    };
+    let old = pending(at(&fx, -60));
+    let live = pending(at(&fx, 60));
+    assert_eq!(fx.db.settle_interrupted_email_sends(&account, fx.t0).unwrap(), 1);
+    let old = fx.db.get_message(&chat.id, &old).unwrap();
+    assert_eq!(old.status, MessageStatus::Failed);
+    assert_eq!(old.metadata["email_send_uncertain"], true);
+    let live = fx.db.get_message(&chat.id, &live).unwrap();
+    assert_eq!(live.status, MessageStatus::Pending);
+}
+
+#[test]
+fn only_new_email_accounts_get_a_sync_window() {
+    let fx = fx();
+    let account = fx.db.create_account("email", "Mail").unwrap();
+    assert_eq!(account.metadata["mail_sync_months"], 12);
+    let other = fx.db.get_account(&fx.account).unwrap();
+    assert!(other.metadata.get("mail_sync_months").is_none());
+}
+
+#[test]
+fn mail_stored_before_the_recipient_index_is_indexed_once() {
+    let fx = fx();
+    let account = fx.db.create_account("email", "Mail").unwrap().id;
+    let chat = fx
+        .db
+        .ensure_conversation(&account, "mail:t", "Plan", ConversationType::Direct)
+        .unwrap();
+    let add = |id: String| {
+        let mut m = msg(&id, "hi", fx.t0, false);
+        m.conversation_id = chat.id.clone();
+        m.metadata = json!({ "email": true, "email_from": [{ "name": "Old", "email": "old@x.org" }] });
+        fx.db.insert_message(&m).unwrap();
+    };
+    for i in 0..450 {
+        add(format!("m{i}"));
+    }
+    // As a database from before the index: no entries and no progress marker.
+    {
+        let inbox = fx.db.inbox(&account).unwrap();
+        let conn = inbox.conn.lock();
+        conn.execute_batch(
+            "DELETE FROM email_contacts;
+             UPDATE inbox_meta SET value = '0:450' WHERE key = 'email_contacts_v1';",
+        )
+        .unwrap();
+    }
+    add("new".into());
+    fx.db.backfill_email_contacts(&account).unwrap();
+    fx.db.backfill_email_contacts(&account).unwrap();
+    let uses: i64 = fx
+        .db
+        .inbox(&account)
+        .unwrap()
+        .conn
+        .lock()
+        .query_row("SELECT uses FROM email_contacts WHERE address = 'old@x.org'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(uses, 451);
 }

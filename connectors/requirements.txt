@@ -1,6 +1,10 @@
 # Isolated sidecar Python dependencies. Install into a venv, not the system Python, if you can.
-# Telegram (TDLib) and Email (imap/smtp) use the standard library + a local tdjson library.
+# Telegram (TDLib) uses the standard library + a local tdjson library.
 # Signal uses the signal-cli binary, not a Python package.
+# Telegram calls load ntgcalls, pinned to an exact version in scripts/publish-components.sh and
+# published as its own pack, because the wheel is compiled per CPython version and platform and
+# PyPI has none for macOS Intel. It is deliberately not listed here: requiring it would break
+# `pip install -r` on platforms without a wheel, and Telegram works without calls.
 
-fbchat>=2.0.0a5,<2.1
+fbchat>=1.9.7,<2
 instagrapi>=3.2.25

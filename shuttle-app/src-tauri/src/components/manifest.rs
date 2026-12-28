@@ -13,6 +13,10 @@ pub struct ManifestArtifact {
     /// the installer falls back to `Manifest::shuttle_version`.
     #[serde(default)]
     pub version: Option<String>,
+    /// SHA-256 of the installed file inside the archive, so an unchanged component is not
+    /// downloaded again when a release repacks it. Older manifests leave it out.
+    #[serde(default)]
+    pub payload_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

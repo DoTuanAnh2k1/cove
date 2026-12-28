@@ -39,6 +39,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: dtolnay/rust-toolchain@stable
+
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -46,7 +48,7 @@ jobs:
       # GOWA is built from the pinned commit with Shuttle's patches (connectors/gowa/build.sh).
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.26.0'
+          go-version: '1.27.x'
 
       - name: Resolve version
         id: version

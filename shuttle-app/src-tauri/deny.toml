@@ -10,6 +10,12 @@ ignore = [
     # local file the user encrypts and decrypts; there is no remote timing oracle. Revisit on the next `age` release.
     { id = "RUSTSEC-2026-0387", reason = "age -> p256 -> crypto-bigint 0.5; no remote oracle, no patched path yet" },
     { id = "RUSTSEC-2026-0543", reason = "chrono is flagged unmaintained, not vulnerable; used across the codebase and Tauri, no drop-in replacement planned for 0.6.0" },
+    # Only the nightly-only AVX-512 backend is wrong, and `age` uses x-only multiplication, which the
+    # advisory lists as unaffected. Release builds use stable Rust. Revisit when `age` moves to dalek 5.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is not compiled on stable; x25519 is unaffected; no patched 4.x" },
+    # zbus 5 stops reading after a message with an unknown header field. Session bus only, so the
+    # sender already runs as the same user. notify-rust and the Tauri plugins still require zbus 5.
+    { id = "RUSTSEC-2026-0724", reason = "session bus only; notify-rust and Tauri plugins pin zbus 5, no patched 5.x" },
 ]
 
 [licenses]
@@ -18,6 +24,9 @@ allow = [
     "MIT", "MIT-0", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-1-Clause", "BSD-2-Clause", "BSD-3-Clause",
     "ISC", "0BSD", "Zlib", "Unlicense", "CC0-1.0", "BSL-1.0", "Unicode-3.0", "CDLA-Permissive-2.0",
     "bzip2-1.0.6", "MPL-2.0", "AGPL-3.0-or-later",
+    # sqlcipher-src (build-time C sources for bundled SQLCipher) names the SQLite blessing
+    # (public-domain equivalent) and the WTFPL. Both are permissive and relicensable.
+    "blessing", "WTFPL",
 ]
 
 [bans]

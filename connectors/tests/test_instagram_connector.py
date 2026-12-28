@@ -14,6 +14,8 @@ spec = importlib.util.spec_from_file_location("instagram_connector", ROOT / "ins
 ig = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ig)
 
+import shuttle_ipc  # noqa: E402
+
 CDN = "https://scontent.cdninstagram.com/v/file"
 
 
@@ -329,6 +331,49 @@ class SessionTest(unittest.TestCase):
 
     def test_one_blocked_request_keeps_the_account(self):
         self.assertEqual(self.check(lambda: NS()), (False, []))
+
+
+class RevokeTests(unittest.TestCase):
+    """Instagram answers a logout; replay cannot be verified, and the reply must say so."""
+
+    def revoke(self, client) -> dict:
+        out: list[dict] = []
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            "os.environ", {"SHUTTLE_DATA_DIR": tmp}
+        ), mock.patch.object(shuttle_ipc, "send", side_effect=out.append):
+            session = ig.InstagramSession("acc", {})
+            session.client = client
+            session.revoke()
+        replies = [m for m in out if m.get("type") == "session_revoked"]
+        self.assertEqual(len(replies), 1, out)
+        return replies[0]
+
+    def test_an_accepted_logout_is_reported_as_requested_with_a_hint(self):
+        client = NS(logout=lambda: True)
+        reply = self.revoke(client)
+        self.assertEqual((reply["status"], reply["account_id"]), ("requested", "acc"))
+        self.assertIn("Meta Accounts Center", reply["message"])
+
+    def test_a_refused_logout_is_reported_honestly(self):
+        reply = self.revoke(NS(logout=lambda: False))
+        self.assertEqual(reply["status"], "failed")
+        self.assertIn("Meta Accounts Center", reply["message"])
+
+    def test_a_failing_call_is_reported_as_failed(self):
+        def boom():
+            raise RuntimeError("429 Too Many Requests")
+
+        reply = self.revoke(NS(logout=boom))
+        self.assertEqual(reply["status"], "failed")
+        self.assertIn("429", reply["message"])
+
+    def test_a_client_without_logout_never_claims_a_revoke(self):
+        reply = self.revoke(NS())
+        self.assertEqual(reply["status"], "failed")
+
+    def test_a_session_that_never_logged_in_cannot_revoke(self):
+        reply = self.revoke(None)
+        self.assertEqual(reply["status"], "failed")
 
 
 if __name__ == "__main__":

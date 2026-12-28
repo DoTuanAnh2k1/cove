@@ -121,6 +121,8 @@ pub fn migrate_catalog(conn: &Connection) -> rusqlite::Result<()> {
     add_column(conn, "accounts", "sleep_check_minutes INTEGER")?;
     // JSON `{"images":bool,"videos":bool,"files":bool}`; a missing key = built-in default.
     add_column(conn, "accounts", "auto_download TEXT")?;
+    // Position in the sidebar and Settings > Accounts; lower comes first, ties fall back to name.
+    add_column(conn, "accounts", "sort_order INTEGER NOT NULL DEFAULT 0")?;
     add_column(
         conn,
         "scheduled_messages",
@@ -221,9 +223,14 @@ pub fn migrate_inbox(conn: &Connection) -> rusqlite::Result<()> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, timestamp);
+        CREATE INDEX IF NOT EXISTS idx_messages_client_id ON messages(
+            CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.client_message_id') END
+        ) WHERE CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.client_message_id') END IS NOT NULL;
         -- The chat rules order and compare by unixepoch(timestamp, 'subsec'). Without this index
         -- every such lookup sorted the whole chat (128 ms at 200k messages, 0.02 ms with it).
         CREATE INDEX IF NOT EXISTS idx_messages_conv_epoch ON messages(conversation_id, unixepoch(timestamp, 'subsec') DESC, id);
+        -- Inbox search reads messages newest first across all chats and stops early.
+        CREATE INDEX IF NOT EXISTS idx_messages_epoch ON messages(unixepoch(timestamp, 'subsec') DESC, id DESC);
         CREATE INDEX IF NOT EXISTS idx_conversations_account ON conversations(account_id, last_message_at DESC);
         CREATE INDEX IF NOT EXISTS idx_conversations_unread ON conversations(unread_count) WHERE unread_count > 0;
         -- Looking a chat up by an alias parses the metadata of every row it has to consider.
@@ -283,7 +290,104 @@ pub fn migrate_inbox(conn: &Connection) -> rusqlite::Result<()> {
     super::chat::repair_placeholder_bodies(conn)?;
     migrate_read_markers(conn)?;
     migrate_preview_source(conn)?;
+    migrate_inline_media(conn)?;
+    migrate_email_contacts(conn)?;
     Ok(())
+}
+
+/// Adds the addresses one mail header names to `email_contacts`. `from` supplies the rows,
+/// `meta` and `at` the mail's metadata and time.
+pub(super) fn email_contact_upsert(from: &str, meta: &str, at: &str, header: &str) -> String {
+    format!(
+        "INSERT INTO email_contacts (address, name, uses, last_used)
+         SELECT address, name, 1, at FROM (
+             SELECT lower(trim(CASE item.type
+                        WHEN 'object' THEN COALESCE(json_extract(item.value, '$.email'), '')
+                        WHEN 'text' THEN item.value ELSE '' END)) AS address,
+                    trim(CASE item.type
+                        WHEN 'object' THEN COALESCE(json_extract(item.value, '$.name'), '')
+                        ELSE '' END) AS name,
+                    COALESCE(unixepoch({at}), 0) AS at
+             FROM {from}json_each({meta}, '$.{header}') AS item)
+         WHERE address LIKE '%_@_%' AND address NOT GLOB '*[ ,;<>]*'
+           AND instr(address, char(9)) = 0 AND instr(address, char(10)) = 0
+           AND instr(address, char(13)) = 0
+         ON CONFLICT(address) DO UPDATE SET
+             uses = uses + 1,
+             name = CASE WHEN excluded.name <> '' AND (name = '' OR excluded.last_used >= last_used)
+                         THEN excluded.name ELSE name END,
+             last_used = max(last_used, excluded.last_used)"
+    )
+}
+
+pub(super) const EMAIL_HEADERS: [&str; 3] = ["email_from", "email_to", "email_cc"];
+
+/// Recipient suggestions are kept as mail is stored, so asking for them never reads the mail.
+/// Mail stored before the table existed is added later, up to the row recorded here.
+fn migrate_email_contacts(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let upserts: String = EMAIL_HEADERS
+        .iter()
+        .map(|header| email_contact_upsert("", "NEW.metadata", "NEW.timestamp", header) + ";")
+        .collect();
+    tx.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS email_contacts (
+            address TEXT PRIMARY KEY,
+            name TEXT NOT NULL DEFAULT '',
+            uses INTEGER NOT NULL DEFAULT 0,
+            last_used INTEGER NOT NULL DEFAULT 0
+        ) WITHOUT ROWID;
+        CREATE TRIGGER IF NOT EXISTS email_contacts_insert AFTER INSERT ON messages
+        WHEN json_valid(NEW.metadata) AND json_extract(NEW.metadata, '$.email') = 1
+        BEGIN {upserts} END;"
+    ))?;
+    tx.execute(
+        "INSERT OR IGNORE INTO inbox_meta (key, value)
+         SELECT 'email_contacts_v1', '0:' || COALESCE(max(rowid), 0) FROM messages",
+        [],
+    )?;
+    tx.commit()
+}
+
+/// Keep attachment payloads in the encrypted inbox without reading them on message queries.
+fn migrate_inline_media(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS message_inline_media (
+            message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+            data TEXT NOT NULL
+        ) WITHOUT ROWID;
+        CREATE TRIGGER IF NOT EXISTS message_inline_media_insert AFTER INSERT ON messages
+        WHEN json_type(NEW.metadata, '$.media_data') = 'text'
+        BEGIN
+            UPDATE messages SET metadata = NEW.metadata WHERE id = NEW.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS message_inline_media_extract AFTER UPDATE OF metadata ON messages
+        WHEN json_type(NEW.metadata, '$.media_data') = 'text'
+        BEGIN
+            INSERT OR IGNORE INTO message_inline_media (message_id, data)
+                VALUES (NEW.id, json_extract(NEW.metadata, '$.media_data'));
+            UPDATE messages
+                SET metadata = json_set(json_remove(NEW.metadata, '$.media_data'), '$.media_inline', json('true'))
+                WHERE id = NEW.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS message_inline_media_revoke AFTER UPDATE OF metadata ON messages
+        WHEN json_extract(NEW.metadata, '$.revoked_at') IS NOT NULL
+        BEGIN
+            DELETE FROM message_inline_media WHERE message_id = NEW.id;
+        END;",
+    )?;
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO inbox_meta (key, value) VALUES ('inline_media_v1', '1')",
+        [],
+    )?;
+    if inserted != 0 {
+        tx.execute(
+            "UPDATE messages SET metadata = metadata WHERE json_type(metadata, '$.media_data') = 'text'",
+            [],
+        )?;
+    }
+    tx.commit()
 }
 
 /// Upgrade: fill the preview's direction and author for chats stored before those columns

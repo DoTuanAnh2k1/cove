@@ -10,7 +10,9 @@ Product landing page and contributor setup live in the [root README](../README.m
 | [platforms.md](platforms.md) | Windows / Linux / macOS, amd64 + arm64, packaging and CI |
 | [licensing.md](licensing.md) | AGPL-3.0 and commercial licensing intent, third-party connector licenses |
 | [roadmap.md](roadmap.md) | Landed tracks, Ferdium resource bar, daily-driver QoL |
+| [email.md](email.md) | Email providers, sign-in, sync and sidecar distribution |
 | [calendar.md](calendar.md) | The calendar as built: Google sign-in setup, sync, chat layer |
+| [google-cloud.md](google-cloud.md) | Google Cloud APIs, scopes and keys: Calendar now; Meet, Keep and Maps planned |
 | [calendar-plan.md](calendar-plan.md) | Plan: unified Google, Microsoft, CalDAV and ICS calendar linked to chat reminders |
 | [telemetry-events.md](telemetry-events.md) | Live telemetry contract, privacy rules, env vars |
 | [telemetry-implementation-plan.md](telemetry-implementation-plan.md) | Original telemetry design (implemented; use the events doc day-to-day) |

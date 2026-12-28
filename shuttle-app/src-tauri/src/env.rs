@@ -78,6 +78,10 @@ pub fn google_oauth_client() -> Option<(String, Option<String>)> {
     Some((id, secret))
 }
 
+pub fn microsoft_mail_client() -> Option<String> {
+    runtime_or_embedded("SHUTTLE_MICROSOFT_CLIENT_ID", option_env!("SHUTTLE_MICROSOFT_CLIENT_ID"))
+}
+
 pub fn posthog_host() -> String {
     runtime_or_embedded("POSTHOG_HOST", option_env!("SHUTTLE_POSTHOG_HOST"))
         .unwrap_or_else(|| "https://eu.i.posthog.com".into())

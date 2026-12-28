@@ -43,6 +43,8 @@ Architecture: [overview.md](overview.md). History: [CHANGELOG.md](../CHANGELOG.m
 | 13. Resource budget | Beat Ferdium by 50–70% RSS on a comparable multi-account idle load | partial (sleep + shared sidecars + `scripts/rss-sample.sh`; Shuttle numbers not yet measured) |
 | 14. Daily-driver chrome | Tray, quick switch, shortcuts, account sleep, search polish | partial (must-haves landed; FTS polish and later QoL remain) |
 | 15. Headless core + remote clients | Shuttle Core on a PC/VM/VPS; Android and other clients connect over tailcat with device keys and a user passphrase | planned (plan only, nothing built) |
+| 16. Lightweight office suite | Open, and lightly edit, documents, spreadsheets and presentations inside Shuttle without bundling an office suite | planned (plan only) |
+| 17. Google services | Meet, Keep and Maps beside the Calendar already shipped; see [google-cloud.md](google-cloud.md) | planned (Calendar done) |
 
 ---
 
@@ -303,16 +305,16 @@ Ship one network at a time with a capability matrix (text, media, receipts, grou
 
 ## 10 — Calls (audio, then video)
 
-**Honest stub.** Protocol commands exist; the UI does not advertise `calls:audio` or show a fake in-call mixer. Real audio waits on a backend that can actually capture/play media.
+**Telegram is the first network with real calls, and it carries them itself.** TDLib has no call API at all; the connector speaks Telegram's call protocol through `ntgcalls` (see [platforms.md](platforms.md#telegram-calls-audio-and-video)). Built: 1:1 audio out and in, mute, hang up, reject, the floating call panel, and the `call.*` event path with call-id translation between the core and the connector. Not built: video (the connector refuses an outbound video call and answers an incoming one without video), group calls, device pickers, and any live verification against a real Telegram account.
 
-Highest uncertainty. Do not fake a unified WebRTC layer that none of the backends share.
+The core stays network-neutral: `start_call`, `accept_call`, `reject_call`, `hangup_call` and `set_call_muted` reach whichever connector advertises `calls:`. Nothing in the core assumes Telegram. Remote video is carried in the call panel only through a backend-specific media socket (WhatsApp's token-protected `/shuttle/call/media` websocket with WebCodecs in `src/lib/callMedia.ts`); Telegram still has no remote video path or decoder wired to its engine.
 
-- **Telegram:** TDLib has call APIs — first candidate for 1:1 audio.
-- **Signal:** depends on signal-cli (often messaging-only); may never match the official app.
-- **WhatsApp:** GOWA is a Web multi-device gateway; calls may be impossible or poor.
+- **Telegram:** audio calls done for 1:1, pending a live call. macOS Intel and Windows arm64 have no `ntgcalls` wheel, so calls are unavailable there; macOS needs 14 or later.
+- **Signal:** signal-cli has call commands, but the connector has not been run against a live call, and the UI does not advertise `calls:` for the account.
+- **WhatsApp:** direct-chat audio and video calls run natively in the patched GOWA sidecar on the account's existing linked device (meowcaller codecs/control; the Shuttle webview owns echo-cancelled browser audio and WebCodecs H.264 video over a token websocket), with no WhatsApp Web call window or second sign-in. Group calls are not carried; live-call verification on each OS is pending.
 - **Others:** treat as unsupported until proven.
 
-Product shape when a backend allows it: in-thread call button, native audio device access via Tauri, optional video. Cross-network calls (WhatsApp user ↔ Telegram user) are **out of scope** — Shuttle is not a SIP bridge.
+Do not fake a unified WebRTC layer that none of the backends share. Cross-network calls (WhatsApp user ↔ Telegram user) are **out of scope** — Shuttle is not a SIP bridge.
 
 ---
 
@@ -470,6 +472,41 @@ Phone / laptop / tablet            Shuttle Core (PC, home server, VM or VPS)
 
 ---
 
+## 16 — Lightweight office suite
+
+**Goal:** open the documents people send in chat (`.docx`, `.xlsx`, `.pptx`, their OpenDocument and plain-text cousins) and do small edits in place, without Shuttle becoming an office suite. Embedding LibreOffice, OnlyOffice or a hosted editor is out: it costs hundreds of megabytes on disk and breaks the budget in [track 13](#13--resource-budget-vs-ferdium).
+
+**Principles**
+
+- **Zero idle cost.** The code is a lazily loaded module, like the PDF viewer, and it is freed when the viewer closes. Nothing runs or loads until a document is opened. Target: no change to idle RSS, and a bounded peak while a document is open (set the number when the viewer exists, and measure it with `scripts/rss-sample.sh`).
+- **Viewer first, editor second.** Most documents in a chat only need to be read.
+- **Local and safe.** No network, macros and scripts never run, external links and images are not fetched, files over a size cap open as "Open in system app", and parsing happens in Rust or a sandboxed worker, not in the main WebView.
+- **Same shell as media.** Documents open in the existing lightbox or viewer from a message, the media library and the file picker, and can be saved back or sent as a reply.
+- **Open formats.** Prefer small readers and writers for OOXML and OpenDocument over a rendering engine. Any dependency must be AGPL-compatible and relicensable under the commercial licence (MIT, BSD or Apache-2.0), per [licensing.md](licensing.md). Candidates to evaluate: `calamine` (read `.xlsx`, `.xls`, `.ods`), `docx-rs`, `quick-xml` and `zip` on the Rust side; `mammoth`, `docx-preview` and SheetJS community edition on the web side. Check each licence before use.
+
+**Phases**
+
+1. **Viewer.** Documents render as paged text and tables, spreadsheets as a sheet grid with tabs, presentations as slides with next and previous. Plus CSV, Markdown and plain text. Search inside the document and copy text.
+2. **Spreadsheet edits.** Edit cell values, basic formulas (sum, average, count, min, max, simple references), column widths and number formats; export `.xlsx` and `.csv`.
+3. **Document edits.** Basic rich text (headings, bold, italic, lists, links, tables) reusing the channel-aware editor from [track 6](#6--media-and-composer); export `.docx` and PDF.
+4. **Slides.** Edit slide text and reorder; a full-screen present mode; export `.pptx` and PDF.
+
+**Fidelity rule:** keep what Shuttle cannot edit. A saved file must not silently drop charts, images, comments or tracked changes. When a document uses something unsupported, open it read-only and offer "Open in system app".
+
+**Not in scope:** real-time collaboration, macros, VBA, pivot tables, charts authoring, full Microsoft Office layout fidelity, and a Shuttle cloud. Google Docs, Sheets and Slides links open in the browser; importing them through Drive would use only the narrow `drive.file` scope ([google-cloud.md](google-cloud.md)).
+
+---
+
+## 17 — Google services
+
+Calendar is built. Meet, Keep and Maps come next, and share the one Google Cloud project and the OAuth client Calendar already uses. The APIs, scopes, keys and limits (Keep is Workspace-only; Maps needs billing and a key that cannot be locked to a desktop app) are in [google-cloud.md](google-cloud.md).
+
+- **Meet:** create a meeting link on any event (no new scope), and a "Start a Meet" action from a chat.
+- **Maps:** place search for an event's Location and static map images on location cards; keep "Open in Maps" links as the free default. No live map in the WebView.
+- **Keep:** an optional bridge for Workspace accounts, never a dependency of notes and todos.
+
+---
+
 ## Suggested build order
 
 ```
@@ -485,6 +522,9 @@ Phone / laptop / tablet            Shuttle Core (PC, home server, VM or VPS)
 10          Calls (only where a sidecar actually can)
         ↓
 15          Headless core + remote clients (start with spike 15.0; Android client at 15.5)
+        ↓
+16          Lightweight office suite (viewer first; can start earlier, beside track 6)
+17          Google services: Meet, Keep, Maps (after Calendar; see google-cloud.md)
 ```
 
 Tracks 6 and 9 can proceed in parallel once sleep keeps idle cost honest. Track 10 waits on real backend support. **Do not add webview-based “extra services” to chase Ferdium’s service count** — that would blow track 13.

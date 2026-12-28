@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import concurrent.futures
 import ctypes
 import heapq
+import inspect
 import json
 import os
 import shutil
@@ -13,12 +16,16 @@ import sys
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from shuttle_ipc import (
+    SESSION_FAILED,
+    SESSION_REVOKED,
     account_media_dir,
     account_dir,
     creds,
@@ -26,6 +33,7 @@ from shuttle_ipc import (
     emit_auth,
     emit_error,
     emit_event,
+    emit_session_revoked,
     emit_status,
     log,
     now_iso,
@@ -38,6 +46,12 @@ from shuttle_ipc import (
 CONNECTOR_ID = "telegram"
 VERSION = "1.0.0"
 CAPABILITIES = ["text", "media", "read_receipts", "groups", "channels", "calls:audio"]
+
+SESSION_ALERT_ENDED = "telegram_session_ended"
+SESSION_ALERT_MESSAGE = (
+    "This Telegram login ended. If that was not you, sign out everywhere and check Active "
+    "Sessions in Telegram."
+)
 
 # Messages read per chat in the background, newest first, one page at a time. Opening a chat
 # reads it at once, and HISTORY_MORE further back each time after (see `load_more_history`).
@@ -57,6 +71,28 @@ FOLDER_BATCH = 50
 EAGER_AVATARS = 200
 # Seconds between saves of how far each chat has been read.
 MARKS_SAVE_EVERY = 30.0
+
+
+def own_photo_file(info: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """The picture file of a `userFullInfo`: the person's own, else the public one, else the shared one."""
+    for field in ("personal_photo", "photo", "public_photo"):
+        photo = info.get(field)
+        sizes = [s for s in (photo or {}).get("sizes") or [] if isinstance(s.get("photo"), dict)]
+        if sizes:
+            sizes.sort(key=lambda s: int(s.get("width") or 0))
+            pick = next((s for s in sizes if int(s.get("width") or 0) >= 160), sizes[-1])
+            return pick["photo"]
+    return None
+
+
+def chat_in_list(chat: dict[str, Any]) -> bool:
+    """True when the chat sits in the main list or the archive, as Telegram's apps show it."""
+    for p in chat.get("positions") or []:
+        if not isinstance(p, dict):
+            continue
+        if (p.get("list") or {}).get("@type") in ("chatListMain", "chatListArchive") and str(p.get("order") or "0") != "0":
+            return True
+    return False
 
 
 def folder_list(folder_id: int) -> dict[str, Any]:
@@ -333,6 +369,716 @@ def history_request(chat_id: int, from_message_id: int) -> dict[str, Any]:
     }
 
 
+# ------------------------------------------------------------------- calls
+
+# Telegram's own apps drop a call nobody answered at about this age.
+CALL_RING_TIMEOUT = 45.0
+# One engine step (opening a device, connecting) may take this long before the call fails.
+CALL_MEDIA_TIMEOUT = 30.0
+# Telegram voice is Opus: 48 kHz, one channel. The engine captures and plays it itself.
+CALL_SAMPLE_RATE = 48000
+CALL_CHANNELS = 1
+NO_MEDIA_ENGINE = (
+    "Telegram calls need the ntgcalls component, which is not installed on this system."
+)
+NO_VIDEO = (
+    "Video calls are not ready in this build yet. An incoming video call can still be "
+    "answered without video."
+)
+
+# What Telegram says ended a call, as the status the app shows.
+DISCARD_STATUS = {
+    "callDiscardReasonMissed": "missed",
+    "callDiscardReasonDeclined": "rejected",
+    "callDiscardReasonDisconnected": "ended",
+    "callDiscardReasonHungUp": "ended",
+    "callDiscardReasonEmpty": "ended",
+}
+
+# How many declined call ids are remembered, so a second update for one does not ring again.
+DECLINED_CAP = 32
+
+
+class CallPhase(str, Enum):
+    """Where one call is. Every update moves it to exactly one of these, or it stays put."""
+
+    RINGING_OUT = "ringing_out"
+    RINGING_IN = "ringing_in"
+    EXCHANGING_KEYS = "exchanging_keys"
+    CONNECTING = "connecting"
+    CONNECTED = "connected"
+    ENDED = "ended"
+
+
+@dataclass
+class Call:
+    call_id: int
+    user_id: int
+    direction: str  # "inbound" or "outbound"
+    mode: str  # "audio" or "video"
+    phase: CallPhase
+    remote_name: Optional[str] = None
+    connected_at: Optional[float] = None
+    # Whether the engine was given this call, so only then is it told to stop.
+    media_open: bool = False
+
+
+class CallMediaError(RuntimeError):
+    """The media engine refused or failed a step. The message is safe to show as it is."""
+
+
+def find_ntgcalls() -> Any:
+    """The ntgcalls engine, or None where it is not installed.
+
+    It is an optional component: it ships wheels for Linux and Windows on x86_64 and for macOS
+    on arm64 only, so a build must run without it and say so when a call is asked for.
+    """
+    try:
+        import ntgcalls
+    except Exception:
+        return None
+    return ntgcalls
+
+
+def rtc_servers(module: Any, servers: list[dict[str, Any]]) -> list[Any]:
+    """The call's servers as TDLib lists them, in the engine's own shape."""
+    found = []
+    for server in servers:
+        if not isinstance(server, dict):
+            continue
+        kind = server.get("type") or {}
+        webrtc = kind.get("@type") == "callServerTypeWebrtc"
+        tag = base64.b64decode(kind.get("peer_tag") or "")
+        found.append(
+            module.RTCServer(
+                int(server.get("id") or 0),
+                str(server.get("ip_address") or ""),
+                str(server.get("ipv6_address") or ""),
+                int(server.get("port") or 0),
+                (kind.get("username") or None) if webrtc else None,
+                (kind.get("password") or None) if webrtc else None,
+                bool(webrtc and kind.get("supports_turn")),
+                bool(webrtc and kind.get("supports_stun")),
+                bool(kind.get("is_tcp")),
+                tag or None,
+            )
+        )
+    return found
+
+
+class CallMedia:
+    """The ntgcalls engine, on a loop thread of its own.
+
+    Every engine method hands back a future made for the loop that called it, so all of them run
+    on this thread and `submit` carries the answer back to the connector's own thread.
+    """
+
+    def __init__(self, module: Any, on_signaling: Any, on_connection: Any):
+        self.module = module
+        self._on_signaling = on_signaling
+        self._on_connection = on_connection
+        self._loop: Optional[asyncio.AbstractEventLoop] = asyncio.new_event_loop()
+        self._started = threading.Event()
+        self._api: Any = None
+        self._failure = ""
+        self._thread: Optional[threading.Thread] = threading.Thread(
+            target=self._run, name="telegram-call-media", daemon=True
+        )
+        self._thread.start()
+        if not self._started.wait(10) or self._failure:
+            message = self._failure or "The call engine did not start"
+            self.close()
+            raise CallMediaError(message)
+        # What this engine can carry, as the call protocol TDLib negotiates with.
+        self.protocol = module.NTgCalls.get_protocol()
+
+    def _run(self) -> None:
+        loop = self._loop
+        assert loop is not None
+        asyncio.set_event_loop(loop)
+        try:
+            api = self.module.NTgCalls()
+            api.on_signaling_data(
+                lambda user_id, data: self._on_signaling(int(user_id), bytes(data))
+            )
+            api.on_connection_change(
+                lambda user_id, info: self._on_connection(int(user_id), info.state)
+            )
+        except Exception as e:
+            self._failure = str(e) or e.__class__.__name__
+            self._started.set()
+            return
+        self._api = api
+        self._started.set()
+        try:
+            loop.run_forever()
+        finally:
+            loop.close()
+
+    @staticmethod
+    async def _awaited(step: Any) -> Any:
+        result = step()
+        if inspect.isawaitable(result):
+            result = await result
+        return result
+
+    def submit(self, method: str, *args: Any, timeout: float = CALL_MEDIA_TIMEOUT) -> Any:
+        """Run one engine method on its loop and wait for the answer."""
+        loop, api = self._loop, self._api
+        if loop is None or api is None:
+            raise CallMediaError("The call engine is not running")
+        pending = asyncio.run_coroutine_threadsafe(
+            self._awaited(lambda: getattr(api, method)(*args)), loop
+        )
+        try:
+            return pending.result(timeout)
+        except concurrent.futures.TimeoutError as e:
+            raise CallMediaError("The call engine stopped answering") from e
+        except Exception as e:
+            raise CallMediaError(str(e) or e.__class__.__name__) from e
+
+    def versions(self) -> list[str]:
+        return [str(v) for v in self.protocol.library_versions]
+
+    def call_protocol(self) -> dict[str, Any]:
+        """What this engine can carry, in the shape TDLib's call protocol wants."""
+        return {
+            "@type": "callProtocol",
+            "udp_p2p": True,
+            "udp_reflector": True,
+            "min_layer": int(self.protocol.min_layer),
+            "max_layer": int(self.protocol.max_layer),
+            "library_versions": self.versions(),
+        }
+
+    def device_metadata(self) -> tuple[str, str]:
+        """The engine's own microphone and speaker strings. A DEVICE source needs them as they are."""
+        found = self.module.NTgCalls.get_media_devices()
+        microphones = list(getattr(found, "microphone", None) or [])
+        speakers = list(getattr(found, "speaker", None) or [])
+        return (
+            str(getattr(microphones[0], "metadata", "")) if microphones else "",
+            str(getattr(speakers[0], "metadata", "")) if speakers else "",
+        )
+
+    def description(self) -> tuple[Any, Any]:
+        """What the engine sends and what it plays, both from this computer's own devices."""
+        module = self.module
+        microphone, speaker = self.device_metadata()
+        sent = module.AudioDescription(
+            module.MediaSource.DEVICE, CALL_SAMPLE_RATE, CALL_CHANNELS, microphone, False
+        )
+        # The engine keys incoming audio to the microphone slot of a playback description and
+        # reads the device's kind from its metadata, so the speaker sits in that slot.
+        played = module.AudioDescription(
+            module.MediaSource.DEVICE, CALL_SAMPLE_RATE, CALL_CHANNELS, speaker, False
+        )
+        return (
+            module.MediaDescription(sent, None, None, None),
+            module.MediaDescription(played, None, None, None),
+        )
+
+    def open(
+        self,
+        call: Call,
+        servers: list[Any],
+        key: bytes,
+        allow_p2p: bool,
+        custom_parameters: Optional[str],
+    ) -> None:
+        """Start the media for a call Telegram has made ready."""
+        capture, playback = self.description()
+        self.submit("create_p2p_call", call.user_id)
+        self.submit("set_stream_sources", call.user_id, self.module.StreamMode.CAPTURE, capture)
+        self.submit("set_stream_sources", call.user_id, self.module.StreamMode.PLAYBACK, playback)
+        # TDLib did the key exchange itself and mentions the finished key, so the engine is told
+        # to skip its own (that is what skip_exchange is for).
+        self.submit("skip_exchange", call.user_id, key, call.direction == "outbound")
+        self.submit(
+            "connect_p2p",
+            call.user_id,
+            servers,
+            self.versions(),
+            allow_p2p,
+            custom_parameters,
+        )
+
+    def stop(self, user_id: int) -> None:
+        # Ending a call must not hold the connector's shutdown for the engine's full budget.
+        self.submit("stop", user_id, timeout=5.0)
+
+    def signaling(self, user_id: int, data: bytes) -> None:
+        self.submit("send_signaling_data", user_id, data)
+
+    def mute(self, user_id: int, muted: bool) -> None:
+        self.submit("mute" if muted else "unmute", user_id)
+
+    def close(self) -> None:
+        """Stop the loop and wait for its thread, so nothing of the engine outlives this process."""
+        loop, self._loop = self._loop, None
+        self._api = None
+        thread, self._thread = self._thread, None
+        if loop is not None:
+            loop.call_soon_threadsafe(loop.stop)
+        if thread is not None:
+            thread.join(5.0)
+
+
+class CallRegistry:
+    """Every call this account has, folded from TDLib updates and the engine's callbacks.
+
+    Telegram allows one call per account, so `_calls` holds at most one live call, and `_placing`
+    covers the moment between `createCall` and the update that names its id. TDLib updates are
+    folded on the session thread; the engine's callbacks arrive on other threads and are queued
+    by `deliver`, then folded by `on_event` on that same session thread.
+    """
+
+    def __init__(self, session: "TelegramSession"):
+        self.session = session
+        self._calls: dict[int, Call] = {}
+        self._placing: Optional[tuple[int, str]] = None  # (user id, mode) until TDLib names it
+        self._declined: set[int] = set()
+        self._events: deque[tuple[str, int, Any]] = deque()
+        self._events_lock = threading.Lock()
+        self._media: Optional[CallMedia] = None
+        self._media_error = ""
+        self._ring_timer: Optional[threading.Timer] = None
+
+    # ---------------------------------------------------------------- public
+
+    def live(self) -> bool:
+        return bool(self._calls or self._placing)
+
+    def waiting(self) -> bool:
+        return bool(self._events)
+
+    def deliver(self, kind: str, call_id: int, value: Any) -> None:
+        """Queue one engine callback for the session thread. Safe from any thread."""
+        with self._events_lock:
+            self._events.append((kind, call_id, value))
+
+    def take(self) -> Optional[tuple[str, int, Any]]:
+        with self._events_lock:
+            if not self._events:
+                return None
+            return self._events.popleft()
+
+    def start(self, remote_id: str, mode: str) -> None:
+        """Place a call to one chat."""
+        if self.session.td is None or not self.session.ready:
+            self._error("", remote_id, "outbound", mode, "Telegram is not connected")
+            return
+        try:
+            user_id = int(remote_id)
+        except (TypeError, ValueError):
+            self._error("", remote_id, "outbound", mode, f"invalid telegram chat id: {remote_id}")
+            return
+        if mode == "video":
+            self._error("", remote_id, "outbound", mode, NO_VIDEO)
+            return
+        if self.live():
+            self._error("", remote_id, "outbound", mode, "Another call is already in progress")
+            return
+        media = self.media()
+        if media is None:
+            self._error("", remote_id, "outbound", mode, self._media_error or NO_MEDIA_ENGINE)
+            return
+        # The call id arrives with TDLib's first update, which is what rings for the person.
+        self._placing = (user_id, mode)
+        self.session.td.send(
+            {
+                "@type": "createCall",
+                "user_id": user_id,
+                "protocol": media.call_protocol(),
+                "is_video": False,
+                "@extra": {"call_create": user_id},
+            }
+        )
+
+    def accept(self, call_id: str) -> None:
+        live = self._find(call_id)
+        if live is None or live.phase is not CallPhase.RINGING_IN:
+            self._error(call_id, "", "inbound", "audio", "That call is no longer ringing")
+            return
+        media = self.media()
+        if media is None or self.session.td is None:
+            self._discard(live, is_disconnected=False)
+            self._finish(live, "error", self._media_error or NO_MEDIA_ENGINE)
+            return
+        self.session.td.send(
+            {
+                "@type": "acceptCall",
+                "call_id": live.call_id,
+                "protocol": media.call_protocol(),
+                "@extra": {"call_accept": live.call_id},
+            }
+        )
+        self._enter(live, CallPhase.EXCHANGING_KEYS)
+
+    def reject(self, call_id: str) -> None:
+        live = self._find(call_id)
+        if live is None:
+            self._error(call_id, "", "inbound", "audio", "That call is no longer ringing")
+            return
+        self._discard(live, is_disconnected=False)
+        self._finish(live, "rejected")
+
+    def hangup(self, call_id: str) -> None:
+        live = self._find(call_id)
+        if live is None:
+            # The call was asked for but Telegram has not named it yet: the update that does is
+            # declined when it arrives.
+            self._placing = None
+            return
+        self._discard(live, is_disconnected=True)
+        self._finish(live, "ended")
+
+    def mute(self, call_id: str, muted: bool) -> None:
+        live = self._find(call_id)
+        media = self._media
+        if live is None or media is None or live.phase is not CallPhase.CONNECTED:
+            return
+        try:
+            media.mute(live.user_id, muted)
+        except CallMediaError as e:
+            log(CONNECTOR_ID, f"call mute: {e}")
+
+    def shutdown(self) -> None:
+        self._placing = None
+        for live in list(self._calls.values()):
+            self._discard(live, is_disconnected=True)
+            self._finish(live, "ended")
+        media, self._media = self._media, None
+        if media is not None:
+            media.close()
+
+    # ------------------------------------------------------ TDLib's updates
+
+    def on_call(self, call: dict[str, Any]) -> None:
+        """Fold one `updateCall`."""
+        try:
+            call_id = int(call.get("id"))
+        except (TypeError, ValueError):
+            return
+        if call_id in self._declined:
+            return
+        state = call.get("state") or {}
+        kind = state.get("@type") or ""
+        live = self._calls.get(call_id)
+        if live is None:
+            # Only a call arriving now can be opened; anything else was named before this
+            # process saw it (a call that outlived a restart) and has no state to fold.
+            if kind != "callStatePending":
+                return
+            live = self._open(call, call_id)
+            if live is None:
+                return
+        if kind == "callStateExchangingKeys":
+            if live.phase in (CallPhase.RINGING_OUT, CallPhase.RINGING_IN, CallPhase.CONNECTING):
+                self._enter(live, CallPhase.EXCHANGING_KEYS)
+        elif kind == "callStateReady":
+            if not live.media_open:
+                self._connect(live, state)
+        elif kind == "callStateDiscarded":
+            reason = (state.get("reason") or {}).get("@type") or ""
+            self._finish(live, DISCARD_STATUS.get(reason, "ended"))
+        elif kind == "callStateError":
+            message = (state.get("error") or {}).get("message") or "Telegram ended the call"
+            self._finish(live, "error", message)
+        # callStatePending only rings (the open above), and callStateHangingUp is a call already
+        # on its way out, whose discard follows.
+
+    def on_create_reply(self, event: dict[str, Any], user_id: int) -> None:
+        if event.get("@type") == "ok":
+            return
+        placing, self._placing = self._placing, None
+        message = str(event.get("message") or "Telegram refused the call")
+        self._error("", str(user_id), "outbound", placing[1] if placing else "audio", message)
+
+    def on_accept_reply(self, event: dict[str, Any], call_id: int) -> None:
+        if event.get("@type") == "ok":
+            return
+        live = self._calls.get(call_id)
+        message = str(event.get("message") or "Telegram refused the call")
+        if live is None:
+            self._error(str(call_id), "", "inbound", "audio", message)
+            return
+        self._discard(live, is_disconnected=False)
+        self._finish(live, "error", message)
+
+    def on_discard_reply(self, event: dict[str, Any]) -> None:
+        # The call is already reported ended; a refusal here can only be logged.
+        if event.get("@type") != "ok":
+            log(CONNECTOR_ID, f"discard call: {event.get('message')}")
+
+    def on_signaling(self, call_id: Any, payload: Any) -> None:
+        """Fold one `updateNewCallSignalingData` into the engine."""
+        try:
+            live = self._calls.get(int(call_id))
+        except (TypeError, ValueError):
+            return
+        media = self._media
+        if live is None or media is None or live.phase not in (
+            CallPhase.CONNECTING,
+            CallPhase.CONNECTED,
+        ):
+            return
+        try:
+            media.signaling(live.user_id, base64.b64decode(payload or ""))
+        except (CallMediaError, ValueError) as e:
+            log(CONNECTOR_ID, f"call signaling in: {e}")
+
+    # ----------------------------------------------------- engine's events
+
+    def on_event(self, kind: str, call_id: int, value: Any) -> None:
+        """Fold one queued engine callback, on the session thread."""
+        if kind == "timeout":
+            live = self._calls.get(call_id)
+            if live is not None and live.phase in (CallPhase.RINGING_OUT, CallPhase.RINGING_IN):
+                self._discard(live, is_disconnected=False)
+                self._finish(live, "missed")
+            return
+        live = next(
+            (call for call in self._calls.values() if call.user_id == call_id),
+            None,
+        )
+        if live is None:
+            return
+        if kind == "signaling":
+            if self.session.td is None:
+                return
+            self.session.td.send(
+                {
+                    "@type": "sendCallSignalingData",
+                    "call_id": live.call_id,
+                    "data": base64.b64encode(value).decode(),
+                }
+            )
+        elif kind == "connection":
+            self._on_connection(live, value)
+
+    def _on_connection(self, live: Call, state: Any) -> None:
+        name = getattr(state, "name", str(state))
+        if name == "CONNECTED":
+            if live.phase is CallPhase.CONNECTED:
+                return
+            live.connected_at = time.monotonic()
+            self._enter(live, CallPhase.CONNECTED)
+            emit_event(self.session.account_id, "call.connected", self._payload(live, "connected"))
+            return
+        if name in ("FAILED", "TIMEOUT", "CLOSED"):
+            self._discard(live, is_disconnected=True)
+            if live.phase is CallPhase.CONNECTED:
+                self._finish(live, "ended")
+            else:
+                self._finish(live, "error", "The call could not connect. Check your network.")
+            return
+        self._enter(live, CallPhase.CONNECTING)
+
+    # ------------------------------------------------------------- internals
+
+    def media(self) -> Optional[CallMedia]:
+        """The engine, started the first time a call needs it."""
+        if self._media is not None or self._media_error:
+            return self._media
+        module = find_ntgcalls()
+        if module is None:
+            self._media_error = NO_MEDIA_ENGINE
+            return None
+        try:
+            self._media = CallMedia(
+                module,
+                self.deliver_signaling,
+                self.deliver_connection,
+            )
+        except Exception as e:
+            self._media = None
+            self._media_error = f"Telegram calls could not start ({e})"
+        return self._media
+
+    def deliver_signaling(self, user_id: int, data: bytes) -> None:
+        self.deliver("signaling", user_id, data)
+
+    def deliver_connection(self, user_id: int, state: Any) -> None:
+        self.deliver("connection", user_id, state)
+
+    def _open(self, call: dict[str, Any], call_id: int) -> Optional[Call]:
+        """Register a call TDLib has just named, or decline it when one is already running."""
+        user_id = int(call.get("user_id") or 0)
+        mode = "video" if call.get("is_video") else "audio"
+        name = self.session.remote_name(user_id)
+        if call.get("is_outgoing"):
+            placing = self._placing
+            if placing is None or placing[0] != user_id:
+                # Not a call this session placed: one that outlived a restart, or one the person
+                # ended before Telegram named it. Either way this side cannot carry it.
+                self._decline(call_id, mode == "video")
+                return None
+            self._placing = None
+            live = Call(call_id, user_id, "outbound", mode, CallPhase.RINGING_OUT, name)
+        else:
+            if self.live():
+                self._decline(call_id, mode == "video")
+                return None
+            if self.media() is None:
+                self._decline(call_id, mode == "video")
+                self._error(
+                    str(call_id), str(user_id), "inbound", mode, self._media_error or NO_MEDIA_ENGINE
+                )
+                return None
+            live = Call(call_id, user_id, "inbound", mode, CallPhase.RINGING_IN, name)
+        self._calls[call_id] = live
+        emit_event(self.session.account_id, "call.ringing", self._payload(live, "ringing"))
+        self._ring_timer = threading.Timer(
+            CALL_RING_TIMEOUT, self.deliver, args=("timeout", call_id, None)
+        )
+        self._ring_timer.daemon = True
+        self._ring_timer.start()
+        return live
+
+    def _connect(self, live: Call, state: dict[str, Any]) -> None:
+        """Telegram has a key and servers: hand them to the engine and connect."""
+        media = self.media()
+        if media is None or self.session.td is None:
+            self._discard(live, is_disconnected=True)
+            self._finish(live, "error", self._media_error or NO_MEDIA_ENGINE)
+            return
+        self._enter(live, CallPhase.CONNECTING)
+        try:
+            key = base64.b64decode(state.get("encryption_key") or "")
+            if not key:
+                raise CallMediaError("Telegram did not send the call's encryption key")
+            # From here on the engine may hold a call context, even if a later step fails, so it
+            # is the one to stop.
+            live.media_open = True
+            media.open(
+                live,
+                rtc_servers(media.module, list(state.get("servers") or [])),
+                key,
+                bool(state.get("allow_p2p")),
+                state.get("custom_parameters") or None,
+            )
+        except (CallMediaError, ValueError) as e:
+            self._discard(live, is_disconnected=True)
+            self._finish(live, "error", f"Telegram could not start the call audio ({e})")
+
+    def _find(self, call_id: str) -> Optional[Call]:
+        """The call a request names: its id, or the one call this account is on.
+
+        The core names the call it starts itself, and its own id reaches the connector before
+        the one Telegram gave that call is known back. There is one call per account, so an id
+        this connector has not issued can only mean that call.
+        """
+        try:
+            found = self._calls.get(int(call_id))
+        except (TypeError, ValueError):
+            found = None
+        if found is None and len(self._calls) == 1:
+            return next(iter(self._calls.values()))
+        return found
+
+    def _enter(self, live: Call, phase: CallPhase) -> None:
+        if phase is not CallPhase.CONNECTED:
+            self._stop_timer()  # nobody is waiting to be answered once the call is under way
+        live.phase = phase
+
+    def _finish(self, live: Call, status: str, message: Optional[str] = None) -> None:
+        """End one call once: forget it, stop the media, and say how it ended."""
+        if self._calls.pop(live.call_id, None) is None:
+            return
+        live.phase = CallPhase.ENDED
+        self._stop_timer()
+        self._stop_media(live)
+        if message is None:
+            emit_event(self.session.account_id, "call.ended", self._payload(live, status))
+            return
+        payload = self._payload(live, "error")
+        payload["message"] = message
+        emit_event(self.session.account_id, "call.error", payload)
+
+    def _stop_media(self, live: Call) -> None:
+        media = self._media
+        if media is None or not live.media_open:
+            return
+        live.media_open = False
+        try:
+            media.stop(live.user_id)
+        except CallMediaError as e:
+            log(CONNECTOR_ID, f"call stop: {e}")
+
+    def _stop_timer(self) -> None:
+        if self._ring_timer is not None:
+            self._ring_timer.cancel()
+            self._ring_timer = None
+
+    def _discard(self, live: Call, is_disconnected: bool) -> None:
+        """Tell Telegram the call is over (or that this side never took it)."""
+        if self.session.td is None:
+            return
+        duration = 0
+        if is_disconnected and live.connected_at is not None:
+            duration = int(max(0.0, time.monotonic() - live.connected_at))
+        self.session.td.send(
+            {
+                "@type": "discardCall",
+                "call_id": live.call_id,
+                "is_disconnected": is_disconnected,
+                "duration": duration,
+                "is_video": live.mode == "video",
+                "connection_id": 0,
+                "@extra": {"call_discard": live.call_id},
+            }
+        )
+
+    def _decline(self, call_id: int, is_video: bool) -> None:
+        """Refuse a call that arrived while this account is busy."""
+        self._declined.add(call_id)
+        if len(self._declined) > DECLINED_CAP:
+            self._declined.pop()  # the oldest ids are the least likely to report back again
+        if self.session.td is None:
+            return
+        self.session.td.send(
+            {
+                "@type": "discardCall",
+                "call_id": call_id,
+                "is_disconnected": False,
+                "duration": 0,
+                "is_video": is_video,
+                "connection_id": 0,
+                "@extra": {"call_discard": call_id},
+            }
+        )
+
+    def _payload(self, live: Call, status: str) -> dict[str, Any]:
+        return {
+            "account_id": self.session.account_id,
+            "call_id": str(live.call_id),
+            "conversation_id": str(live.user_id),
+            "direction": live.direction,
+            "mode": live.mode,
+            "status": status,
+            "remote_id": str(live.user_id),
+            "remote_name": live.remote_name,
+        }
+
+    def _error(
+        self, call_id: str, conversation_id: str, direction: str, mode: str, message: str
+    ) -> None:
+        emit_event(
+            self.session.account_id,
+            "call.error",
+            {
+                "account_id": self.session.account_id,
+                "call_id": call_id,
+                "conversation_id": conversation_id,
+                "direction": direction,
+                "mode": mode,
+                "status": "error",
+                "message": message,
+            },
+        )
+
+
 class TelegramSession:
     def __init__(self, account_id: str, credentials: dict[str, Any]):
         self.account_id = account_id
@@ -355,10 +1101,35 @@ class TelegramSession:
         self._chat_facts: dict[int, dict[str, str]] = {}
         self._eager_avatars: set[int] = set()
         self._user_names: dict[int, str] = {}  # TDLib reports a user before any message of theirs
+        self._user_phones: dict[int, str] = {}  # phone numbers TDLib exposes for users
         self._history_count: dict[int, int] = {}
         self._history_requested: set[int] = set()
         self._history_seen: dict[int, set[int]] = {}
         self._history_cap: dict[int, int] = {}
+        # The database key the core derived. A fresh database starts unencrypted and is migrated
+        # once the login is Ready: TDLib refuses setDatabaseEncryptionKey before that (401).
+        self._db_key = str(self.credentials.get("database_encryption_key") or "")
+        self._db_key_marker = self.dir / "db-encrypted"
+        self._db_key_wanted = False
+        self._db_key_pending = False
+        self._db_key_deferred = False
+        # A database restored from another install is sealed under that install's key until it is
+        # re-keyed; the core sends it until this account reports `database_key_current`.
+        self._db_key_previous = str(self.credentials.get("database_encryption_key_previous") or "")
+        self._db_parameters_key = ""
+        self._db_parameters_tried: set[str] = set()
+        # A login that has been Ready once can end later: that transition is the alert below,
+        # unless this process asked Telegram to log out.
+        self._ever_ready = False
+        self._revoking = False
+        self._ended_alerted = False
+        self._revoke_terminate = False
+        self._revoke_other_error = ""
+        self._revoke_lock = threading.Lock()
+        self._revoke_done = False
+        self._revoke_logging_out = False
+        self._revoke_logout_acked = False
+        self._revoke_timer: Optional[threading.Timer] = None
         # Telegram chat folders: folder id -> chat ids inside it, and what was last told to the app.
         self._folder_members: dict[int, set[int]] = {}
         self._folder_ids_sent: dict[int, tuple[str, ...]] = {}
@@ -369,6 +1140,7 @@ class TelegramSession:
         # TDLib file id -> what is waiting for that picture ("account" or "chat:<id>").
         self._avatar_wait: dict[int, list[str]] = {}
         self._chat_photo: dict[int, dict[str, Any]] = {}
+        self._calls = CallRegistry(self)
 
     def start(self) -> None:
         lib = find_tdjson()
@@ -382,12 +1154,16 @@ class TelegramSession:
     def _loop(self) -> None:
         assert self.td
         while not self.stop.is_set():
-            # Wake up often while there is background work, so it keeps moving when quiet.
-            event = self.td.receive(0.05 if self._backfill.waiting() else 1.0)
+            # Wake up often while there is background work or a call, so it keeps moving when
+            # quiet.
+            busy = self._backfill.waiting() or self._calls.live() or self._calls.waiting()
+            event = self.td.receive(0.05 if busy else 1.0)
             try:
                 with self._lock:
                     if event:
                         self._handle(event)
+                    else:
+                        self._drain_calls()
                     now = time.monotonic()
                     if self.ready:
                         self._pump(now)
@@ -417,13 +1193,50 @@ class TelegramSession:
         tag = event.get("@extra")
         try:
             self._route(event, tag)
+            self._drain_calls()
         finally:
             # Only now, with the answer written out, may the next background request go.
             if isinstance(tag, dict) and "bg" in tag:
                 self._backfill.answered(tag["bg"], time.monotonic())
 
+    def _drain_calls(self) -> None:
+        """Fold the engine's queued callbacks here, on the session thread, never in the callback."""
+        while True:
+            item = self._calls.take()
+            if item is None:
+                return
+            try:
+                self._calls.on_event(*item)
+            except Exception as e:
+                log(CONNECTOR_ID, f"call event: {e}")
+
     def _route(self, event: dict[str, Any], tag: Any) -> None:
         extra = event.get("@type") or ""
+        if isinstance(tag, dict) and "revoke_other" in tag:
+            self._on_revoke_other(event)
+            return
+        if isinstance(tag, dict) and "revoke" in tag:
+            self._on_logout_reply(event)
+            return
+        if isinstance(tag, dict) and "tdlib_parameters" in tag:
+            self._on_tdlib_parameters(event)
+            return
+        if isinstance(tag, dict) and "db_key" in tag:
+            self._on_db_key(event)
+            return
+        if isinstance(tag, dict) and "call_create" in tag:
+            self._calls.on_create_reply(event, int(tag["call_create"]))
+            return
+        if isinstance(tag, dict) and "call_accept" in tag:
+            self._calls.on_accept_reply(event, int(tag["call_accept"]))
+            return
+        if isinstance(tag, dict) and "call_discard" in tag:
+            self._calls.on_discard_reply(event)
+            return
+        if isinstance(tag, dict) and "me_photo" in tag:
+            if extra == "userFullInfo":
+                self._want_avatar("account", own_photo_file(event))
+            return
         if isinstance(tag, dict) and "chat_list" in tag:
             if extra == "ok":  # more chats were loaded; an error means the list is complete
                 self._load_chat_list(tag["chat_list"])
@@ -436,13 +1249,34 @@ class TelegramSession:
         if isinstance(tag, dict) and "folder" in tag:
             self._on_folder_reply(event, tag)
             return
+        if isinstance(tag, dict) and "outbox_read" in tag:
+            if extra == "message" and event.get("date"):
+                self._emit_outbox_read(int(tag["outbox_read"]), int(event["date"]))
+            return  # an error means that message is gone: nothing to tick
         if isinstance(tag, dict) and "media" in tag:
             self._on_media_reply(event, tag)
             return
         if extra == "updateAuthorizationState":
             self._on_auth(event.get("authorization_state") or {})
+        elif extra == "updateCall":
+            self._calls.on_call(event.get("call") or {})
+        elif extra == "updateNewCallSignalingData":
+            self._calls.on_signaling(event.get("call_id"), event.get("data"))
         elif extra == "updateNewMessage":
             self._on_message(event.get("message") or {})
+        elif extra == "updateChatReadOutbox":
+            # The other side read our messages up to this id: look its date up, since the
+            # app matches by time and Telegram has no separate "delivered" tick.
+            chat_id, up_to = event.get("chat_id"), event.get("last_read_outbox_message_id")
+            if chat_id is not None and up_to and self.td:
+                self.td.send(
+                    {
+                        "@type": "getMessage",
+                        "chat_id": int(chat_id),
+                        "message_id": int(up_to),
+                        "@extra": {"outbox_read": int(chat_id)},
+                    }
+                )
         elif extra == "updateChatLastMessage":
             self._on_last_message(event)
         elif extra == "updateNewChat":
@@ -491,6 +1325,165 @@ class TelegramSession:
             else:
                 emit_error(message, self.account_id)
 
+    def _send_tdlib_parameters(self, key: str) -> None:
+        api_id = self.credentials.get("api_id") or os.environ.get("SHUTTLE_TELEGRAM_API_ID")
+        api_hash = self.credentials.get("api_hash") or os.environ.get("SHUTTLE_TELEGRAM_API_HASH")
+        assert self.td
+        request: dict[str, Any] = {
+            "@type": "setTdlibParameters",
+            "database_directory": str(self.dir / "td.bin"),
+            "files_directory": str(self.dir / "files"),
+            "use_file_database": True,
+            "use_chat_info_database": True,
+            "use_message_database": True,
+            "use_secret_chats": False,
+            "api_id": int(api_id),
+            "api_hash": str(api_hash),
+            "system_language_code": "en",
+            "device_model": "Shuttle",
+            "system_version": "desktop",
+            "application_version": VERSION,
+            "@extra": {"tdlib_parameters": True},
+        }
+        if key:
+            request["database_encryption_key"] = key
+        self._db_parameters_key = key
+        self._db_parameters_tried.add(key)
+        self.td.send(request)
+
+    def _store_is_fresh(self) -> bool:
+        """True when TDLib has never written a database here: nothing to migrate, so key it at once."""
+        folder = self.dir / "td.bin"
+        try:
+            return not folder.exists() or not any(folder.iterdir())
+        except OSError:
+            return False
+
+    def _database_is_sealed(self) -> bool:
+        """On-disk proof that the database is encrypted: a plain SQLite file starts with its magic.
+
+        TDLib reports `ok` for a key change once it has rewritten the file, so this is what shows
+        the rewrite really left no readable database behind.
+        """
+        try:
+            with open(self.dir / "td.bin" / "db.sqlite", "rb") as f:
+                head = f.read(16)
+        except OSError:
+            return False
+        return len(head) == 16 and head != b"SQLite format 3\x00"
+
+    def _mark_db_encrypted(self) -> None:
+        try:
+            self._db_key_marker.write_text("1", encoding="utf-8")
+            self._db_key_marker.chmod(0o600)
+        except OSError as e:
+            log(CONNECTOR_ID, f"database encryption marker: {e}")
+
+    def _request_db_key(self) -> None:
+        """Encrypt a database created without a key, or re-key a restored one; wait for the ok."""
+        assert self.td
+        if not self._db_key:
+            return
+        self._db_key_pending = True
+        self.td.send(
+            {
+                "@type": "setDatabaseEncryptionKey",
+                "new_encryption_key": self._db_key,
+                "@extra": {"db_key": True},
+            }
+        )
+
+    def _report_db_key_current(self) -> None:
+        """The database opens under the current key: the core can drop the backup's key."""
+        if not self._db_key_previous:
+            return
+        self._db_key_previous = ""
+        send({"type": "database_key_current", "account_id": self.account_id})
+
+    def _on_tdlib_parameters(self, event: dict[str, Any]) -> None:
+        if event.get("@type") == "ok":
+            used = self._db_parameters_key
+            if used and used == self._db_key:
+                # TDLib opened the store with the key: a fresh store was created sealed, an older
+                # one was opened by it. Only a sealed file on disk counts as protected.
+                if self._database_is_sealed():
+                    if not self._db_key_marker.exists():
+                        self._mark_db_encrypted()
+                    self._report_db_key_current()
+                else:
+                    log(CONNECTOR_ID, "database opened with the key but is not sealed on disk yet")
+            elif used:
+                log(CONNECTOR_ID, "database opened with the restored backup's key; re-keying it")
+                self._db_key_wanted = True
+            elif self._db_key and not self._db_key_marker.exists():
+                self._db_key_wanted = True
+            return
+        message = str(event.get("message") or "the parameters were refused")
+        # A database whose marker was lost is still encrypted, and a restored one is sealed under
+        # the backup's key: try each key once, never delete it and never start over on top of it.
+        for key in (self._db_key, self._db_key_previous):
+            if key and key not in self._db_parameters_tried:
+                log(CONNECTOR_ID, f"database refused; retrying with another key ({message})")
+                self._send_tdlib_parameters(key)
+                return
+        emit_error(
+            "Telegram could not open its local database. Shuttle kept it: sign in again, or "
+            f"remove the account and add it back to start a new one. ({message})",
+            self.account_id,
+        )
+
+    def _on_db_key(self, event: dict[str, Any]) -> None:
+        self._db_key_pending = False
+        deferred, self._db_key_deferred = self._db_key_deferred, False
+        if event.get("@type") != "ok":
+            # Not protected: say so, keep the marker and the backup's key as they were, and do not
+            # start syncing on top of a database that is still readable.
+            emit_error(
+                "Telegram could not encrypt its local database, so its messages stay readable "
+                f"on this computer. Sync is paused until it can. ({event.get('message') or 'the key was refused'})",
+                self.account_id,
+            )
+            return
+        if not self._database_is_sealed():
+            emit_error(
+                "Telegram accepted the database key but the local database is still readable on "
+                "this computer, so Shuttle does not treat it as protected. Sync is paused.",
+                self.account_id,
+            )
+            return
+        self._mark_db_encrypted()
+        self._report_db_key_current()
+        if deferred:
+            self._on_ready()
+
+    def _on_ready(self) -> None:
+        self.ready = True
+        self._ever_ready = True
+        self._ended_alerted = False
+        emit_status(self.account_id, "connected")
+        emit_event(self.account_id, "account.connected", {})
+        assert self.td
+        self.td.send({"@type": "getMe"})
+        self.td.send(
+            {
+                "@type": "loadChats",
+                "chat_list": {"@type": "chatListMain"},
+                "limit": 200,
+            }
+        )
+        self.td.send(
+            {
+                "@type": "getChats",
+                "chat_list": {"@type": "chatListMain"},
+                "limit": 200,
+            }
+        )
+        emit_event(self.account_id, "history.sync.started", {})
+        # The rest of the chat list, and the archive, load after the newest chats are read.
+        for name in ("chatListMain", "chatListArchive"):
+            self._load_chat_list(name)
+        threading.Thread(target=self._finish_history_later, daemon=True).start()
+
     def _on_auth(self, state: dict[str, Any]) -> None:
         kind = state.get("@type") or ""
         if kind == "authorizationStateWaitTdlibParameters":
@@ -503,25 +1496,14 @@ class TelegramSession:
                 )
                 emit_status(self.account_id, "awaiting_auth")
                 return
-            assert self.td
-            self.td.send(
-                {
-                    "@type": "setTdlibParameters",
-                    "database_directory": str(self.dir / "td.bin"),
-                    "files_directory": str(self.dir / "files"),
-                    "use_file_database": True,
-                    "use_chat_info_database": True,
-                    "use_message_database": True,
-                    "use_secret_chats": False,
-                    "api_id": int(api_id),
-                    "api_hash": str(api_hash),
-                    "system_language_code": "en",
-                    "device_model": "Shuttle",
-                    "system_version": "desktop",
-                    "application_version": VERSION,
-                }
-            )
+            # A store that already holds data without the marker is an unencrypted one from before
+            # keys existed: open it as it is and migrate it at Ready. A new store gets the key now.
+            keyed = self._db_key_marker.exists() or self._store_is_fresh()
+            self._send_tdlib_parameters(self._db_key if keyed else "")
         elif kind == "authorizationStateWaitPhoneNumber":
+            # A Ready login that falls back to the phone screen was ended elsewhere, or by this
+            # process (suppressed in _alert_session_ended). A fresh login never reaches here first.
+            self._alert_session_ended()
             phone = self.credentials.get("phone")
             if phone:
                 assert self.td
@@ -566,35 +1548,48 @@ class TelegramSession:
                 emit_auth("password", message="Enter your Telegram two-step password")
                 emit_status(self.account_id, "awaiting_auth")
         elif kind == "authorizationStateReady":
-            self.ready = True
-            emit_status(self.account_id, "connected")
-            emit_event(self.account_id, "account.connected", {})
-            assert self.td
-            self.td.send({"@type": "getMe"})
-            self.td.send(
-                {
-                    "@type": "loadChats",
-                    "chat_list": {"@type": "chatListMain"},
-                    "limit": 200,
-                }
-            )
-            self.td.send(
-                {
-                    "@type": "getChats",
-                    "chat_list": {"@type": "chatListMain"},
-                    "limit": 200,
-                }
-            )
-            emit_event(self.account_id, "history.sync.started", {})
-            # The rest of the chat list, and the archive, load after the newest chats are read.
-            for name in ("chatListMain", "chatListArchive"):
-                self._load_chat_list(name)
-            threading.Thread(target=self._finish_history_later, daemon=True).start()
+            if self._db_key_wanted:
+                self._db_key_wanted = False
+                self._request_db_key()
+            if self._db_key_pending:
+                # A new database is not usable until its key is set: hold the account back.
+                self._db_key_deferred = True
+                return
+            self._on_ready()
+        elif kind == "authorizationStateLoggingOut":
+            self._revoke_logging_out = True
         elif kind == "authorizationStateClosed":
+            if self._revoking:
+                if self._revoke_logout_acked or self._revoke_logging_out:
+                    self._finish_revoke(SESSION_REVOKED, self._revoked_message())
+                else:
+                    # The connection closed locally while a request was still pending: Telegram
+                    # has not said the login is gone, so a copied session may still work.
+                    self._finish_revoke(
+                        SESSION_FAILED,
+                        "Shuttle closed this Telegram login before Telegram confirmed it was "
+                        "signed out, so a copy of it may still work. Check Active Sessions in "
+                        "Telegram.",
+                    )
+            self._alert_session_ended()
             emit_status(self.account_id, "disconnected")
 
         if extra := state.get("@type"):
             log(CONNECTOR_ID, extra)
+
+    def _alert_session_ended(self) -> None:
+        if self._revoking or self._ended_alerted or not self._ever_ready:
+            return
+        self._ended_alerted = True
+        emit_event(
+            self.account_id,
+            "account.session.alert",
+            {
+                "kind": SESSION_ALERT_ENDED,
+                "message": SESSION_ALERT_MESSAGE,
+                "connector_id": CONNECTOR_ID,
+            },
+        )
 
     def _finish_history_later(self) -> None:
         time.sleep(15)
@@ -633,6 +1628,92 @@ class TelegramSession:
             # Parameters are sent from WaitTdlibParameters; nudge a dummy getAuthorizationState.
             self.td.send({"@type": "getAuthorizationState"})
 
+    # ------------------------------------------------------ sign out everywhere
+
+    REVOKE_TIMEOUT = 45.0
+
+    def revoke(self, terminate_other_sessions: bool = False) -> None:
+        """End this app's Telegram authorization, and optionally every other session.
+
+        TDLib answers asynchronously, so the replies arrive as tagged updates in `_route`. TDLib's
+        logOut is what invalidates a copied session: it closes this login on Telegram's side.
+        """
+        if not self.td or not self.ready:
+            emit_session_revoked(
+                self.account_id,
+                SESSION_FAILED,
+                "This Telegram account is not logged in here, so there is no session to end.",
+            )
+            return
+        self._revoking = True
+        self._revoke_terminate = bool(terminate_other_sessions)
+        self._revoke_other_error = ""
+        self._revoke_logout_acked = False
+        with self._revoke_lock:
+            self._revoke_done = False
+            self._revoke_logging_out = False
+            self._revoke_timer = threading.Timer(self.REVOKE_TIMEOUT, self._on_revoke_timeout)
+            self._revoke_timer.daemon = True
+            self._revoke_timer.start()
+        if self._revoke_terminate:
+            # Sends the person's phone and desktop sessions packing too. The UI says so plainly
+            # before calling this; the logout below only runs once Telegram answers.
+            self.td.send(
+                {"@type": "terminateAllOtherSessions", "@extra": {"revoke_other": True}}
+            )
+        else:
+            self._send_logout()
+
+    def _on_revoke_other(self, event: dict[str, Any]) -> None:
+        if event.get("@type") != "ok":
+            self._revoke_other_error = str(event.get("message") or "Telegram refused it")
+        self._send_logout()
+
+    def _send_logout(self) -> None:
+        if not self.td:
+            return
+        self.td.send({"@type": "logOut", "@extra": {"revoke": True}})
+
+    def _on_logout_reply(self, event: dict[str, Any]) -> None:
+        # logOut's ok means Telegram accepted it; the login is gone at authorizationStateClosed.
+        if event.get("@type") == "ok":
+            self._revoke_logout_acked = True
+            return
+        self._finish_revoke(
+            SESSION_FAILED,
+            "Telegram did not end this app's session "
+            f"({event.get('message') or 'the request failed'}). Check Active Sessions in "
+            "Telegram.",
+        )
+
+    def _revoked_message(self) -> str:
+        message = "Telegram ended this app's session. A copy of it no longer works."
+        if self._revoke_terminate and self._revoke_other_error:
+            message += (
+                " The other sessions could not all be ended ("
+                f"{self._revoke_other_error}); check Active Sessions in Telegram."
+            )
+        return message
+
+    def _on_revoke_timeout(self) -> None:
+        started = "started signing out but did not finish" if self._revoke_logging_out else "did not answer"
+        self._finish_revoke(
+            SESSION_FAILED,
+            f"Telegram {started} within {self.REVOKE_TIMEOUT:g} seconds, so this app's session may "
+            "still work. Check Active Sessions in Telegram.",
+        )
+
+    def _finish_revoke(self, status: str, message: str) -> None:
+        """Report one outcome per revoke: Telegram's answer or the timeout, whichever is first."""
+        with self._revoke_lock:
+            if self._revoke_done:
+                return
+            self._revoke_done = True
+            if self._revoke_timer is not None:
+                self._revoke_timer.cancel()
+                self._revoke_timer = None
+        emit_session_revoked(self.account_id, status, message)
+
     def _load_chat_list(self, name: str) -> None:
         self._backfill.task(
             [{"@type": "loadChats", "chat_list": {"@type": name}, "limit": 100, "@extra": {"chat_list": name}}]
@@ -645,6 +1726,10 @@ class TelegramSession:
     def _emit_chat(self, chat: dict[str, Any]) -> None:
         chat_id = chat.get("id")
         if chat_id is None:
+            return
+        # TDLib also reports chats that are in no list: the discussion group of a channel,
+        # the source of a forwarded message. Telegram's own apps never show those.
+        if not chat_in_list(chat) and int(chat_id) not in self._chats_emitted:
             return
         title = chat.get("title") or str(chat_id)
         ctype = "direct"
@@ -789,6 +1874,9 @@ class TelegramSession:
         if chat_id is not None and chat_list.get("@type") in ("chatListMain", "chatListArchive"):
             # The order changes with every message; only a pin or unpin needs the chat read again.
             cid = int(chat_id)
+            if announce and cid not in self._chats_emitted and str(position.get("order") or "0") != "0":
+                # A chat that was skipped for being in no list has just joined one.
+                self._request_chat(cid)
             pinned = bool(position.get("is_pinned")) and str(position.get("order") or "0") != "0"
             if announce and cid in self._pinned and self._pinned[cid] != pinned and str(position.get("order") or "0") != "0":
                 self._pinned[cid] = pinned
@@ -894,6 +1982,9 @@ class TelegramSession:
         photo = user.get("profile_photo")
         if isinstance(photo, dict):
             self._want_avatar("account", photo.get("small"))
+        elif user.get("id") is not None and self.td:
+            # Newer TDLib keeps the picture on the full user info, not on the user.
+            self.td.send({"@type": "getUserFullInfo", "user_id": int(user["id"]), "@extra": {"me_photo": True}})
 
     def _on_chat_photo(self, chat_id: int, photo: dict[str, Any]) -> None:
         """Fetch the pictures of the first chats; the rest wait until the app asks."""
@@ -904,8 +1995,13 @@ class TelegramSession:
 
     def _on_user(self, user: dict[str, Any]) -> None:
         name = full_name(user)
-        if user.get("id") is not None and name:
-            self._user_names[int(user["id"])] = name
+        if user.get("id") is not None:
+            uid = int(user["id"])
+            if name:
+                self._user_names[uid] = name
+            phone = user.get("phone_number")
+            if isinstance(phone, str) and phone.strip():
+                self._user_phones[uid] = phone.strip()
 
     def _sender_name(self, chat_id: int, sender: dict[str, Any]) -> Optional[str]:
         """Who wrote a message: a person, or a chat posting as itself in another one."""
@@ -981,6 +2077,18 @@ class TelegramSession:
             photo = self._chat_photo.get(chat_id)
             if photo:
                 self._want_avatar(f"chat:{chat_id}", photo.get("small"))
+
+    def _emit_outbox_read(self, chat_id: int, date: int) -> None:
+        emit_event(
+            self.account_id,
+            "message.status",
+            {
+                "remote_id": str(chat_id),
+                "message_ids": [],
+                "status": "read",
+                "through": to_rfc3339(date),
+            },
+        )
 
     def _on_message(self, msg: dict[str, Any], history: bool = False) -> None:
         chat_id = msg.get("chat_id")
@@ -1143,86 +2251,53 @@ class TelegramSession:
         send({"type": "ok", "request_id": None})
 
     def fetch_contact_profile(self, remote_id: str) -> None:
+        phone = None
         profile = {
             "username": remote_id,
-            "phone": None,
+            "phone": phone,
             "about": None,
             "business_name": None,
         }
         if self.td:
             try:
                 chat_id = int(remote_id)
+                phone = self._user_phones.get(chat_id)
+                if phone and not phone.startswith("+"):
+                    phone = f"+{phone}"
+                profile["phone"] = phone
                 self.td.send({"@type": "getChat", "chat_id": chat_id})
             except ValueError:
                 pass
         send({"type": "contact_profile", "conversation_id": remote_id, "profile": profile})
 
+    def remote_name(self, chat_id: int) -> Optional[str]:
+        """Who a chat or user is called, as far as this session has learned."""
+        return self._user_names.get(chat_id) or self._chat_facts.get(chat_id, {}).get("title")
+
     def start_call(self, remote_id: str, mode: str) -> None:
-        if not self.td:
-            emit_error("not connected")
-            return
-        try:
-            chat_id = int(remote_id)
-        except ValueError:
-            emit_error(f"invalid telegram chat id: {remote_id}")
-            return
-        call_id = str(chat_id)
-        self.td.send(
-            {
-                "@type": "createCall",
-                "user_id": chat_id,
-                "protocol": {
-                    "@type": "callProtocol",
-                    "udp_p2p": True,
-                    "udp_reflector": True,
-                    "min_layer": 65,
-                    "max_layer": 92,
-                    "library_versions": ["2.7.7"],
-                },
-                "is_video": mode == "video",
-            }
-        )
-        emit_event(
-            self.account_id,
-            "call.ringing",
-            {
-                "call_id": call_id,
-                "conversation_id": remote_id,
-                "direction": "outbound",
-                "mode": mode,
-                "status": "ringing",
-            },
-        )
+        with self._lock:
+            self._calls.start(remote_id, mode)
 
     def accept_call(self, call_id: str) -> None:
-        if not self.td:
-            return
-        try:
-            self.td.send({"@type": "acceptCall", "call_id": int(call_id)})
-        except Exception as e:
-            emit_event(self.account_id, "call.error", {"call_id": call_id, "message": str(e)})
+        with self._lock:
+            self._calls.accept(call_id)
 
     def reject_call(self, call_id: str) -> None:
-        if not self.td:
-            return
-        try:
-            self.td.send({"@type": "discardCall", "call_id": int(call_id), "is_disconnected": True, "duration": 0, "is_video": False, "connection_id": 0})
-        except Exception:
-            pass
-        emit_event(self.account_id, "call.ended", {"call_id": call_id, "status": "rejected"})
+        with self._lock:
+            self._calls.reject(call_id)
 
     def hangup_call(self, call_id: str) -> None:
-        if not self.td:
-            return
-        try:
-            self.td.send({"@type": "discardCall", "call_id": int(call_id), "is_disconnected": True, "duration": 0, "is_video": False, "connection_id": 0})
-        except Exception:
-            pass
-        emit_event(self.account_id, "call.ended", {"call_id": call_id, "status": "ended"})
+        with self._lock:
+            self._calls.hangup(call_id)
+
+    def set_call_muted(self, call_id: str, muted: bool) -> None:
+        with self._lock:
+            self._calls.mute(call_id, muted)
 
     def shutdown(self) -> None:
         self.stop.set()
         with self._lock:
+            self._calls.shutdown()
             if self._marks_dirty:
                 self._save_marks()
         if self.td:
@@ -1268,6 +2343,15 @@ def main() -> None:
                 session.submit(creds(req))
             else:
                 emit_error("not connected", account_id)
+        elif rtype == "revoke_session":
+            if session:
+                session.revoke(bool(req.get("terminate_other_sessions")))
+            else:
+                emit_session_revoked(
+                    account_id,
+                    SESSION_FAILED,
+                    "This Telegram account is not logged in here, so there is no session to end.",
+                )
         elif rtype == "sync_history":
             if session and session.ready and session.td:
                 session.td.send(
@@ -1324,6 +2408,9 @@ def main() -> None:
         elif rtype == "hangup_call":
             if session:
                 session.hangup_call(req.get("call_id") or "")
+        elif rtype == "set_call_muted":
+            if session:
+                session.set_call_muted(req.get("call_id") or "", bool(req.get("muted")))
         elif rtype == "disconnect":
             if account_id:
                 old = sessions.pop(account_id, None)

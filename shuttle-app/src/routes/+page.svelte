@@ -13,12 +13,14 @@
     reReadSpan,
     type MessageWindow,
   } from '$lib/messageWindow';
+  import { mergeHits } from '$lib/inboxSearch';
   import { setWindowTitleUnread } from '$lib/windowTitle';
   import { page } from '$app/state';
   import { onMount, tick, untrack } from 'svelte';
   import {
     addNote,
     addTodo,
+    applyMailAction,
     applyMessageOp,
     connectAccount,
     createAccount,
@@ -26,7 +28,13 @@
     createWorkspace,
     createForwardRule,
     deleteAccount,
-  discardPendingAccount,
+    discardEmailCompose,
+    getEmailAccountSettings,
+    loadComposeDrafts,
+    saveComposeDrafts,
+    setAsideComposeDrafts,
+    findSentMessage,
+    discardPendingAccount,
     deleteForwardRule,
     deletePriorityGroup,
     deleteScheduledMessage,
@@ -39,6 +47,7 @@
     getMessagePage,
     MESSAGE_PAGE_ROWS,
     listAccounts,
+    reorderAccounts,
     listConnectors,
     countConversations,
     checkForUpdate,
@@ -59,13 +68,16 @@
     setApiKey,
     scheduleMessage,
     translateText,
-    searchMessages,
+    searchInbox,
+    stopInboxSearch,
     senderContact,
     sendMessage,
+    sendEmailMessage,
     sendAttachment,
     retryMessage,
     starMessage,
     startCall,
+    acceptCall,
     startConversation,
     openWhatsAppCall,
     submitAuth,
@@ -84,6 +96,16 @@
   import CallPanel from '$lib/components/CallPanel.svelte';
   import IncomingCallCard from '$lib/components/IncomingCallCard.svelte';
   import ChatPanel from '$lib/components/ChatPanel.svelte';
+  import { primeCallAudio } from '$lib/callMedia';
+  import {
+    NO_CALL,
+    applyCallEvent,
+    callRequested,
+    dismissCall,
+    takeIncoming,
+    type CallSession,
+  } from '$lib/callSession';
+  import { callToneKind, setCallTone } from '$lib/callTones';
   import ContactDetails from '$lib/components/ContactDetails.svelte';
   import SenderProfile from '$lib/components/SenderProfile.svelte';
   import ContextMenu from '$lib/components/ContextMenu.svelte';
@@ -114,9 +136,35 @@
   import { isTauri } from '$lib/mock';
   import UpdateNotice from '$lib/components/UpdateNotice.svelte';
   import UpdatesHome from '$lib/components/UpdatesHome.svelte';
+  import SignOutEverywhere from '$lib/components/SignOutEverywhere.svelte';
   import { RELOGIN_EVENT } from '$lib/relogin';
   import { isModKey, isTypingTarget } from '$lib/shortcuts';
   import { normalizeRichText } from '$lib/richText';
+  import {
+    forwardEmailDraft,
+    isOnlyGenerated,
+    messageSnapshot,
+    quoteCore,
+    replyEmailDraft,
+    withSignature,
+  } from '$lib/email';
+  import { emailDraftPreview, plainTextToEmailHtml, sanitizeComposeHtml } from '$lib/emailHtml';
+  import {
+    createDraftStore,
+    hasRecipients,
+    mergeDrafts,
+    RESTORED,
+    sentForm,
+    settleDraft,
+    type ComposeDraft,
+    type EmailCompose,
+    type RecipientFields,
+  } from '$lib/composeDrafts';
+  import type { PendingAttachment } from '$lib/attachments';
+  import { createOutbox, type Outgoing } from '$lib/outbox';
+  import { imagesAllowed, mailPrefs } from '$lib/mailPrefs.svelte';
+  import { pendingFor, setPending } from '$lib/pendingFiles.svelte';
+  import { providerSaver } from '$lib/providerSaver';
   import { captionText, isDownloadableMedia, resolveThumbUrl } from '$lib/messageMedia';
   import { inlineSrc, orderedPosts } from '$lib/statusPreview';
   import { copyMessageMediaToClipboard, effectiveAutoDownload, mediaNameOwner, saveMessageMediaFile } from '$lib/mediaSave';
@@ -124,13 +172,14 @@
   import { initTelemetry, markAppReady } from '$lib/telemetry';
   import { selectionContext, urlsIn } from '$lib/structuredText';
   import { compareConversations, convTime } from '$lib/conversationOrder';
-  import { allDrafts, draftFor, loadUiState, saveDraft, saveUiPlace } from '$lib/uiState';
+  import { clearLegacyDrafts, legacyDrafts, loadUiState, saveUiPlace } from '$lib/uiState';
   import {
     CONNECTOR_COLORS,
     type Account,
     type AppConfig,
     type AutoDownloadGroup,
     type AttachmentPayload,
+    type EmailSendPayload,
     type CallState,
     type ConnectorInfo,
     type Conversation,
@@ -139,7 +188,10 @@
     type UpdateCheck,
     type ForwardRule,
     type ForwardRuleDraft,
+    type EmailAccountSettings,
     type MenuItem,
+    type MailAction,
+    type MailFolder,
     type Message,
     type MessageOp,
     type TranslateError,
@@ -148,7 +200,8 @@
     type ScheduledMessage,
     type SearchMessageHit,
     type SearchNameHit,
-    type SearchScope,
+    type SearchEvent,
+    type SessionAlert,
     type StatusItem,
     type Workspace,
   } from '$lib/types';
@@ -184,6 +237,8 @@
   let loadingNewer = $state(false);
   /** True while the open chat has nothing to show yet and its first read is in flight. */
   let messagesLoading = $state(false);
+  let openingRequest = 0;
+  let unreadStart = $state.raw<{ messageId: string } | null>(null);
   const MESSAGE_CACHE_CHATS = 30;
   const MESSAGE_CACHE_ROWS = 100;
   /** A chat nobody opened for this long gives its cached rows back. */
@@ -237,6 +292,7 @@
     privacy: {
       crash_reports: false,
       usage_diagnostics: false,
+      email_remote_images: false,
     },
     sleep: {
       enabled: false,
@@ -247,41 +303,128 @@
     media: { save_dir: null, ask_each_time: false, keep_days: 60 },
   });
   let selectedAccountId = $state<string | null>(null);
-  const visibleStatuses = $derived(selectedAccountId ? statusFeed.filter((s) => s.account_id === selectedAccountId) : statusFeed);
+  /** Networks (connector ids) ticked in the filter row. Empty means every network. */
+  let selectedNetworks = $state<string[]>([]);
+  const networkAccountIds = $derived(
+    selectedNetworks.length
+      ? new Set(accounts.filter((a) => selectedNetworks.includes(a.connector_id)).map((a) => a.id))
+      : null
+  );
+  const visibleStatuses = $derived(
+    selectedAccountId
+      ? statusFeed.filter((s) => s.account_id === selectedAccountId)
+      : networkAccountIds
+        ? statusFeed.filter((s) => !!s.account_id && networkAccountIds.has(s.account_id))
+        : statusFeed
+  );
   let selectedConversationId = $state<string | null>(null);
   let showArchived = $state(false);
   let selectedWorkspace = $state<string | null>(null);
   let selectedPriority = $state<string | null>(null);
-  /** Telegram folder shown in the chat list (null = every chat). */
+  /** Telegram folder or email folder shown in the chat list (null = every chat / All mail). */
   let selectedFolderId = $state<string | null>(null);
+  /** True once the person picked a folder (including All mail); false lets mail default to Inbox. */
+  let folderExplicit = false;
   let searchQuery = $state('');
   // Channels (WhatsApp newsletters) live in the Updates home instead of the chat list.
   const channelConversations = $derived(
     searchQuery ? [] : conversations.filter((c) => c.conversation_type === 'channel' && !c.archived && !(c.remote_id || '').toLowerCase().startsWith('status@'))
   );
   const hasUpdates = $derived(visibleStatuses.length > 0 || channelConversations.length > 0);
-  let searchScope = $state<SearchScope>('global');
+  /** Search every account although the sidebar or the filters narrow the list. */
+  let searchAll = $state(false);
+  /** The accounts the list is narrowed to, which search follows; null means every account. */
+  const listAccountIds = $derived(
+    selectedAccountId
+      ? [selectedAccountId]
+      : selectedNetworks.length
+        ? accounts.filter((a) => selectedNetworks.includes(a.connector_id)).map((a) => a.id)
+        : null
+  );
+  const searchAccountIds = $derived(searchAll ? null : listAccountIds);
   let searchNameHits = $state<SearchNameHit[]>([]);
   let searchGeneration = 0;
-  let pendingSearch: Promise<void> | undefined;
-  let searchLoading = $state(false);
+  /** Settles once the running search has a result to open, or has found nothing here. */
+  let searchFirstHit: Promise<void> | undefined;
+  let searchStage = $state<'idle' | 'local' | 'mail'>('idle');
   let searchError = $state('');
   let searchMessageHits = $state<SearchMessageHit[]>([]);
-  let activeCall = $state<CallState | null>(null);
-  /** An incoming call waits here until it is answered or rejected; answering opens the call window. */
-  let incomingCall = $state<CallState | null>(null);
+  let callSession = $state.raw<CallSession>(NO_CALL);
+  const activeCall = $derived(callSession.active);
+  /** An incoming call waits here until it is answered or rejected. */
+  const incomingCall = $derived(callSession.incoming);
+  const CALL_SUMMARY_MS = 10_000;
+
+  function dismissCallSummary(): void {
+    callSession = dismissCall(callSession);
+  }
+
+  $effect(() => {
+    if (callSession.endedAt === null) return;
+    const timer = setTimeout(dismissCallSummary, CALL_SUMMARY_MS);
+    return () => clearTimeout(timer);
+  });
+
+  /** Whether the active call's connector carries video (calls:video). */
+  const activeCallCarriesVideo = $derived.by(() => {
+    const current = activeCall;
+    if (!current) return false;
+    const caps = connectors.find((c) => c.id === connectorForAccount(current.account_id))?.capabilities ?? [];
+    return caps.includes('calls:video');
+  });
+  /** Audible ring for a ringing incoming call or a calling outbound call. */
+  $effect(() => {
+    setCallTone(incomingCall ? callToneKind(incomingCall) : callToneKind(activeCall));
+  });
   let draft = $state('');
-  /** Bumped whenever a parked draft is saved, so the list's "Draft:" lines re-read them. */
+  /** Subject draft for the email being written (separate from the message list's body drafts). */
+  let draftSubject = $state('');
+  /** The generated quote for the current reply, so typing and discarding can find it again. */
+  let autoReplyQuote = $state('');
+  /** A newly opened email compose conversation returns here when discarded. */
+  let emailComposeReturnId: string | null = null;
+  let emailComposeOpening = $state(false);
+  /** Bumped a moment after a draft changes, so typing never recomputes the list's "Draft:" lines. */
   let draftsTick = $state(0);
+  let draftsReady = $state(false);
+  let draftNotice: string | null = null;
+  const draftStore = createDraftStore({
+    load: loadComposeDrafts,
+    save: saveComposeDrafts,
+    setAside: setAsideComposeDrafts,
+    legacy: legacyDrafts,
+    clearLegacy: clearLegacyDrafts,
+    onRestored: claimRestored,
+    onNotice: (message) => {
+      if (message && message !== draftNotice) toast.error(message);
+      draftNotice = message;
+    },
+  });
+  const draftPreviews = new Map<string, { body: string; subject: string; email: boolean; line: string; shown: boolean }>();
   const listDrafts = $derived.by(() => {
     void draftsTick;
-    const drafts = allDrafts();
-    if (selectedConversationId) {
-      if (draft.trim()) drafts[selectedConversationId] = draft;
-      else delete drafts[selectedConversationId];
+    const lines: Record<string, string> = {};
+    for (const [id, entry] of draftStore.entries()) {
+      const subject = entry.subject?.trim() ?? '';
+      if (!entry.body.trim() && !subject) continue;
+      let hit = draftPreviews.get(id);
+      if (!hit || hit.body !== entry.body || hit.subject !== subject || hit.email !== !!entry.email) {
+        const line = entry.email
+          ? emailDraftPreview(entry.body) || subject
+          : entry.body.replace(/\s+/g, ' ').trim();
+        // A signature on its own is not something the person wrote.
+        hit = { body: entry.body, subject, email: !!entry.email, line, shown: !!subject || !isOnlyGenerated(entry.body) };
+        draftPreviews.set(id, hit);
+      }
+      if (hit.shown) lines[id] = hit.line;
     }
-    return drafts;
+    return lines;
   });
+  let draftsTickTimer: number | undefined;
+  function refreshDraftLines() {
+    window.clearTimeout(draftsTickTimer);
+    draftsTickTimer = window.setTimeout(() => draftsTick++, 400);
+  }
   /**
    * What the previous window had open. Restored once the first list load has rows to find it in,
    * which is what makes a window rebuilt from the tray come back looking like the one that left.
@@ -289,13 +432,31 @@
   let restoreConversationId: string | null = null;
   /** Effects only write the saved view after the restore, never over it with the empty defaults. */
   let hydrated = $state(false);
-  /** The message the next send answers; cleared on send, on Esc and when the chat changes. */
+  /** The message the next send answers; cleared on send and Esc, restored with an email draft. */
   let replyingTo = $state<Message | null>(null);
-  // A reply belongs to the chat it was started in.
-  $effect(() => {
-    void selectedConversationId;
-    untrack(() => (replyingTo = null));
-  });
+  let replyingToAll = $state(false);
+  /** The rest of the open email draft: forward, recipients, sender and send errors. */
+  let extra = $state.raw<Pick<EmailCompose, 'forward' | 'fields' | 'from' | 'under' | 'lost' | 'error' | 'uncertain' | 'sendId' | 'notSent' | 'sentAs'>>({});
+  /** Files that went out with a send, so they can go once it turns out to have arrived. */
+  const sentFiles = new Map<string, Set<string>>();
+  /** Chats merged while one of them was sending: their drafts move once it is done. */
+  const movedChats = new Map<string, string>();
+  /** Bumped when a whole draft is swapped in under the same chat, to remount the composer. */
+  let composeEpoch = $state(0);
+  let outgoing = $state.raw<Record<string, Outgoing>>({});
+  const outbox = createOutbox((items) => (outgoing = items));
+  /** The last discarded draft, for as long as it can be brought back. */
+  let discarded = $state.raw<{
+    id: string;
+    entry: ComposeDraft;
+    files: PendingAttachment[];
+    /** What the discard put in its place. */
+    left: ComposeDraft | null;
+    timer: number;
+    finalize: () => void;
+  } | null>(null);
+  const UNDO_DISCARD_MS = 8000;
+  let emailSettings = $state.raw<Record<string, EmailAccountSettings>>({});
   let unreadTotal = $state(0);
   let unreadCounts = $state<Record<string, number>>({});
   let editingAccount = $state<Account | null>(null);
@@ -312,7 +473,7 @@
   let authMessage = $state<string | null>(null);
   let pendingAccountId = $state<string | null>(null);
   /** Set while an existing account is being logged in again (not added). */
-  let relogin = $state<{ accountId: string; connectorId: string; name: string } | null>(null);
+  let relogin = $state<{ accountId: string; connectorId: string; name: string; mailProvider?: string } | null>(null);
   let mobileView = $state<'list' | 'thread'>('list');
   let mobileTab = $state<'inbox' | 'calendar' | 'settings'>('inbox');
   // Newer release found by the launch check or the 6-hourly check. The popover opens only for
@@ -368,6 +529,11 @@
   let menuY = $state(0);
   let menuItems = $state<MenuItem[]>([]);
   let menuAction = $state<(id: string) => void>(() => {});
+  /** The account whose "sign out everywhere" popover is open, and what launched it. */
+  let signOutAccount = $state<Account | null>(null);
+  let signOutAnchor = $state<HTMLElement | null>(null);
+  /** The last "sign out everywhere" answer, shown as a banner on its account. */
+  let sessionAlerts = $state<SessionAlert[]>([]);
   /** Messages the forward dialog sends, in chat order; empty when it is closed. */
   let forwardSources = $state<Message[]>([]);
   /** Messages the delete dialog asks about. */
@@ -382,6 +548,7 @@
   /** Message a new chat-panel note should quote (set by the message menu's "Add note"). */
   let noteDraftRef = $state<{ id: string; snippet: string } | null>(null);
   let threadView = $state<ReturnType<typeof ThreadView> | null>(null);
+  let calendarView = $state<ReturnType<typeof CalendarView> | null>(null);
   let quickSwitchOpen = $state(false);
   let focusSearchNonce = $state(0);
   let listFocusId = $state<string | null>(null);
@@ -421,15 +588,71 @@
       .map((f) => ({ id: f.id, title: f.title }));
   });
 
+  /** Mail folder/label catalogue of the selected email account. */
+  const mailFolders = $derived.by<MailFolder[]>(() => {
+    const account = accounts.find((a) => a.id === selectedAccountId);
+    if (account?.connector_id !== 'email') return [];
+    const raw = account.metadata?.mail_folders;
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((f): f is Record<string, unknown> => !!f && typeof f === 'object')
+      .filter((f) => typeof f.id === 'string' && typeof f.role === 'string')
+      .map((f) => ({
+        id: String(f.id),
+        name: typeof f.name === 'string' ? f.name : String(f.id),
+        role: String(f.role),
+        parent_id: typeof f.parent_id === 'string' ? f.parent_id : null,
+        selectable: f.selectable !== false,
+        unread: typeof f.unread === 'number' ? f.unread : 0,
+        total: typeof f.total === 'number' ? f.total : 0,
+      }));
+  });
+
+  /** The folder id that represents an email account's Inbox, when known. */
+  function mailInboxFolderId(account: Account | null | undefined): string | null {
+    if (!account || account.connector_id !== 'email') return null;
+    const folders = account.metadata?.mail_folders;
+    if (Array.isArray(folders)) {
+      for (const raw of folders) {
+        if (!raw || typeof raw !== 'object') continue;
+        const folder = raw as Record<string, unknown>;
+        if (
+          folder.role === 'inbox' &&
+          typeof folder.id === 'string' &&
+          folder.id.trim()
+        ) {
+          return folder.id;
+        }
+      }
+    }
+    const provider = account.metadata?.mail_provider;
+    return provider === 'gmail' || provider === 'imap' ? 'INBOX' : null;
+  }
+
+  /** A selected email account opens on Inbox unless the person chose another folder. */
+  function applyDefaultMailFolder() {
+    if (folderExplicit) return;
+    if (!selectedAccountId) {
+      selectedFolderId = null;
+      return;
+    }
+    const account = accounts.find((a) => a.id === selectedAccountId);
+    if (account?.connector_id === 'email') {
+      selectedFolderId = mailInboxFolderId(account);
+    }
+  }
+
   // A folder that was deleted (or belongs to another account) no longer filters the list.
   $effect(() => {
-    if (selectedFolderId && !accountFolders.some((f) => f.id === selectedFolderId)) {
+    if (!selectedFolderId) return;
+    if (!accountFolders.some((f) => f.id === selectedFolderId) && !mailFolders.some((f) => f.id === selectedFolderId)) {
       selectedFolderId = null;
       void reloadConversationList();
     }
   });
 
   async function selectFolder(id: string | null) {
+    folderExplicit = true;
     selectedFolderId = id;
     listFocusId = null;
     await reloadConversationList();
@@ -553,11 +776,33 @@
     if (searchQuery) return false;
     if (showArchived !== Boolean(conv.archived)) return false;
     if (selectedAccountId && conv.account_id !== selectedAccountId) return false;
+    if (!selectedAccountId && networkAccountIds && !networkAccountIds.has(conv.account_id)) return false;
     if (selectedWorkspace && (conv.workspace_id ?? null) !== selectedWorkspace) return false;
     if (selectedPriority && (conv.priority_group ?? null) !== selectedPriority) return false;
     if (selectedFolderId) {
-      const ids = conv.metadata?.folder_ids;
-      if (!Array.isArray(ids) || !ids.includes(selectedFolderId)) return false;
+      const chatFolders = conv.metadata?.folder_ids;
+      const mailFolders = conv.metadata?.mail_folders;
+      const inTelegramFolder = Array.isArray(chatFolders) && chatFolders.includes(selectedFolderId);
+      const inMailFolder = Array.isArray(mailFolders) && mailFolders.includes(selectedFolderId);
+      const account = accounts.find((a) => a.id === conv.account_id);
+      const localCompose =
+        account?.connector_id === 'email' &&
+        (conv.remote_id || '').startsWith('compose:') &&
+        selectedFolderId === mailInboxFolderId(account);
+      if (!inTelegramFolder && !inMailFolder && !localCompose) return false;
+    } else if (!selectedAccountId && !showArchived) {
+      // All Chats keeps email to Inbox only until a mail account is opened to pick another folder.
+      const account = accounts.find((a) => a.id === conv.account_id);
+      if (
+        account?.connector_id === 'email' &&
+        !(conv.remote_id || '').startsWith('compose:')
+      ) {
+        const inbox = mailInboxFolderId(account);
+        if (inbox) {
+          const mailFolders = conv.metadata?.mail_folders;
+          if (!Array.isArray(mailFolders) || !mailFolders.includes(inbox)) return false;
+        }
+      }
     }
     return true;
   }
@@ -655,6 +900,7 @@
       workspaceId: selectedWorkspace ?? undefined,
       priorityGroup: selectedPriority ?? undefined,
       folderId: selectedFolderId ?? undefined,
+      connectorIds: selectedAccountId ? undefined : selectedNetworks.length ? [...selectedNetworks] : undefined,
       archivedOnly: showArchived,
     };
   }
@@ -662,7 +908,7 @@
   /** Identifies what the list shows (account, workspace, priority, archived). */
   function listScopeKey(): string {
     const f = listFilterArgs();
-    return [f.accountId ?? '', f.workspaceId ?? '', f.priorityGroup ?? '', f.folderId ?? '', f.archivedOnly ? 'archived' : 'inbox'].join('|');
+    return [f.accountId ?? '', f.workspaceId ?? '', f.priorityGroup ?? '', f.folderId ?? '', (f.connectorIds ?? []).join(','), f.archivedOnly ? 'archived' : 'inbox'].join('|');
   }
 
   // List loading. `listGeneration` moves on every request and every local change to the list;
@@ -694,14 +940,16 @@
         filters.archivedOnly,
         0,
         limit,
-        filters.folderId
+        filters.folderId,
+        filters.connectorIds
       ),
       countConversations(
         filters.accountId,
         filters.workspaceId,
         filters.priorityGroup,
         filters.archivedOnly,
-        filters.folderId
+        filters.folderId,
+        filters.connectorIds
       ),
     ]);
     if (gen !== listGeneration || searchQuery) return;
@@ -779,7 +1027,8 @@
           filters.archivedOnly,
           listOffset,
           LIST_PAGE_SIZE,
-          filters.folderId
+          filters.folderId,
+          filters.connectorIds
         );
         // The list changed while this page loaded, so its offset may be stale: read it again.
         if (gen !== listGeneration) continue;
@@ -799,6 +1048,8 @@
 
   async function refresh() {
     accounts = await listAccounts();
+    if (draftsReady) draftStore.prune(accounts.map((a) => a.id));
+    applyDefaultMailFolder();
     unreadTotal = await totalUnread();
     unreadCounts = await unreadByAccount();
     workspaces = await listWorkspaces();
@@ -870,15 +1121,21 @@
 
   /** Drop the run when no chat is open. */
   function clearMessages() {
+    unreadStart = null;
     applyWindow(emptyWindow());
     loadingOlder = false;
     loadingNewer = false;
   }
 
-  async function loadMessages(convId: string) {
-    const page = await getMessagePage(convId);
-    messageCache.set(convId, page.messages);
+  async function loadMessages(convId: string, request?: number) {
+    const opening = request !== undefined;
+    const page = await getMessagePage(convId, { kind: opening ? 'open' : 'newest' });
+    if (opening && (request !== openingRequest || selectedConversationId !== convId)) return;
+    if (!page.has_newer) messageCache.set(convId, page.messages);
     if (selectedConversationId === convId) {
+      if (opening) {
+        unreadStart = page.first_unread_message_id ? { messageId: page.first_unread_message_id } : null;
+      }
       applyWindow(openWindow(page));
       messagesLoading = false;
     }
@@ -901,7 +1158,8 @@
    * of the live end (a jump into history) re-reads its own span, so no page is thrown away.
    */
   async function refreshWindow(convId: string) {
-    if (selectedConversationId !== convId) return;
+    if (selectedConversationId !== convId || messagesLoading) return;
+    const request = openingRequest;
     const held = currentWindow();
     const newest = held.messages[held.messages.length - 1];
     const deepInHistory = held.hasNewer && !!newest;
@@ -911,9 +1169,12 @@
       deepInHistory ? { kind: 'from', message_id: newest.id } : { kind: 'newest' },
       limit
     );
-    if (selectedConversationId !== convId) return;
-    applyWindow(deepInHistory ? reReadSpan(held, page) : mergeNewest(held, page));
-    messageCache.set(convId, messages);
+    if (selectedConversationId !== convId || request !== openingRequest || messagesLoading) return;
+    if (held.hasNewer !== hasNewer) return;
+    if (deepInHistory && newest.id !== messages.at(-1)?.id) return;
+    const current = currentWindow();
+    applyWindow(deepInHistory ? reReadSpan(current, page) : mergeNewest(current, page));
+    if (!hasNewer) messageCache.set(convId, messages);
   }
 
   /** The page of history above the run, read when the reader scrolls to the top. */
@@ -921,17 +1182,20 @@
     const convId = selectedConversationId;
     const oldest = messages[0];
     if (!convId || !oldest || loadingOlder || !hasOlder) return;
+    const request = openingRequest;
     loadingOlder = true;
     try {
       const page = await getMessagePage(convId, { kind: 'before', message_id: oldest.id });
-      if (selectedConversationId !== convId) return;
+      if (selectedConversationId !== convId || request !== openingRequest) return;
       applyWindow(prependOlder(currentWindow(), page));
     } catch (e) {
       // The row the page keyed on is gone; start the run again instead of leaving it stuck.
       console.error('older page failed', e);
-      await loadMessages(convId).catch(() => {});
+      if (selectedConversationId === convId && request === openingRequest) {
+        await loadMessages(convId).catch(() => {});
+      }
     } finally {
-      loadingOlder = false;
+      if (request === openingRequest) loadingOlder = false;
     }
   }
 
@@ -940,15 +1204,16 @@
     const convId = selectedConversationId;
     const newest = messages[messages.length - 1];
     if (!convId || !newest || loadingNewer || !hasNewer) return;
+    const request = openingRequest;
     loadingNewer = true;
     try {
       const page = await getMessagePage(convId, { kind: 'after', message_id: newest.id });
-      if (selectedConversationId !== convId) return;
+      if (selectedConversationId !== convId || request !== openingRequest) return;
       applyWindow(appendNewer(currentWindow(), page));
     } catch (e) {
       console.error('newer page failed', e);
     } finally {
-      loadingNewer = false;
+      if (request === openingRequest) loadingNewer = false;
     }
   }
 
@@ -964,35 +1229,109 @@
     }
   }
 
-  /** Park the open chat's unsent text and show the draft of the chat being opened. */
-  function swapDraft(nextId: string) {
-    window.clearTimeout(draftSaveTimer);
-    if (hydrated && selectedConversationId && selectedConversationId !== nextId) {
-      saveDraft(selectedConversationId, draft);
-      draftsTick++;
+  function isEmailAccount(accountId: string | null | undefined): boolean {
+    return accounts.find((a) => a.id === accountId)?.connector_id === 'email';
+  }
+
+  /** The open chat's draft, as it is stored. */
+  function snapshotDraft(id: string): ComposeDraft {
+    const conv = selectedConversation?.id === id ? selectedConversation : conversations.find((c) => c.id === id);
+    const accountId = conv?.account_id ?? draftStore.get(id)?.account_id;
+    if (!isEmailAccount(accountId)) return { account_id: accountId, body: draft };
+    const files = pendingFor(id);
+    return {
+      account_id: accountId,
+      email: true,
+      body: draft,
+      subject: draftSubject || undefined,
+      replyTo: replyingTo ? messageSnapshot(replyingTo) : undefined,
+      replyAll: replyingToAll || undefined,
+      quote: autoReplyQuote || undefined,
+      ...extra,
+      lost: files.length ? files.map((f) => f.filename) : extra.lost,
+    };
+  }
+
+  /** A held or running send owns the stored draft; the editor is locked meanwhile. */
+  function saveOpenDraft() {
+    const id = selectedConversationId;
+    if (!hydrated || !id || outbox.busy(id)) return;
+    draftStore.set(id, snapshotDraft(id));
+    refreshDraftLines();
+  }
+
+  /** Before leaving a chat: take what is in the editor and store it. */
+  function parkDraft() {
+    threadView?.flushCompose();
+    saveOpenDraft();
+  }
+
+  function showDraft(id: string | null) {
+    const entry = draftStore.get(id);
+    let files = pendingFor(id ?? undefined);
+    if (id && !files.length && entry?.attachments?.length && !outbox.busy(id)) {
+      setPending(id, entry.attachments);
+      files = entry.attachments;
     }
-    draft = draftFor(nextId);
+    draft = entry?.body ?? '';
+    draftSubject = entry?.subject ?? '';
+    replyingTo = entry?.replyTo ?? null;
+    replyingToAll = entry?.replyAll ?? false;
+    autoReplyQuote = entry?.quote ?? '';
+    extra = entry?.email
+      ? {
+          forward: entry.forward,
+          fields: entry.fields,
+          from: entry.from,
+          under: entry.under,
+          lost: files.length || entry.attachments?.length ? undefined : entry.lost,
+          error: entry.error,
+          uncertain: entry.uncertain,
+          sendId: entry.sendId,
+          notSent: entry.notSent,
+          sentAs: entry.sentAs,
+        }
+      : {};
+  }
+
+  function swapDraft(nextId: string) {
+    if (selectedConversationId === nextId) return;
+    parkDraft();
+    showDraft(nextId);
+  }
+
+  /** Swap a whole draft in under the open chat. */
+  function replaceDraft(id: string, entry: ComposeDraft | null) {
+    draftStore.set(id, entry);
+    refreshDraftLines();
+    if (selectedConversationId !== id) return;
+    showDraft(id);
+    composeEpoch++;
   }
 
   async function selectConversation(id: string, result?: Conversation) {
     if (result) startedChat = result;
-    if (selectedConversationId && !messagesLoading) messageCache.set(selectedConversationId, messages);
+    if (selectedConversationId && !messagesLoading && !hasNewer) {
+      messageCache.set(selectedConversationId, messages);
+    }
     swapDraft(id);
+    const request = ++openingRequest;
+    unreadStart = null;
     selectedConversationId = id;
     listFocusId = id;
     mobileView = 'thread';
     contactView = false;
     closeSender();
-    const cached = messageCache.get(id);
+    const conv = selectedConversation;
+    const cached = conv?.unread_count ? undefined : messageCache.get(id);
     messages = cached ?? [];
     hasOlder = false;
     hasNewer = false;
     loadingOlder = false;
     loadingNewer = false;
     messagesLoading = !cached;
-    const conv = selectedConversation;
-    const load = loadMessages(id).catch((e) => {
-      if (selectedConversationId === id) messagesLoading = false;
+    const load = loadMessages(id, request).catch((e) => {
+      if (selectedConversationId === id && request === openingRequest) messagesLoading = false;
       throw e;
     });
     if (conv) await activateAccount(conv.account_id);
@@ -1007,9 +1346,12 @@
 
   async function selectAccount(id: string | null) {
     closeSender();
+    parkDraft();
+    folderExplicit = false;
     selectedAccountId = id;
-    if (!id) searchScope = 'global';
-    selectedFolderId = null;
+    selectedNetworks = [];
+    searchAll = false;
+    selectedFolderId = id ? mailInboxFolderId(accounts.find((a) => a.id === id)) : null;
     selectedConversationId = null;
     listFocusId = null;
     showArchived = false;
@@ -1017,6 +1359,33 @@
     mobileView = 'list';
     mobileTab = 'inbox';
     await activateAccount(id);
+    await refresh();
+  }
+
+  /** Ticks or unticks one network in the filter row; several can be on at once. */
+  async function toggleNetwork(connectorId: string) {
+    closeSender();
+    parkDraft();
+    const fromAccount = accounts.find((a) => a.id === selectedAccountId)?.connector_id;
+    const all = [...new Set(accounts.map((a) => a.connector_id))];
+    // No ticks means every network is on, so the first tap turns the others' view into "all but this one".
+    const current = selectedAccountId && fromAccount ? [fromAccount] : selectedNetworks.length ? selectedNetworks : all;
+    const next = current.includes(connectorId)
+      ? current.filter((c) => c !== connectorId)
+      : [...current, connectorId];
+    // Nothing ticked, or everything ticked, is the same as no filter.
+    folderExplicit = false;
+    selectedNetworks = next.length === 0 || next.length >= all.length ? [] : next;
+    selectedAccountId = null;
+    searchAll = false;
+    selectedFolderId = null;
+    selectedConversationId = null;
+    listFocusId = null;
+    showArchived = false;
+    clearMessages();
+    mobileView = 'list';
+    mobileTab = 'inbox';
+    await activateAccount(null);
     await refresh();
   }
 
@@ -1040,16 +1409,24 @@
 
   function selectMobileTab(tab: 'inbox' | 'calendar' | 'settings') {
     closeSender();
+    parkDraft();
     mobileTab = tab;
     mobileView = 'list';
     selectedConversationId = null;
     clearMessages();
   }
 
+  async function newCalendarEvent() {
+    selectMobileTab('calendar');
+    await tick();
+    calendarView?.openNewEvent();
+  }
+
   function clearSearch() {
+    if (searchQuery) stopInboxSearch().catch(() => {});
     searchGeneration++;
-    pendingSearch = undefined;
-    searchLoading = false;
+    searchFirstHit = undefined;
+    searchStage = 'idle';
     searchError = '';
     searchQuery = '';
     searchNameHits = [];
@@ -1057,36 +1434,54 @@
   }
 
   function handleSearch(q: string) {
-    clearSearch();
+    if (!q.trim()) {
+      clearSearch();
+      searchQuery = q;
+      return q ? undefined : reloadConversationList();
+    }
+    const generation = ++searchGeneration;
+    const current = () => generation === searchGeneration;
     searchQuery = q;
-    if (!q) return reloadConversationList();
-    if (!q.trim()) return;
-    searchLoading = true;
-    const generation = searchGeneration;
-    pendingSearch = (async () => {
-      await new Promise((resolve) => window.setTimeout(resolve, 120));
-      if (generation !== searchGeneration) return;
-      const results = await searchMessages(
-        q,
-        searchScope,
-        searchScope === 'account' ? selectedAccountId ?? undefined : undefined
-      );
-      if (generation !== searchGeneration) return;
-      searchNameHits = results.names;
-      searchMessageHits = results.messages;
-    })().catch((error) => {
-      if (generation !== searchGeneration) return;
-      searchError = 'Could not search. Try again.';
-      console.error('Search failed', error);
-    }).finally(() => {
-      if (generation === searchGeneration) searchLoading = false;
+    searchError = '';
+    searchStage = 'local';
+    // The previous results stay until the first new ones, so the list does not blink while typing.
+    let fresh = false;
+    searchFirstHit = new Promise((found) => {
+      const show = (event: SearchEvent) => {
+        if (!current()) return;
+        if (event.kind === 'local_done') {
+          searchStage = event.mail ? 'mail' : 'idle';
+          found();
+          return;
+        }
+        if (!fresh) {
+          fresh = true;
+          searchNameHits = event.names;
+          searchMessageHits = [];
+        }
+        searchMessageHits = mergeHits(searchMessageHits, event.messages);
+        if (searchNameHits.length || searchMessageHits.length) found();
+      };
+      window.setTimeout(() => {
+        if (!current()) return found();
+        searchInbox(q, searchAccountIds, show)
+          .catch((error) => {
+            if (!current()) return;
+            if (!fresh) searchNameHits = searchMessageHits = [];
+            searchError = 'Could not search. Try again.';
+            console.error('Search failed', error);
+          })
+          .finally(() => {
+            if (current()) searchStage = 'idle';
+            found();
+          });
+      }, 120);
     });
-    return pendingSearch;
   }
 
-  async function handleSearchScope(scope: SearchScope) {
-    searchScope = scope;
-    if (searchQuery) await handleSearch(searchQuery);
+  function toggleSearchAll() {
+    searchAll = !searchAll;
+    if (searchQuery) void handleSearch(searchQuery);
   }
 
   async function openSearchName(hit: SearchNameHit) {
@@ -1108,7 +1503,7 @@
 
   async function submitSearch() {
     const generation = searchGeneration;
-    await pendingSearch;
+    await searchFirstHit;
     if (generation !== searchGeneration) return;
     const [name] = searchNameHits;
     const [message] = searchMessageHits;
@@ -1151,8 +1546,12 @@
 
   async function handleStartCall(mode: 'audio' | 'video') {
     if (!selectedConversation) return;
+    // Create/resume the shared call AudioContext inside this click gesture so
+    // browser echo cancellation and playback are allowed when media connects.
+    primeCallAudio();
     try {
-      activeCall = await startCall(selectedConversation.account_id, selectedConversation.id, mode);
+      const started = await startCall(selectedConversation.account_id, selectedConversation.id, mode);
+      callSession = callRequested(callSession, started, Date.now());
       contactView = false;
     } catch (e) {
       console.error(e);
@@ -1160,13 +1559,21 @@
   }
 
   /**
-   * Answer an inbound call in the embedded WhatsApp Web window on the caller's chat. GOWA has
-   * no accept route, so the web client is what joins the call; a caller with no dialable number
-   * (a group call) opens WhatsApp Web as it is.
+   * Join an inbound call. A connector that carries calls itself accepts it and the call panel
+   * takes over; legacy WhatsApp accounts without `calls:` keep the old web window fallback.
    */
   async function answerIncomingCall(call: CallState) {
-    if (incomingCall && call.call_id === incomingCall.call_id && call.account_id === incomingCall.account_id) {
-      incomingCall = null;
+    callSession = takeIncoming(callSession, call);
+    const caps = connectors.find((c) => c.id === connectorForAccount(call.account_id))?.capabilities ?? [];
+    if (caps.some((cap) => cap.startsWith('calls:'))) {
+      primeCallAudio();
+      try {
+        await acceptCall(call.account_id, call.call_id);
+        callSession = callRequested(callSession, { ...call, status: 'connecting' }, Date.now());
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : String(e));
+      }
+      return;
     }
     const digits = phoneDigitsFromRemoteId(call.remote_id ?? call.conversation_id) ?? '';
     try {
@@ -1177,12 +1584,303 @@
   }
 
   async function toggleArchived() {
+    parkDraft();
     showArchived = !showArchived;
     selectedConversationId = null;
     clearMessages();
     mobileView = 'list';
     await refresh();
   }
+
+  async function loadEmailSettings(accountId: string): Promise<EmailAccountSettings | null> {
+    try {
+      const settings = await getEmailAccountSettings(accountId);
+      emailSettings = { ...emailSettings, [accountId]: settings };
+      return settings;
+    } catch (e) {
+      console.warn('Could not read the email account settings', e);
+      return emailSettings[accountId] ?? null;
+    }
+  }
+
+  /** The signature for a reply or forward in this account, empty when it is not wanted on them. */
+  async function replySignature(accountId: string): Promise<string> {
+    // Read each time, so a change made in Settings applies to the next reply.
+    const settings = await loadEmailSettings(accountId);
+    return settings?.signature_on_reply ? settings.signature_html : '';
+  }
+
+  function sendInProgress(id: string): boolean {
+    if (!outbox.busy(id)) return false;
+    toast.error('Wait for this message to send, or press Undo first');
+    return true;
+  }
+
+  async function applyReplyQuote(msg: Message, all: boolean) {
+    const conv = selectedConversation;
+    if (!conv || sendInProgress(conv.id)) return;
+    const signature = await replySignature(conv.account_id);
+    if (selectedConversationId !== conv.id) return;
+    threadView?.flushCompose();
+    if (extra.forward) {
+      // Replying instead of forwarding: the forward can be brought back.
+      discardTo(conv.id, extra.under ?? null);
+    }
+    replyingTo = msg;
+    replyingToAll = all;
+    const quote = replyEmailDraft(msg, conv.title, !imagesAllowed(msg)).html;
+    const oldCore = autoReplyQuote ? quoteCore(autoReplyQuote) : '';
+    let next: string;
+    if (!draft.trim() || draft === autoReplyQuote) next = quote;
+    else if (oldCore && draft.includes(oldCore)) next = draft.replace(oldCore, quoteCore(quote));
+    else next = `${draft}${quote}`;
+    draft = withSignature(next, signature, quote);
+    autoReplyQuote = quote;
+    // An unanswered send stays in doubt whatever is written next.
+    extra = { ...extra, fields: null, error: extra.uncertain ? extra.error : undefined };
+    saveOpenDraft();
+    void tick().then(() => threadView?.focusComposer());
+  }
+
+  function replyMessage(msg: Message) {
+    const conv = selectedConversation;
+    const account = conv ? accounts.find((a) => a.id === conv.account_id) : null;
+    if (account?.connector_id === 'email') {
+      void applyReplyQuote(msg, false);
+      return;
+    }
+    replyingTo = msg;
+    replyingToAll = false;
+    autoReplyQuote = '';
+    void tick().then(() => threadView?.focusComposer());
+  }
+
+  function replyEmail(msg: Message) {
+    if (connectorForAccount(selectedConversation?.account_id) !== 'email') {
+      replyMessage(msg);
+      return;
+    }
+    void applyReplyQuote(msg, false);
+  }
+
+  function replyAllEmail(msg: Message) {
+    if (connectorForAccount(selectedConversation?.account_id) !== 'email') {
+      replyMessage(msg);
+      return;
+    }
+    void applyReplyQuote(msg, true);
+  }
+
+  function finishDiscard() {
+    const last = discarded;
+    if (!last) return;
+    window.clearTimeout(last.timer);
+    discarded = null;
+    last.finalize();
+  }
+
+  function undoDiscard() {
+    const last = discarded;
+    if (!last) return;
+    window.clearTimeout(last.timer);
+    discarded = null;
+    if (selectedConversationId === last.id) {
+      threadView?.flushCompose();
+      saveOpenDraft();
+    }
+    // What was written since the discard is kept beside what comes back.
+    const now = draftStore.get(last.id);
+    const typed = !!now && worthKeeping(now, []) && (!last.left || sentForm(now) !== sentForm(last.left));
+    const added = pendingFor(last.id).filter((f) => !last.left?.attachments?.some((l) => l.id === f.id));
+    setPending(last.id, [...last.files, ...added.filter((f) => !last.files.some((l) => l.id === f.id))]);
+    replaceDraft(last.id, typed ? { ...mergeDrafts(now!, last.entry), attachments: undefined, lost: undefined } : last.entry);
+  }
+
+  /** Whether dropping this draft would lose something the person did. */
+  function worthKeeping(entry: ComposeDraft, files: PendingAttachment[]): boolean {
+    const body = entry.quote ? entry.body.replace(quoteCore(entry.quote), '') : entry.body;
+    return (
+      !isOnlyGenerated(body) ||
+      files.length > 0 ||
+      hasRecipients(entry.fields) ||
+      (!!entry.subject && !entry.forward)
+    );
+  }
+
+  /**
+   * Put `next` where the open draft is, keeping the old one recoverable for a moment.
+   * `finalize` runs once it can no longer come back.
+   */
+  function discardTo(id: string, next: ComposeDraft | null, finalize: () => void = () => {}) {
+    const entry = snapshotDraft(id);
+    const files = pendingFor(id);
+    void providerSaver.cancel(id);
+    finishDiscard();
+    setPending(id, next?.attachments ?? []);
+    replaceDraft(id, next && { ...next, attachments: undefined });
+    if (!worthKeeping(entry, files)) {
+      finalize();
+      return;
+    }
+    discarded = { id, entry, files, left: next, finalize, timer: window.setTimeout(finishDiscard, UNDO_DISCARD_MS) };
+  }
+
+  /** Delete the provider draft, unless something new has been written since the discard left `left`. */
+  async function removeProviderDraft(accountId: string, id: string, left = ''): Promise<boolean> {
+    if ((draftStore.get(id)?.body ?? '') !== left) return false;
+    await providerSaver.cancel(id);
+    providerSaver.forget(id);
+    try {
+      return await discardEmailCompose(accountId, id);
+    } catch (e) {
+      console.error('discard email compose failed', e);
+      return false;
+    }
+  }
+
+  function cancelReplyEmail() {
+    const conv = selectedConversation;
+    if (!conv || sendInProgress(conv.id)) return;
+    threadView?.flushCompose();
+    const quote = autoReplyQuote;
+    let body = draft;
+    if (quote) {
+      const core = quoteCore(quote);
+      if (body === quote) body = '';
+      else if (core && body.includes(core)) body = body.replace(core, '');
+      if (isOnlyGenerated(body)) body = '';
+    }
+    sendError = null;
+    if (!isEmailAccount(conv.account_id)) {
+      replyingTo = null;
+      replyingToAll = false;
+      return;
+    }
+    const kept = snapshotDraft(conv.id);
+    const next: ComposeDraft | null = body || pendingFor(conv.id).length
+      ? { ...kept, body, replyTo: undefined, replyAll: undefined, quote: undefined, fields: undefined, attachments: pendingFor(conv.id) }
+      : null;
+    discardTo(conv.id, next, () => {
+      if (!body) void removeProviderDraft(conv.account_id, conv.id);
+    });
+  }
+
+  async function newEmail(accountId?: string) {
+    if (emailComposeOpening) return;
+    const account = accounts.find(
+      (a) =>
+        !a.disabled &&
+        a.connector_id === 'email' &&
+        (!accountId || a.id === accountId)
+    );
+    if (!account) {
+      toast.error('Add an email account first');
+      return;
+    }
+    emailComposeOpening = true;
+    try {
+      const previous = selectedConversationId;
+      const created = await startConversation(
+        account.id,
+        `compose:${crypto.randomUUID()}:`,
+        'New email'
+      );
+      emailComposeReturnId = previous && previous !== created.id ? previous : null;
+      const signature = (await loadEmailSettings(account.id))?.signature_html;
+      await selectConversation(created.id, created);
+      replaceDraft(created.id, { account_id: account.id, email: true, body: withSignature('', signature) });
+      await tick();
+      threadView?.focusComposer();
+      reloadConversationList().catch(() => {});
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+    } finally {
+      emailComposeOpening = false;
+    }
+  }
+
+  async function discardEmail() {
+    const conv = selectedConversation;
+    if (!conv || sendInProgress(conv.id)) return;
+    threadView?.flushCompose();
+    sendError = null;
+    const under = extra.forward ? (extra.under ?? null) : null;
+    const forwarding = !!extra.forward;
+    discardTo(conv.id, under, () => {
+      void removeProviderDraft(conv.account_id, conv.id, under?.body).then((removed) => {
+        if (removed && !forwarding) void leaveRemovedCompose(conv.id);
+      });
+    });
+  }
+
+  async function leaveRemovedCompose(id: string) {
+    const returnId = emailComposeReturnId;
+    emailComposeReturnId = null;
+    conversations = conversations.filter((c) => c.id !== id);
+    if (startedChat?.id === id) startedChat = null;
+    if (selectedConversationId !== id) return;
+    selectedConversationId = null;
+    messages = [];
+    if (returnId && conversations.some((c) => c.id === returnId)) await selectConversation(returnId);
+    else mobileView = 'list';
+  }
+
+  async function forwardEmail(msg: Message) {
+    const conv = selectedConversation;
+    if (!conv || !isEmailAccount(conv.account_id) || sendInProgress(conv.id)) return;
+    const signature = await replySignature(conv.account_id);
+    if (selectedConversationId !== conv.id) return;
+    threadView?.flushCompose();
+    const current = snapshotDraft(conv.id);
+    const files = pendingFor(conv.id);
+    // A forward opened over an unsent reply parks it, to come back after sending or discarding.
+    let under = current.forward ? (current.under ?? null) : null;
+    if (current.forward) {
+      discardTo(conv.id, under);
+      if (under) under = { ...under, attachments: pendingFor(conv.id) };
+    } else if (current.body || current.replyTo || files.length) {
+      under = { ...current, lost: undefined, attachments: files };
+    }
+    setPending(conv.id, []);
+    const forward = forwardEmailDraft(msg, conv.title, !imagesAllowed(msg));
+    replaceDraft(conv.id, {
+      account_id: conv.account_id,
+      email: true,
+      body: withSignature(forward.html, signature, forward.html),
+      subject: forward.subject,
+      forward: { source: messageSnapshot(msg), skip: [] },
+      from: current.from,
+      under,
+    });
+    sendError = null;
+    void tick().then(() => threadView?.focusComposer());
+  }
+
+  const emailCompose = $derived.by(() => {
+    const id = selectedConversationId ?? '';
+    const accountId = selectedConversation?.account_id ?? '';
+    return {
+      epoch: composeEpoch,
+      forward: extra.forward ?? null,
+      fields: extra.fields ?? null,
+      from: extra.from ?? '',
+      aliases: emailSettings[accountId]?.aliases ?? [],
+      busy: outgoing[id] ?? null,
+      error: extra.error ?? '',
+      uncertain: extra.uncertain ?? false,
+      lost: extra.lost ?? [],
+      // Late events from a composer that is going away must not land in the next chat.
+      onfields: (fields: RecipientFields) => {
+        if (id === selectedConversationId) extra = { ...extra, fields };
+      },
+      onfrom: (from: string) => (extra = { ...extra, from }),
+      onskip: (skip: number[]) => {
+        if (extra.forward) extra = { ...extra, forward: { ...extra.forward, skip } };
+      },
+      onundo: () => outbox.undo(id),
+      ondismisslost: () => (extra = { ...extra, lost: undefined }),
+    };
+  });
 
   async function handleSend(expanded?: string) {
     if (!draft.trim() || !selectedConversation) return;
@@ -1191,6 +1889,8 @@
     const replyTarget = replyingTo?.conversation_id === conversation.id ? replyingTo : null;
     draft = '';
     replyingTo = null;
+    replyingToAll = false;
+    autoReplyQuote = '';
     sendError = null;
     try {
       const sent = await sendMessage(conversation.account_id, conversation.id, text, replyTarget?.id);
@@ -1223,20 +1923,223 @@
           (m.status === 'failed' || m.status === 'pending')
       );
       if (!saved) {
-        draft = text;
-        if (selectedConversationId === conversation.id) replyingTo = replyTarget;
+        if (selectedConversationId === conversation.id) {
+          draft = text;
+          replyingTo = replyTarget;
+        } else {
+          draftStore.set(conversation.id, { account_id: conversation.account_id, body: text });
+          refreshDraftLines();
+        }
       }
       return;
     }
+  }
+
+  async function handleSendEmail(payload: EmailSendPayload) {
+    const conversation = selectedConversation;
+    if (!conversation || outbox.busy(conversation.id)) return;
+    const id = conversation.id;
+    const files = [...pendingFor(id)];
+    const names = files.map((f) => f.filename);
+    const before = snapshotDraft(id);
+    // A send the core never took keeps its id, so it cannot go out twice if it was taken after all.
+    const sendId = before.notSent && before.sendId ? before.sendId : crypto.randomUUID();
+    const entry: ComposeDraft = {
+      ...before,
+      attachments: files,
+      lost: undefined,
+      error: undefined,
+      uncertain: false,
+      sendId,
+      notSent: undefined,
+      sentAs: sentForm(before),
+    };
+    sentFiles.set(sendId, new Set(files.map((f) => f.id)));
+    const replyTargetId =
+      payload.reply_to_message_id ?? entry.replyTo?.id ?? entry.forward?.source.id ?? null;
+    const bodyText = payload.text.trim();
+    sendError = null;
+    extra = { ...extra, error: undefined, uncertain: false, sendId, notSent: undefined, sentAs: entry.sentAs };
+    let sent: Message | null = null;
+    const delivery = outbox.submit(id, mailPrefs.undoSeconds, async () => {
+      // Not for long: the core orders the send after a save that is on its way.
+      await Promise.race([providerSaver.cancel(id), new Promise((resolve) => setTimeout(resolve, 2000))]);
+      // Stored before the core has it, so quitting now comes back as "may have been sent".
+      draftStore.set(id, { ...entry, sending: true });
+      await draftStore.flush();
+      sent = await sendEmailMessage(conversation.account_id, id, { ...payload, reply_to_message_id: replyTargetId, client_message_id: sendId });
+    });
+    draftStore.set(id, mailPrefs.undoSeconds > 0 ? { ...entry, held: true } : entry);
+    void draftStore.flush();
+    try {
+      if (!(await delivery)) {
+        draftStore.set(id, {
+          ...entry,
+          attachments: undefined,
+          lost: names.length ? names : undefined,
+          notSent: before.notSent,
+          sendId: before.sendId,
+          sentAs: before.sentAs,
+          uncertain: before.uncertain,
+          error: before.error,
+        });
+        extra = selectedConversationId === id ? { ...extra, sendId: before.sendId, notSent: before.notSent, sentAs: before.sentAs, uncertain: before.uncertain, error: before.error } : extra;
+        moveDrafts();
+        return;
+      }
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      const uncertain = message.startsWith('send_uncertain:');
+      const error = message.replace(/^send_uncertain:\s*/, '');
+      draftStore.set(id, { ...entry, attachments: undefined, lost: names.length ? names : undefined, error, uncertain });
+      refreshDraftLines();
+      if (selectedConversationId === id) {
+        extra = { ...extra, error, uncertain };
+        moveDrafts();
+        await loadMessages(id);
+      } else {
+        moveDrafts();
+        toast.error(uncertain
+          ? 'An email may or may not have been sent. Check your Sent folder before sending it again.'
+          : `An email was not sent: ${error}`);
+      }
+      return;
+    }
+    providerSaver.forget(id);
+    const sentIds = new Set(files.map((f) => f.id));
+    setPending(id, pendingFor(id).filter((f) => !sentIds.has(f.id)));
+    const under = entry.under ?? null;
+    if (under?.attachments?.length) setPending(id, [...under.attachments, ...pendingFor(id)]);
+    replaceDraft(id, under && { ...under, attachments: undefined });
+    sentFiles.delete(sendId);
+    const merged = movedChats.has(id);
+    moveDrafts();
+    if (merged) return;
+    if (conversation.remote_id.startsWith('compose:')) emailComposeReturnId = null;
+    const row = sent as Message | null;
+    if (!row) return;
+    if (selectedConversationId === id) {
+      const exists = messages.some((m) => m.id === row.id);
+      if (!exists && hasNewer) applyWindow(openWindow(await getMessagePage(id)));
+      else if (!exists) messages = [...messages, row];
+    }
+    const subject = payload.subject?.trim();
+    const title = subject
+      ? subject.replace(/^\s*(?:(?:re|fwd|fw)\s*:\s*)+/i, '').trim() || subject
+      : conversation.title;
+    const account = accounts.find((a) => a.id === conversation.account_id);
+    const sender = account ? [{ name: account.name, email: account.identity ?? '' }] : [];
+    const recipients = (payload.to ?? []).map((email) => ({ name: '', email }));
+    patchConversation({
+      ...conversation,
+      title,
+      last_message_at: row.timestamp,
+      last_message_preview: bodyText || row.body || 'Attachment',
+      last_message_from_me: true,
+      last_message_sender_id: null,
+      last_message_sender_name: null,
+      metadata: {
+        ...(conversation.metadata ?? {}),
+        ...(sender.length ? { email_last_from: sender } : {}),
+        ...(recipients.length ? { email_last_to: recipients } : {}),
+        ...(subject ? { email_last_subject: subject } : {}),
+      },
+    });
+    const latestMessages = await getMessagePage(id);
+    if (selectedConversationId === id) {
+      applyWindow(mergeNewest(currentWindow(), latestMessages));
+    }
+  }
+
+  /** The row a draft was sent as is now known (null: there is none). */
+  function settleSend(id: string, row: Message | null) {
+    if (outbox.busy(id)) return;
+    if (selectedConversationId === id) {
+      threadView?.flushCompose();
+      saveOpenDraft();
+    }
+    const entry = draftStore.get(id);
+    if (!entry?.sendId) return;
+    const next = settleDraft(entry, row);
+    if (next === 'sent') {
+      const gone = sentFiles.get(entry.sendId);
+      const under = entry.under ?? null;
+      setPending(id, [...(under?.attachments ?? []), ...pendingFor(id).filter((f) => !gone?.has(f.id))]);
+      sentFiles.delete(entry.sendId);
+      providerSaver.forget(id);
+      replaceDraft(id, under && { ...under, attachments: undefined });
+    } else if (JSON.stringify(next) !== JSON.stringify(entry)) {
+      replaceDraft(id, next);
+    }
+    void draftStore.flush();
+  }
+
+  function settleRow(row: Message) {
+    for (const [id, entry] of draftStore.entries()) {
+      if (entry.sendId && (entry.sendId === row.id || entry.sendId === row.metadata?.client_message_id)) {
+        settleSend(id, row);
+      }
+    }
+  }
+
+  async function lookUpSend(id: string) {
+    const entry = draftStore.get(id);
+    if (!entry?.sendId || !entry.account_id || entry.notSent) return;
+    try {
+      const row = await findSentMessage(entry.account_id, entry.sendId);
+      if (draftStore.get(id)?.sendId === entry.sendId) settleSend(id, row);
+    } catch (e) {
+      console.warn('Could not look up a sent mail', e);
+    }
+  }
+
+  /** Drafts of chats that were merged away join the chat that took them in. */
+  function moveDrafts() {
+    for (const [from, into] of movedChats) {
+      if (outbox.busy(from) || outbox.busy(into)) continue;
+      movedChats.delete(from);
+      moveDraft(from, into);
+    }
+  }
+
+  /** Drafts that were read late join what was written meanwhile. */
+  function claimRestored() {
+    for (const [id] of draftStore.entries()) {
+      if (id.startsWith(RESTORED)) movedChats.set(id, id.slice(RESTORED.length));
+    }
+    moveDrafts();
+  }
+
+  function moveDraft(from: string, into: string) {
+    if (selectedConversationId === from || selectedConversationId === into) {
+      threadView?.flushCompose();
+      saveOpenDraft();
+    }
+    const orphan = draftStore.get(from);
+    const files = pendingFor(from);
+    setPending(from, []);
+    draftStore.set(from, null);
+    if (!orphan) return;
+    const target = draftStore.get(into);
+    const both = target ? mergeDrafts(target, orphan) : orphan;
+    if (files.length) setPending(into, [...pendingFor(into), ...files]);
+    replaceDraft(into, { ...both, lost: pendingFor(into).length ? undefined : both.lost });
+    void draftStore.flush();
   }
 
   async function handleRetryMessage(message: Message) {
     if (!selectedConversation) return;
     sendError = null;
     try {
-      await retryMessage(selectedConversation.account_id, selectedConversation.id, message.id);
+      const row = await retryMessage(
+        selectedConversation.account_id,
+        selectedConversation.id,
+        message.id,
+        message.metadata?.email_send_uncertain === true
+      );
+      settleRow(row);
     } catch (e) {
-      sendError = e instanceof Error ? e.message : String(e);
+      sendError = (e instanceof Error ? e.message : String(e)).replace(/^send_uncertain:\s*/, '');
     }
     await loadMessages(selectedConversation.id);
   }
@@ -1245,7 +2148,10 @@
     if (!selectedConversation) return;
     sendError = null;
     const replyTarget = replyingTo?.conversation_id === selectedConversation.id ? replyingTo : null;
+    const wasReplyAll = replyingToAll;
     replyingTo = null;
+    replyingToAll = false;
+    autoReplyQuote = '';
     try {
       await sendAttachment(selectedConversation.account_id, selectedConversation.id, {
         ...attachment,
@@ -1253,7 +2159,10 @@
       });
     } catch (e) {
       sendError = e instanceof Error ? e.message : String(e);
-      if (replyTarget && selectedConversationId === replyTarget.conversation_id) replyingTo = replyTarget;
+      if (replyTarget && selectedConversationId === replyTarget.conversation_id) {
+        replyingTo = replyTarget;
+        replyingToAll = wasReplyAll;
+      }
     }
     await loadMessages(selectedConversation.id);
   }
@@ -1271,7 +2180,7 @@
     panelOpen = true;
   }
 
-  async function handleCreateAccount(connectorId: string, name: string, credentials: Record<string, string>, accentColor: string) {
+  async function handleCreateAccount(connectorId: string, name: string, credentials: Record<string, string>, accentColor: string, mailSyncMonths?: number) {
     connecting = true;
     setupError = null;
     qrData = null;
@@ -1279,7 +2188,7 @@
     authMethod = null;
     authMessage = null;
     const account = await createAccount(connectorId, name);
-    await updateAccount(account.id, { accent_color: accentColor });
+    await updateAccount(account.id, { accent_color: accentColor, mail_sync_months: mailSyncMonths });
     pendingAccountId = account.id;
     accounts = await listAccounts();
     try {
@@ -1311,7 +2220,8 @@
   }
 
   function startRelogin(account: Account) {
-    relogin = { accountId: account.id, connectorId: account.connector_id, name: account.name };
+    const mailProvider = typeof account.metadata?.mail_provider === 'string' ? account.metadata.mail_provider : undefined;
+    relogin = { accountId: account.id, connectorId: account.connector_id, name: account.name, mailProvider };
     showSetup = true;
   }
 
@@ -1453,6 +2363,10 @@
   }
 
   function accountMenu(account: Account, x: number, y: number) {
+    // The menu closes on select, so the account row that opened it is captured here for the
+    // "sign out everywhere" popover, which must appear beside that row rather than centred.
+    const anchor =
+      (document.elementFromPoint(x, y) as HTMLElement | null) ?? document.body;
     openMenu(
       x,
       y,
@@ -1471,6 +2385,7 @@
         { id: 'sep-ws', label: '', separator: true },
         ...workspaces.map((w) => ({ id: `ws:${w.id}`, label: `Workspace: ${w.name}` })),
         { id: 'sep', label: '', separator: true },
+        { id: 'signout', label: 'Sign out everywhere…', danger: true },
         { id: 'remove', label: 'Remove account', danger: true },
       ],
       async (id) => {
@@ -1490,6 +2405,9 @@
           } catch (e) {
             console.error('wake account failed', e);
           }
+        } else if (id === 'signout') {
+          signOutAnchor = anchor;
+          signOutAccount = account;
         } else if (id.startsWith('ws:')) {
           await handleAccount(account.id, 'workspace', id.slice(3));
         } else {
@@ -1497,6 +2415,20 @@
         }
       }
     );
+  }
+
+  /** Re-read the account list after a sign-out, and drop its now-stale warning banner. */
+  async function finishedSignOut(accountId: string) {
+    dismissSessionAlert(accountId);
+    await refresh();
+  }
+
+  function dismissSessionAlert(accountId: string) {
+    sessionAlerts = sessionAlerts.filter((a) => a.accountId !== accountId);
+  }
+
+  function accountName(accountId: string): string {
+    return accounts.find((a) => a.id === accountId)?.name ?? 'This account';
   }
 
   async function handleAccount(
@@ -1509,7 +2441,11 @@
     if (action === 'remove') {
       if (!confirm(`Remove ${account.name}? Local history and the login session will be deleted.`)) return;
       await deleteAccount(id);
-      if (selectedAccountId === id) selectedAccountId = null;
+      if (selectedAccountId === id) {
+        selectedAccountId = null;
+        selectedFolderId = null;
+        folderExplicit = false;
+      }
     } else if (action === 'mute') {
       await updateAccount(id, { muted: !account.muted });
     } else if (action === 'disable' || action === 'enable') {
@@ -1580,12 +2516,76 @@
     await runMessageOp(targets, { kind });
   }
 
+  async function runMailAction(
+    action: MailAction,
+    msgs: Message[],
+    folderId?: string | null
+  ): Promise<boolean> {
+    const conv = selectedConversation;
+    if (!conv || !msgs.length) return false;
+    const targets = msgs.filter((m) => m.remote_id);
+    if (!targets.length) {
+      toast.error('Wait for the messages to finish syncing first');
+      return false;
+    }
+    try {
+      const results = await applyMailAction(
+        conv.id,
+        targets.map((m) => m.id),
+        action,
+        folderId ?? null
+      );
+      const failed = results.filter((r) => r.error);
+      if (failed.length) toast.error(failed[0].error ?? 'That mail action failed');
+      const done = new Set(results.filter((r) => !r.error).map((r) => r.message_id));
+      if (done.size) {
+        if (action === 'delete') {
+          messages = messages.filter((m) => !done.has(m.id));
+        } else if (action === 'star' || action === 'unstar') {
+          messages = messages.map((m) =>
+            done.has(m.id) ? { ...m, starred: action === 'star' } : m
+          );
+        }
+        if (
+          action === 'archive' ||
+          action === 'trash' ||
+          action === 'delete' ||
+          action === 'spam' ||
+          action === 'move' ||
+          action === 'add_label' ||
+          action === 'remove_label'
+        ) {
+          await reloadConversationList();
+        }
+        scheduleUnreadCounts();
+      }
+      return failed.length < results.length;
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e));
+      return false;
+    }
+  }
+
+  function mailFolderName(folder: MailFolder): string {
+    if (folder.role === 'category') {
+      const category = folder.name.replace(/^CATEGORY_/i, '').replace(/_/g, ' ').toLowerCase();
+      if (category) return category.replace(/^./, (c) => c.toUpperCase());
+    }
+    return folder.name || folder.role;
+  }
+
   async function runSelectionAction(action: SelectionAction, msgs: Message[]) {
+    const email = connectorForAccount(selectedConversation?.account_id) === 'email';
     if (action === 'forward') {
       forwardSources = msgs;
       return;
     }
     if (action === 'delete') {
+      if (email) {
+        threadView?.cancelSelection();
+        await runMailAction('trash', msgs);
+        return;
+      }
       deleteTargets = msgs;
       return;
     }
@@ -1595,8 +2595,12 @@
       toast.copied(msgs.length === 1 ? 'Copied 1 message' : `Copied ${msgs.length} messages`);
     } else if (action === 'star') {
       const star = !msgs.every((m) => m.starred);
-      const updated = new Map((await Promise.all(msgs.map((m) => starMessage(m.id, star)))).map((m) => [m.id, m]));
-      messages = messages.map((m) => updated.get(m.id) ?? m);
+      if (email) {
+        await runMailAction(star ? 'star' : 'unstar', msgs);
+      } else {
+        const updated = new Map((await Promise.all(msgs.map((m) => starMessage(m.id, star)))).map((m) => [m.id, m]));
+        messages = messages.map((m) => updated.get(m.id) ?? m);
+      }
     } else if (action === 'translate') {
       const withText = msgs.filter((m) => captionText(m));
       const skipped = msgs.length - withText.length;
@@ -1722,6 +2726,52 @@
     const urls = urlsIn(msg.body);
     const offered = offeredActions(actionsFor(selectedConversation), msg);
     const mine = msg.reactions?.find((g) => g.mine)?.emoji;
+    const account = accounts.find((a) => a.id === selectedConversation?.account_id);
+    const emailAccount = account?.connector_id === 'email';
+    const gmail = emailAccount && account?.metadata?.mail_provider === 'gmail';
+    const selectedMailFolders: string[] = Array.isArray(selectedConversation?.metadata?.mail_folders)
+      ? (selectedConversation!.metadata.mail_folders as string[])
+      : [];
+    const trashFolder = mailFolders.find((f) => f.role === 'trash');
+    const inTrash = !!trashFolder && selectedMailFolders.includes(trashFolder.id);
+    const moveFolders = emailAccount
+      ? mailFolders.filter(
+          (f) =>
+            f.selectable !== false &&
+            !f.id.startsWith('__') &&
+            ['inbox', 'archive', 'folder'].includes(f.role)
+        )
+      : [];
+    const labelFolders = gmail
+      ? mailFolders.filter(
+          (f) => f.selectable !== false && ['folder', 'category'].includes(f.role)
+        )
+      : [];
+    const emailItems: MenuItem[] =
+      emailAccount && msg.remote_id
+        ? [
+            { id: 'sep-mail', label: '', separator: true },
+            { id: 'mail:archive', label: 'Archive' },
+            { id: 'mail:spam', label: 'Mark as spam' },
+            { id: 'mail:trash', label: 'Move to trash' },
+            ...(inTrash
+              ? gmail
+                ? [{ id: 'mail:gmail-trash', label: 'Trash empties itself after 30 days', disabled: true }]
+                : [{ id: 'mail:delete', label: 'Delete permanently', danger: true }]
+              : []),
+            ...moveFolders.map((f) => ({
+              id: `mail:move:${f.id}`,
+              label: `Move to ${mailFolderName(f)}`,
+            })),
+            ...labelFolders.map((f) => {
+              const has = selectedMailFolders.includes(f.id);
+              return {
+                id: `mail:${has ? 'remove_label' : 'add_label'}:${f.id}`,
+                label: `${has ? 'Remove' : 'Add'} label: ${mailFolderName(f)}`,
+              };
+            }),
+          ]
+        : [];
     const deleteItems: MenuItem[] =
       offered.deleteForMe || offered.deleteForEveryone
         ? [
@@ -1746,9 +2796,20 @@
             : []),
           { id: 'copy', label: 'Copy' },
           // A message that is still sending has no WhatsApp id to answer yet.
-          ...(msg.remote_id ? [{ id: 'reply', label: 'Reply' }] : []),
+          ...(msg.remote_id
+            ? [
+                { id: 'reply', label: 'Reply' },
+                ...(connectorForAccount(selectedConversation?.account_id) === 'email'
+                  ? [
+                      { id: 'reply-all', label: 'Reply all' },
+                      { id: 'forward-email', label: 'Forward email…' },
+                    ]
+                  : []),
+              ]
+            : []),
           ...(offered.edit ? [{ id: 'edit', label: 'Edit' }] : []),
           { id: 'forward', label: 'Forward…' },
+          ...emailItems,
           { id: 'select', label: 'Select' },
           ...(selectedConversation?.conversation_type === 'group' && msg.direction === 'inbound' && msg.sender_id
             ? [{ id: 'view-contact', label: 'View contact' }]
@@ -1790,13 +2851,30 @@
           } else {
             await navigator.clipboard.writeText(msg.body);
           }
-        } else if (id === 'reply') replyingTo = msg;
+        } else if (id === 'reply') replyMessage(msg);
+        else if (id === 'reply-all') replyAllEmail(msg);
+        else if (id === 'forward-email') await forwardEmail(msg);
         else if (id === 'forward') forwardSources = [msg];
         else if (id === 'select') threadView?.startSelection(msg);
         else if (id === 'view-contact') await viewSender(msg, null, { left: x, top: y, bottom: y });
         else if (id === 'star' || id === 'unstar') {
-          const updated = await starMessage(msg.id, id === 'star');
-          messages = messages.map((m) => (m.id === msg.id ? updated : m));
+          if (emailAccount) {
+            await runMailAction(id === 'star' ? 'star' : 'unstar', [msg]);
+          } else {
+            const updated = await starMessage(msg.id, id === 'star');
+            messages = messages.map((m) => (m.id === msg.id ? updated : m));
+          }
+        } else if (id.startsWith('mail:')) {
+          const rest = id.slice(5);
+          if (rest === 'archive') await runMailAction('archive', [msg]);
+          else if (rest === 'spam') await runMailAction('spam', [msg]);
+          else if (rest === 'trash') await runMailAction('trash', [msg]);
+          else if (rest === 'delete') await runMailAction('delete', [msg]);
+          else if (rest.startsWith('move:')) await runMailAction('move', [msg], rest.slice(5));
+          else if (rest.startsWith('add_label:'))
+            await runMailAction('add_label', [msg], rest.slice(10));
+          else if (rest.startsWith('remove_label:'))
+            await runMailAction('remove_label', [msg], rest.slice(13));
         } else if (id === 'pin' || id === 'unpin') {
           const updated = await pinMessage(msg.id, id === 'pin');
           messages = messages.map((m) => (m.id === msg.id ? updated : m));
@@ -1982,9 +3060,6 @@
     void updateTrayUnread(unreadTotal);
   });
 
-  const DRAFT_SAVE_DEBOUNCE_MS = 400;
-  let draftSaveTimer: number | undefined;
-
   // The open filters, chat and half-written replies outlive the window, so the tray can rebuild
   // it without the user losing their place.
   $effect(() => {
@@ -1997,14 +3072,40 @@
   });
 
   $effect(() => {
-    const conversationId = selectedConversationId;
-    const body = draft;
-    if (!hydrated || !conversationId) return;
-    window.clearTimeout(draftSaveTimer);
-    draftSaveTimer = window.setTimeout(() => {
-      saveDraft(conversationId, body);
-      draftsTick++;
-    }, DRAFT_SAVE_DEBOUNCE_MS);
+    const id = selectedConversationId;
+    const entry = id && draftsReady ? snapshotDraft(id) : null;
+    if (!hydrated || !id || !entry) return;
+    untrack(() => {
+      if (outbox.busy(id)) return;
+      draftStore.set(id, entry);
+      refreshDraftLines();
+    });
+  });
+
+  // Drafts from an older version do not say whose they are until their chat is known.
+  $effect(() => {
+    const list = conversations;
+    if (!draftsReady || !list.length || !accounts.length) return;
+    untrack(() => {
+      const found = draftStore.identify((id) => {
+        const account = accounts.find((a) => a.id === list.find((c) => c.id === id)?.account_id);
+        return account && { account_id: account.id, ...(account.connector_id === 'email' ? { email: true } : {}) };
+      });
+      if (found) refreshDraftLines();
+    });
+  });
+
+  // Settings are read again for each mail account opened, so a change in Settings applies.
+  $effect(() => {
+    const accountId = selectedConversation?.account_id;
+    if (!accountId || !isEmailAccount(accountId)) return;
+    untrack(() => void loadEmailSettings(accountId));
+  });
+
+  $effect(() => {
+    mailPrefs.remoteImages = appConfig.privacy?.email_remote_images ?? false;
+    mailPrefs.imageSenders = appConfig.privacy?.email_image_senders ?? [];
+    mailPrefs.undoSeconds = appConfig.email_undo_send_seconds ?? 5;
   });
 
   $effect(() => {
@@ -2027,6 +3128,21 @@
     phoneQuery.addEventListener('change', syncPhone);
     window.addEventListener('resize', measureExtras);
     window.addEventListener('keydown', handleGlobalKeydown);
+    mailPrefs.onallowsender = () => {
+      const next = {
+        ...appConfig,
+        privacy: { ...appConfig.privacy, email_image_senders: [...mailPrefs.imageSenders] },
+      };
+      void saveAppConfig(next).then((saved) => (appConfig = saved)).catch((e) => toast.error(String(e)));
+    };
+    // The window can be hidden or torn down at any moment: write what is pending first.
+    const flushDrafts = () => {
+      if (document.visibilityState === 'visible') return;
+      parkDraft();
+      void draftStore.flush();
+    };
+    document.addEventListener('visibilitychange', flushDrafts);
+    window.addEventListener('pagehide', flushDrafts);
     listConnectors().then((c) => (connectors = c));
     void checkForNewRelease(true);
     const updateTimer = setInterval(() => void checkForNewRelease(false), 6 * 60 * 60 * 1000);
@@ -2042,15 +3158,27 @@
       selectedWorkspace = saved.workspaceId;
       selectedAccountId = saved.accountId;
       restoreConversationId = saved.conversationId;
-      hydrated = true;
       void currentCall()
         .then((call) => {
           if (!call) return;
-          if (call.direction === 'inbound') incomingCall = call;
-          else activeCall = call;
+          const kind = call.status === 'connected' ? 'call.connected' : 'call.ringing';
+          // When it connected is not known here, and a wrong duration is worse than none.
+          callSession = { ...applyCallEvent(callSession, kind, call, Date.now()), connectedAt: null };
         })
         .catch(() => {});
-      refresh();
+      // Drafts come first, so restoring the open chat restores what was being written.
+      void draftStore.load().then(() => {
+        hydrated = true;
+        draftsReady = true;
+        draftsTick++;
+        claimRestored();
+        for (const [id, entry] of draftStore.entries()) {
+          if (entry.notSent && entry.error) {
+            toast.error(`An email was not sent${entry.subject ? `: ${entry.subject}` : ''}. It is still in your drafts.`);
+          } else void lookUpSend(id);
+        }
+        return refresh();
+      });
     }
     void markAppReady(Math.round(performance.now() - startedAt));
 
@@ -2071,6 +3199,19 @@
       if (event.kind === 'account.error') {
         setupError = typeof event.payload.message === 'string' ? event.payload.message : 'Connection failed';
         connecting = false;
+      }
+      if (event.kind === 'account.session.alert') {
+        // Another client used this account's keys, or the network ended the login. Keep one
+        // banner per account: a fighting duplicate session can fire the same warning repeatedly.
+        const accountId = typeof event.payload.account_id === 'string' ? event.payload.account_id : '';
+        const message = typeof event.payload.message === 'string' ? event.payload.message : '';
+        const alert = typeof event.payload.alert === 'string' ? event.payload.alert : 'session';
+        if (accountId) {
+          sessionAlerts = [
+            { accountId, alert, message },
+            ...sessionAlerts.filter((a) => a.accountId !== accountId),
+          ];
+        }
       }
       if (event.kind === 'media.downloaded' || event.kind === 'media.social') {
         const msg = event.payload.message as Message | undefined;
@@ -2177,6 +3318,21 @@
           }
         }
       }
+      if (event.kind === 'account.mail_folders') {
+        const accountId = event.payload.account_id;
+        const folders = event.payload.folders;
+        if (typeof accountId === 'string' && Array.isArray(folders)) {
+          accounts = accounts.map((a) =>
+            a.id === accountId ? { ...a, metadata: { ...a.metadata, mail_folders: folders } } : a
+          );
+          if (!folderExplicit && (!selectedAccountId || accountId === selectedAccountId)) {
+            if (selectedAccountId === accountId) {
+              selectedFolderId = mailInboxFolderId(accounts.find((a) => a.id === accountId));
+            }
+            scheduleInboxReload();
+          }
+        }
+      }
       if (event.kind === 'account.folders') {
         const accountId = event.payload.account_id;
         const folders = event.payload.folders;
@@ -2203,13 +3359,41 @@
       if (event.kind === 'message.updated') {
         const msg = event.payload.message as Message | undefined;
         const convId = event.payload.conversation_id ?? msg?.conversation_id;
-        if (msg && convId === selectedConversationId) upsertMessage(msg);
+        if (msg?.direction === 'outbound') settleRow(msg);
+        if (msg && convId === selectedConversationId) {
+          upsertMessage(msg);
+          if (
+            msg.status === 'failed' &&
+            msg.direction === 'outbound' &&
+            msg.conversation_id === selectedConversationId &&
+            connectorForAccount(selectedConversation?.account_id) === 'email' &&
+            !outgoing[msg.conversation_id] &&
+            !draft.trim()
+          ) {
+            const html = msg.metadata?.email_html;
+            draft =
+              typeof html === 'string' && html.trim()
+                ? sanitizeComposeHtml(html, !imagesAllowed(msg))
+                : plainTextToEmailHtml(msg.body);
+            const subject = msg.metadata?.email_subject;
+            if (typeof subject === 'string' && subject.trim()) draftSubject = subject;
+            extra = {
+              ...extra,
+              sendId: msg.id,
+              notSent: undefined,
+              sentAs: sentForm({ body: draft, subject: draftSubject }),
+              uncertain: msg.metadata?.email_send_uncertain === true,
+            };
+          }
+        }
       }
       if (event.kind === 'message.reactions') {
         applyReactionUpdates(event.payload);
       }
       if (event.kind === 'message.removed') {
         const messageId = event.payload.message_id;
+        // The sent copy that already synced took the place of the row a draft points at.
+        for (const [id, entry] of draftStore.entries()) if (entry.sendId === messageId) void lookUpSend(id);
         if (
           typeof messageId === 'string' &&
           event.payload.conversation_id === selectedConversationId &&
@@ -2232,11 +3416,19 @@
         const convId = event.payload.conversation_id;
         const intoId = event.payload.into_conversation_id;
         if (typeof convId === 'string') {
+          // Before the list forgets the chat, while its draft can still be read.
+          if (typeof intoId === 'string' && intoId) {
+            movedChats.set(convId, intoId);
+            moveDrafts();
+          } else {
+            draftStore.set(convId, null);
+          }
           conversations = conversations.filter((c) => c.id !== convId);
           noteLocalListChange();
           if (listFocusId === convId) listFocusId = null;
           if (selectedConversationId === convId) {
             if (typeof intoId === 'string' && intoId) {
+              selectedConversationId = null;
               await selectConversation(intoId);
             } else {
               selectedConversationId = null;
@@ -2254,20 +3446,10 @@
         }
         await refresh();
       }
-      if (event.kind === 'call.ringing' || event.kind === 'call.connected') {
+      if (event.kind.startsWith('call.')) {
         const call = event.payload as unknown as CallState;
-        // An incoming call waits in a notification card; answering is what opens the window.
-        if (call.direction === 'inbound') incomingCall = call;
-        else activeCall = call;
-      }
-      if (event.kind === 'call.ended' || event.kind === 'call.error') {
-        const ended = event.payload as unknown as CallState;
-        const sameAccount = (call: CallState | null) => !!call && ended?.account_id === call.account_id;
-        if (incomingCall && sameAccount(incomingCall) && ended?.call_id === incomingCall.call_id) {
-          incomingCall = null;
-        } else if (activeCall && sameAccount(activeCall) && (ended?.call_id === activeCall.call_id || ended?.conversation_id === activeCall.conversation_id)) {
-          activeCall = null;
-        }
+        if (event.kind === 'call.error' && call?.message) toast.error(call.message);
+        if (call) callSession = applyCallEvent(callSession, event.kind, call, Date.now());
       }
       if (event.kind === 'chat.synced') {
         const remote = event.payload.remote_id;
@@ -2312,7 +3494,11 @@
       window.clearTimeout(inboxReloadTimer);
       window.clearTimeout(unreadCountsTimer);
       window.clearTimeout(profileTimer);
-      window.clearTimeout(draftSaveTimer);
+      window.clearTimeout(draftsTickTimer);
+      document.removeEventListener('visibilitychange', flushDrafts);
+      window.removeEventListener('pagehide', flushDrafts);
+      mailPrefs.onallowsender = null;
+      void draftStore.flush();
       unsub.then((fn) => fn());
     };
   });
@@ -2410,16 +3596,42 @@
           <button type="button" onclick={() => startRelogin(signedOutAccount)}>Log in again</button>
         </div>
       {/if}
+      {#each sessionAlerts as alert (alert.accountId)}
+        <div class="session-alert" role="alert">
+          <span>
+            <strong>{accountName(alert.accountId)}</strong>
+            {alert.message}
+          </span>
+          <div class="session-alert-actions">
+            <button
+              type="button"
+              onclick={(e) => {
+                // The popover opens beside this button, the element that launched it.
+                signOutAnchor = e.currentTarget;
+                signOutAccount = accounts.find((a) => a.id === alert.accountId) ?? null;
+              }}
+            >
+              Sign out everywhere
+            </button>
+            <button type="button" class="dismiss" onclick={() => dismissSessionAlert(alert.accountId)}>
+              Dismiss
+            </button>
+          </div>
+        </div>
+      {/each}
       <ConversationList
         {conversations}
         drafts={listDrafts}
         {accounts}
         selectedAccountId={selectedAccountId}
+        {selectedNetworks}
+        ontogglenetwork={toggleNetwork}
         selectedId={selectedConversationId}
         {searchQuery}
-        searchScope={searchScope}
+        searchFiltered={!!listAccountIds}
+        {searchAll}
         {searchNameHits}
-        {searchLoading}
+        {searchStage}
         {searchError}
         {searchMessageHits}
         onsearchname={openSearchName}
@@ -2428,7 +3640,7 @@
         loadingMore={listLoadingMore}
         onloadmore={loadMoreConversations}
         onsearch={handleSearch}
-        onsearchscope={handleSearchScope}
+        onsearchall={toggleSearchAll}
         onsearchhit={jumpToSearchHit}
         onselect={selectConversation}
         onstartchat={openStartedChat}
@@ -2437,6 +3649,8 @@
         onarchivedtoggle={toggleArchived}
         onrefresh={refresh}
         oncompose={() => {}}
+        oncomposeemail={(accountId) => void newEmail(accountId)}
+        onnewevent={() => void newCalendarEvent()}
         oncontext={convMenu}
         {channelColor}
         datetimeFormat={appConfig.appearance.datetime_format || '12h_full'}
@@ -2444,6 +3658,7 @@
         highlightId={listFocusId}
         updates={isPhone && hasUpdates ? updatesHome : undefined}
         folders={accountFolders}
+        {mailFolders}
         selectedFolderId={selectedFolderId}
         onfolderselect={selectFolder}
       />
@@ -2464,6 +3679,15 @@
         onconfig={persistConfig}
         onapikey={persistApiKey}
         onaccount={handleAccount}
+        onaccountmove={async (id, direction) => {
+          const ids = accounts.map((a) => a.id);
+          const from = ids.indexOf(id);
+          const to = from + direction;
+          if (from < 0 || to < 0 || to >= ids.length) return;
+          [ids[from], ids[to]] = [ids[to], ids[from]];
+          await reorderAccounts(ids);
+          await refresh();
+        }}
         onaccountpatch={async (id, patch) => {
           await updateAccount(id, patch);
           await refresh();
@@ -2519,12 +3743,16 @@
           await restoreBackup(path.trim(), password);
         }}
         onaccountmenu={accountMenu}
+        onsignout={(account, anchor) => {
+          signOutAnchor = anchor;
+          signOutAccount = account;
+        }}
       />
     </div>
 
     {#if calendarOpen}
       <div class="calendar-pane">
-        <CalendarView onopenchat={openChatFromCalendar} />
+        <CalendarView bind:this={calendarView} onopenchat={openChatFromCalendar} />
       </div>
     {/if}
 
@@ -2536,6 +3764,7 @@
         bind:this={threadView}
         conversation={selectedConversation}
         {messages}
+        {unreadStart}
         loading={messagesLoading}
         hasolder={hasOlder}
         hasnewer={hasNewer}
@@ -2544,13 +3773,23 @@
         onloadnewer={loadNewer}
         {accounts}
         {draft}
+        {draftSubject}
         ondraft={(v) => (draft = v)}
+        ondraftsubject={(v) => (draftSubject = v)}
         onsend={handleSend}
+        onsendemail={handleSendEmail}
         onsendattachment={handleSendAttachment}
         onretry={handleRetryMessage}
         onsendlater={handleSendLater}
         {replyingTo}
-        oncancelreply={() => (replyingTo = null)}
+        {replyingToAll}
+        {emailCompose}
+        onundodiscard={discarded && discarded.id === selectedConversationId ? undoDiscard : null}
+        oncancelreply={cancelReplyEmail}
+        ondiscardemail={discardEmail}
+        onreplyemail={replyEmail}
+        onreplyallemail={replyAllEmail}
+        onforwardemail={forwardEmail}
         onjumptomessage={jumpToMessage}
         showBack={mobileView === 'thread'}
         onback={() => { closeSender(); mobileView = 'list'; }}
@@ -2585,6 +3824,21 @@
     </div>
   </main>
 </div>
+
+{#if signOutAccount && signOutAnchor}
+  <SignOutEverywhere
+    anchor={signOutAnchor}
+    account={signOutAccount}
+    onclose={() => {
+      signOutAccount = null;
+      signOutAnchor = null;
+    }}
+    ondone={() => {
+      const id = signOutAccount?.id;
+      if (id) void finishedSignOut(id);
+    }}
+  />
+{/if}
 
 <ContextMenu
   open={menuOpen}
@@ -2695,15 +3949,21 @@
   />
 {/if}
 
-<CallPanel call={activeCall} onclose={() => (activeCall = null)} />
+<CallPanel
+  call={activeCall}
+  carriesVideo={activeCallCarriesVideo}
+  connectedAt={callSession.connectedAt}
+  endedAt={callSession.endedAt}
+  ended={callSession.endedAt !== null}
+  endedStatus={callSession.endedStatus}
+  onclose={dismissCallSummary}
+/>
 
 <IncomingCallCard
   call={incomingCall}
   onanswer={answerIncomingCall}
   onclose={(closed) => {
-    if (incomingCall && closed.call_id === incomingCall.call_id && closed.account_id === incomingCall.account_id) {
-      incomingCall = null;
-    }
+    callSession = takeIncoming(callSession, closed);
   }}
 />
 
@@ -2907,6 +4167,37 @@
     color: #fff;
     background: var(--accent, #c8643f);
     cursor: pointer;
+  }
+  .session-alert {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 10px 12px 0;
+    padding: 8px 10px;
+    border-radius: 10px;
+    border-left: 3px solid #f59e0b;
+    font-size: 13px;
+    line-height: 1.4;
+    background: color-mix(in srgb, #f59e0b 14%, transparent);
+  }
+  .session-alert-actions {
+    display: flex;
+    gap: 6px;
+    justify-content: flex-end;
+  }
+  .session-alert button {
+    flex-shrink: 0;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 5px 10px;
+    font: inherit;
+    color: inherit;
+    background: transparent;
+    cursor: pointer;
+  }
+  .session-alert button.dismiss {
+    border-color: transparent;
+    opacity: 0.7;
   }
 
   .org-filters {

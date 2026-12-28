@@ -1,5 +1,7 @@
 <script lang="ts">
   /** A short row of a Telegram account's chat folders. "All" shows every chat again. */
+  import { dragScroll } from '$lib/dragScroll';
+
   interface Folder {
     id: string;
     title: string;
@@ -23,7 +25,7 @@
   }
 </script>
 
-<div class="folder-bar" bind:this={rowEl} onwheel={wheel} role="tablist" aria-label="Telegram folders">
+<div class="folder-bar" bind:this={rowEl} onwheel={wheel} use:dragScroll role="tablist" aria-label="Telegram folders">
   <button
     type="button"
     role="tab"
@@ -49,9 +51,15 @@
   .folder-bar {
     display: flex;
     gap: 6px;
-    padding: 8px 12px 2px;
+    flex: 0 0 auto;
+    min-height: fit-content;
+    padding: 8px 12px 4px;
     overflow-x: auto;
+    overflow-y: hidden;
     scrollbar-width: none;
+    touch-action: pan-x;
+    overscroll-behavior-x: contain;
+    user-select: none;
     background: var(--bg-panel);
   }
 
@@ -62,12 +70,14 @@
   .chip {
     flex: 0 0 auto;
     max-width: 140px;
+    min-height: 28px;
+    line-height: 1.3;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     border: 0;
     border-radius: 999px;
-    padding: 4px 11px;
+    padding: 5px 12px;
     font: inherit;
     font-size: 12.5px;
     color: inherit;

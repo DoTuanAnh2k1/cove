@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import stat
@@ -227,6 +228,27 @@ def emit_error(message: str, account_id: Optional[str] = None) -> None:
     send(payload)
 
 
+# How far a "sign out everywhere" got. The core shows the message as written; a connector only
+# says "revoked" when the network itself confirmed the session is no longer valid.
+SESSION_REVOKED = "revoked"
+SESSION_REQUESTED = "requested"
+SESSION_FAILED = "failed"
+SESSION_UNSUPPORTED = "unsupported"
+
+
+def emit_session_revoked(
+    account_id: str, status: str, message: Optional[str] = None
+) -> None:
+    payload: dict[str, Any] = {
+        "type": "session_revoked",
+        "account_id": account_id,
+        "status": status,
+    }
+    if message:
+        payload["message"] = message
+    send(payload)
+
+
 def req_account_id(req: dict[str, Any], fallback: Optional[str] = None) -> Optional[str]:
     aid = req.get("account_id") or fallback
     return str(aid) if aid else None
@@ -258,6 +280,45 @@ def emit_telemetry(
 def creds(req: dict[str, Any]) -> dict[str, Any]:
     raw = req.get("credentials") or {}
     return raw if isinstance(raw, dict) else {}
+
+
+def session_credentials(req: dict[str, Any]) -> dict[str, Any]:
+    """The request's credentials plus `session_blob`, which the core unsealed for this connector."""
+    merged = dict(creds(req))
+    blob = req.get("session_blob")
+    if isinstance(blob, str) and blob:
+        merged["session_blob"] = blob
+    return merged
+
+
+def session_from(credentials: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """The saved session the core passed with the credentials, or None when there is none.
+
+    The core seals the session on disk and unseals it here, so a connector never sees a
+    session file and never writes one.
+    """
+    raw = credentials.get("session_blob")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        data = json.loads(base64.b64decode(raw, validate=True))
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def save_session(account_id: str, data: dict[str, Any]) -> None:
+    """Hand a refreshed session to the core, which seals it. Failures never break the login."""
+    if not data:
+        return
+    payload = json.dumps(data, sort_keys=True, default=str).encode("utf-8")
+    send(
+        {
+            "type": "session_save",
+            "account_id": account_id,
+            "data_base64": base64.b64encode(payload).decode("ascii"),
+        }
+    )
 
 
 def file_lock_exclusive(f) -> None:

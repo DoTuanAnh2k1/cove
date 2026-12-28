@@ -198,13 +198,14 @@ pub struct Message {
     pub reply: Option<ReplyPreview>,
 }
 
-/// Where a message page starts. Every anchor but `Newest` names a message the caller already
-/// holds, so the page picks up at the same total order the database pages on.
+/// Where a message page starts. Message IDs pick up in the database's total order.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MessageAnchor {
     /// The newest messages of the chat.
     Newest,
+    /// Around the first unread message, or the newest messages if everything is read.
+    Open,
     /// Strictly older than the named message.
     Before { message_id: String },
     /// The named message and older ones (re-reading a window the reader already holds).
@@ -221,6 +222,8 @@ pub struct MessagePage {
     pub messages: Vec<Message>,
     pub has_older: bool,
     pub has_newer: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_unread_message_id: Option<String>,
 }
 
 /// What a reply's quote block shows. Built from the stored original when it exists, else from
@@ -349,14 +352,8 @@ pub struct SearchMessageHit {
     pub message: Message,
     pub conversation: Conversation,
     pub matched_filename: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SearchScope {
-    Global,
-    Account,
-    Conversation,
+    /// Matched only by allowing a one-letter slip, so it belongs below the real matches.
+    pub typo: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -367,9 +364,19 @@ pub enum SearchNameHit {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Results found so far that were not handed over before.
 pub struct SearchResults {
     pub names: Vec<SearchNameHit>,
     pub messages: Vec<SearchMessageHit>,
+}
+
+/// What an inbox search sends to the window while it runs.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SearchEvent {
+    Found(SearchResults),
+    /// Everything stored on this device has been searched; `mail` says mail servers are next.
+    LocalDone { mail: bool },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -384,6 +391,13 @@ pub struct CallState {
     pub mode: String,
     pub status: String,
     pub remote_name: Option<String>,
+    /// Why a call could not start or continue, on `call.error`. Shown to the person, so it must
+    /// be a sentence rather than a code.
+    pub message: Option<String>,
+    /// Loopback websocket that carries browser audio PCM and H.264 video between GOWA and
+    /// the webview. Present for audio and video WhatsApp calls; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -584,8 +598,25 @@ pub struct BackupManifest {
     pub includes_media: bool,
 }
 
+/// One file the email composer sends with the HTML body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailAttachmentInput {
+    pub filename: String,
+    #[serde(default)]
+    pub mime: Option<String>,
+    pub data_base64: String,
+}
+
+/// One recipient suggestion from saved contacts and the account's email history.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EmailContact {
+    pub name: String,
+    pub email: String,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AccountPatch {
+    pub mail_sync_months: Option<u32>,
     pub accent_color: Option<String>,
     pub name: Option<String>,
     pub muted: Option<bool>,
@@ -621,4 +652,21 @@ pub struct ConversationPatch {
     pub clear_receipts: Option<bool>,
     /// Replaces the chat's overrides (unset groups inherit the account's choice).
     pub auto_download: Option<AutoDownloadPrefs>,
+}
+
+/// Per-account email identity and signature, stored in the account's metadata.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct EmailAccountSettings {
+    pub display_name: String,
+    pub signature_html: String,
+    pub signature_on_reply: bool,
+    pub aliases: Vec<String>,
+}
+
+/// What `unsubscribe_email` did: finished, or a page the person has to open.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UnsubscribeOutcome {
+    pub done: bool,
+    pub open_url: Option<String>,
 }

@@ -20,6 +20,7 @@ shuttle/
 ├── app.sqlite               # connectors, accounts, org tables, app settings, installation id
 ├── app.sqlite-wal
 ├── app.sqlite-shm
+├── compose-drafts.enc       # unsent email drafts with their attachments, sealed with the install key
 ├── accounts/
 │   └── <account-id>/
 │       ├── inbox.sqlite     # that account's conversations, messages, contacts
@@ -36,7 +37,7 @@ shuttle/
 │   ├── signal/<account>/    # signal-cli config
 │   ├── messenger/<account>/ # fbchat session cookies (0600)
 │   ├── instagram/<account>/ # instagrapi session (0600)
-│   └── email/               # no extra files; password is in the keyring
+│   └── email/<account>/     # session.enc (mail sync index) and send-journal.enc (recent sends), sealed
 ├── gowa/                    # WhatsApp GOWA process state + WhatsApp session DB
 ├── cache/
 └── logs/
@@ -56,8 +57,9 @@ shuttle/
 | WhatsApp sync state (backfilled chats, per-chat cursors, imported history dump names, dumps re-read for reactions and for reply links, chats checked for reply links) | JSON | `connectors/whatsapp/<account-id>/sync-state.json` |
 | Telegram session | TDLib own DB | `connectors/telegram/<account>/` |
 | Signal identity keys | signal-cli files | `connectors/signal/<account>/config/` |
-| Messenger / Instagram sessions | pickle / JSON | `connectors/<network>/<account>/` mode `0600` |
-| Email | none on disk besides keyring | IMAP/SMTP over TLS |
+| Messenger / Instagram sessions | JSON | `connectors/<network>/<account>/` mode `0600` |
+| [Email](email.md) sync index and send journal | sealed files; credentials in the secret store | `connectors/email/<account>/session.enc` and `send-journal.enc` |
+| Unsent email drafts with attachments (at most 16 MB) | one sealed JSON file | `compose-drafts.enc` |
 | Downloaded media, avatars and message previews | files on disk (app-private cache) | **`<data dir>/media_cache/<account id>/{media,avatars,thumbs}`**. Message rows store the path (`media_path`, `thumbnail_path`), size and MIME in `metadata`, not blobs. See [Media cache and saved media](#media-cache-and-saved-media). |
 | Saved media (only what you explicitly save) | files on disk | The **save folder** (Settings → Media & storage), default `<Documents>/shuttle`. |
 
@@ -133,7 +135,7 @@ Downloaded is not saved. Every download (automatic or on demand: images, videos,
 ```
 <data dir>/media_cache/<account id>/
   media/    downloaded message and status media (what retention cleans up)
-  avatars/  profile photos
+  avatars/  profile photos (an empty file: WhatsApp said there is none; asked again after 7 days)
   thumbs/   WhatsApp's own tiny previews, written from history dumps (kept; never cleaned by retention)
 ```
 
@@ -159,25 +161,39 @@ Media transfers use 64 KiB chunks and publish a file only after the transfer fin
 
 **In place**
 
+- Core databases (`app.sqlite`, `accounts/*/inbox.sqlite`, `calendar/calendar.sqlite`), Instagram and Messenger sessions (`session.enc`), Telegram's TDLib database and WhatsApp's `whatsapp.db` and `chatstorage.db` are encrypted at rest under keys derived (HKDF-SHA256) from one random install key in the OS keyring entry `data-key` (service `com.shuttle.app`). Databases use SQLCipher with a raw key, so opening costs no key stretching. A plaintext file from an older build is encrypted once on first open with a verified export and crash-safe rename; an interrupted run can leave `<file>.enc-migrating` or `<file>.plaintext-bak`, which the next start resolves.
+- Measured cost on one machine: about +5 MB binary, no measurable change opening a chat on a 113 MB inbox, roughly +50 to +140% on tiny insert and read micro-benchmarks, and about 4x CPU on GOWA small autocommit writes. Idle CPU and RSS are unchanged.
+
 - Data directory and connector session dirs are created with mode **0700** on Unix.
 - Secret files (keyring fallback, Instagram/Messenger sessions) use mode **0600**.
 - OS secret stores: **Windows Credential Manager**, **macOS Keychain**, **Linux Secret Service** (`libsecret` / GNOME Keyring / KWallet).
 - Sidecars are separate processes. The WebView cannot spawn them or read the filesystem.
 - Connector protocol is stdin/stdout JSON, not a LAN HTTP API (GOWA is bound to `127.0.0.1` with basic auth).
-- Email uses TLS (`IMAP4_SSL`, SMTP `STARTTLS`).
+- Email uses HTTPS for Gmail and Graph, implicit TLS for IMAP, and STARTTLS or implicit TLS on port 465 for SMTP.
 - SMS/2FA codes are not persisted in the keyring.
 - Deleting an account stops the sidecar, drops that account’s inbox database (`accounts/<id>/`), removes `connectors/<id>/<account>/`, and deletes the keyring item.
 - Native notifications go through the OS notification service (`notify-rust`); message bodies in those toasts are a short preview (first 180 characters).
 - Backups are encrypted with a user passphrase via `age`; export and restore run entirely in Rust, not in the WebView.
 
+After a restore from another install, `secrets/restore-previous-key.enc` holds the backup's key, sealed under this install's key, until every connector store has been re-keyed. If the keyring cannot be read, Shuttle does not create a new key; with `secrets/data-key` present and sealed data on disk it uses only the key that opens the data.
+
 **Not yet**
 
-- The **message databases and `config.json` are not encrypted at rest**. Anyone with OS access to your user account can read `app.sqlite`, `accounts/*/inbox.sqlite`, and theme/notification prefs. Full-disk encryption (BitLocker, FileVault, LUKS) is the practical protection.
-- Linux without a running Secret Service falls back to a **0600 JSON file**, which is permission-protected, not encrypted.
+- `config.json` and the `secrets/*.json` fallback are not encrypted. `config.json` holds no API keys or chat data. The fallback exists only where the OS has no credential store, and the install key itself falls back there too.
+- **Same-user malware.** The message, calendar and WhatsApp databases, sessions and the Telegram database are encrypted with a key held in the OS keyring. Malware running as you on Linux or Windows can ask the keyring for that key (and read Shuttle's memory where the OS allows it), so this protects copied files, synced or stolen backups and other OS users, not the running account. On macOS a signed build limits silent Keychain access. After a suspected compromise use **Sign out everywhere**, which ends the session on the network side.
+- The media cache, WhatsApp `history-*.json` dumps (until imported, then deleted), link previews and `config.json` stay unencrypted. Full-disk encryption (BitLocker, FileVault, LUKS) covers them.
+- Encryption is one way. A build without SQLCipher cannot open these files, and a backup is only usable with the install key it carries.
+- Linux without a running Secret Service (or any system with no credential store) falls back to a **0600 JSON file**, which is permission-protected, not encrypted, and logs one warning per account. A locked or failing keyring is reported as an error and never triggers the fallback.
+- `gowa/storages` is `0700` and its files are `0600` on Linux and macOS. History dumps are deleted once every import pass has read them; a dump that could not be read stays for the retry.
+- Backups stream into the `age` encryptor with no plaintext archive on disk and leave out process state (`*.pid`, `*.lock`, sockets, `gowa/runtime.json`). Restore refuses absolute paths, `..` and links.
 - `fbchat` and `instagrapi` talk to **unofficial private APIs**. Session cookies are as sensitive as a password; treat those accounts as higher risk than TDLib / IMAP.
 - `signal-cli` is **GPL-3.0** and unofficial. Release builds bundle it as a sidecar; see [licensing.md](licensing.md) and [ATTRIBUTION.md](../ATTRIBUTION.md).
 - Telegram uses Shuttle's own `api_id` / `api_hash` (`TELEGRAM_API_ID` / `TELEGRAM_API_HASH` in `.env`, or baked into release builds by CI); users are not asked for one.
-- Restore copies backup files into the live data dir and expects a restart before open SQLite handles fully reflect the restored state.
+- Restore only unpacks into `restore-staged/` and a journalled step applies it at the next start, before any store opens, so a restart is required and a crash mid-apply is finished on the following start (there is no rollback to the old data).
+- **Linux without Secret Service:** the install key then sits in `secrets/data-key` next to the data, so one copy of the data folder also carries the key. The encryption does not protect a copied folder in that mode, only other OS users (mode 0600). Run a Secret Service (GNOME Keyring, KWallet) for copy protection.
+- Signal's own store (`signal-cli`) is not encrypted by Shuttle. WhatsApp calls now run inside GOWA on the account's encrypted linked device; an old embedded WhatsApp Web call profile (`whatsapp-web/`) from a previous version, if present, is a separate linked device that sign-out cannot remove, so remove it from Linked devices on your phone.
+- GOWA's key and password reach it over stdin, not the environment, but a same-user process can still read the running connector's memory.
+- Native Windows and macOS builds, vault behaviour and arm64 are not verified.
 
 ## Linux Secret Service
 

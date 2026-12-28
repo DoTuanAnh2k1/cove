@@ -1,0 +1,1435 @@
+diff --git a/src/cmd/chat_storage_startup_test.go b/src/cmd/chat_storage_startup_test.go
+index e9ff36a..28d11a7 100644
+--- a/src/cmd/chat_storage_startup_test.go
++++ b/src/cmd/chat_storage_startup_test.go
+@@ -10,11 +10,24 @@ import (
+ 	"github.com/stretchr/testify/require"
+ )
+ 
++const startupTestKey = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
++
++func useStartupTestKey(t *testing.T) []string {
++	t.Helper()
++	t.Setenv(sqlite.KeyEnv, startupTestKey)
++	if err := sqlite.LoadKey(); err != nil {
++		t.Skipf("not an encrypting build: %v", err)
++	}
++	t.Cleanup(func() { _ = sqlite.UseKey("") })
++	return []string{sqlite.KeyEnv + "=" + startupTestKey}
++}
++
+ func TestStartupStopsWhenChatSchemaIsUnreadable(t *testing.T) {
++	env := useStartupTestKey(t)
+ 	dir := t.TempDir()
+ 	storage := filepath.Join(dir, "storages")
+ 	require.NoError(t, os.Mkdir(storage, 0700))
+-	db, err := sql.Open(sqlite.DriverName, filepath.Join(storage, "chatstorage.db"))
++	db, err := sql.Open(sqlite.DriverName, sqlite.Keyed("file:"+filepath.Join(storage, "chatstorage.db")))
+ 	require.NoError(t, err)
+ 	_, err = db.Exec("CREATE TABLE schema_info (invalid INTEGER)")
+ 	require.NoError(t, err)
+@@ -22,8 +35,40 @@ func TestStartupStopsWhenChatSchemaIsUnreadable(t *testing.T) {
+ 
+ 	// A read-only, missing WhatsApp database also makes a regressed startup exit
+ 	// promptly. The schema failure must be the fatal error, before that point.
+-	_, stderr, rc := runVersionHelper(t, dir, nil, "rest", "--db-uri=file:storages/missing.db?mode=ro")
++	_, stderr, rc := runVersionHelper(t, dir, env, "rest", "--db-uri=file:storages/missing.db?mode=ro")
+ 	require.Equal(t, 1, rc)
+ 	require.Regexp(t, `(?m)level=fatal.*Failed to initialize chat storage schema`, stderr)
+ 	require.Contains(t, stderr, "version")
+ }
++
++func TestStartupWithoutAKeyCreatesNoStore(t *testing.T) {
++	useStartupTestKey(t)
++	dir := t.TempDir()
++	_, stderr, rc := runVersionHelper(t, dir, []string{sqlite.KeyEnv + "="}, "rest", "--db-uri=file:storages/whatsapp.db")
++	require.Equal(t, 1, rc)
++	require.Contains(t, stderr, sqlite.KeyEnv+" is not set")
++	require.NoFileExists(t, filepath.Join(dir, "storages", "chatstorage.db"))
++	require.NoFileExists(t, filepath.Join(dir, "storages", "whatsapp.db"))
++}
++
++func TestStartupRefusesAPlaintextStoreUnderAKey(t *testing.T) {
++	env := useStartupTestKey(t)
++	dir := t.TempDir()
++	storage := filepath.Join(dir, "storages")
++	require.NoError(t, os.Mkdir(storage, 0700))
++	path := filepath.Join(storage, "chatstorage.db")
++	db, err := sql.Open(sqlite.DriverName, "file:"+path)
++	require.NoError(t, err)
++	_, err = db.Exec("CREATE TABLE messages (id TEXT)")
++	require.NoError(t, err)
++	require.NoError(t, db.Close())
++	before, err := os.ReadFile(path)
++	require.NoError(t, err)
++
++	_, stderr, rc := runVersionHelper(t, dir, env, "rest", "--db-uri=file:storages/whatsapp.db")
++	require.Equal(t, 1, rc)
++	require.Contains(t, stderr, "file is not a database")
++	after, err := os.ReadFile(path)
++	require.NoError(t, err)
++	require.Equal(t, before, after, "the plaintext store was changed")
++}
+diff --git a/src/cmd/root.go b/src/cmd/root.go
+index a8e139b..15d29f3 100644
+--- a/src/cmd/root.go
++++ b/src/cmd/root.go
+@@ -77,10 +77,17 @@ func init() {
+ 	// Then initialize other components. Cobra marks the target command as called
+ 	// before running initializers, so `version` can skip config and storage setup.
+ 	cobra.OnInitialize(func() {
+-		if versionCmd.CalledAs() != "" {
++		if versionCmd.CalledAs() != "" || shuttleEncryptCmd.CalledAs() != "" {
+ 			return
+ 		}
++		secrets, fromStdin, err := sqlite.SecretsFromStdin()
++		if err != nil {
++			logrus.Fatalf("Shuttle secrets: %v", err)
++		}
+ 		initEnvConfig()
++		if fromStdin && secrets.BasicAuth != "" {
++			config.AppBasicAuthCredential = strings.Split(secrets.BasicAuth, ",")
++		}
+ 		initApp()
+ 	})
+ }
+@@ -774,12 +781,15 @@ func initFlags() {
+ }
+ 
+ func initChatStorage() (*sql.DB, error) {
++	if err := sqlite.LoadKey(); err != nil {
++		return nil, err
++	}
+ 	if err := whatsapp.SecureSQLiteFile(config.ChatStorageURI); err != nil {
+ 		return nil, fmt.Errorf("prepare chat storage file: %w", err)
+ 	}
+ 	connStr := sqlite.FormatChatStorageURI(config.ChatStorageURI, config.ChatStorageEnableWAL, config.ChatStorageEnableForeignKeys)
+ 
+-	db, err := sql.Open(sqlite.DriverName, connStr)
++	db, err := sql.Open(sqlite.DriverName, sqlite.Keyed(connStr))
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/src/cmd/shuttle_encrypt.go b/src/cmd/shuttle_encrypt.go
+new file mode 100644
+index 0000000..a5c2eba
+--- /dev/null
++++ b/src/cmd/shuttle_encrypt.go
+@@ -0,0 +1,40 @@
++package cmd
++
++import (
++	"fmt"
++	"path/filepath"
++
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/sqlite"
++	"github.com/spf13/cobra"
++)
++
++// shuttleEncryptCmd encrypts Shuttle's plaintext stores before the REST server opens
++// them with a key. Like version, it skips the app initializers in root.go, which would
++// open the stores.
++var shuttleEncryptCmd = &cobra.Command{
++	Use:          "shuttle-encrypt-db <database>...",
++	Short:        "Encrypt plaintext SQLite stores with the key in " + sqlite.KeyEnv,
++	Args:         cobra.MinimumNArgs(1),
++	SilenceUsage: true,
++	RunE: func(_ *cobra.Command, paths []string) error {
++		if _, _, err := sqlite.SecretsFromStdin(); err != nil {
++			return err
++		}
++		if err := sqlite.LoadKey(); err != nil {
++			return err
++		}
++		if err := sqlite.LoadPreviousKey(); err != nil {
++			return err
++		}
++		for _, path := range paths {
++			if err := sqlite.EncryptFile(path); err != nil {
++				return fmt.Errorf("%s: %w", filepath.Base(path), err)
++			}
++		}
++		return nil
++	},
++}
++
++func init() {
++	rootCmd.AddCommand(shuttleEncryptCmd)
++}
+diff --git a/src/infrastructure/whatsapp/database.go b/src/infrastructure/whatsapp/database.go
+index b16907e..19aaf26 100644
+--- a/src/infrastructure/whatsapp/database.go
++++ b/src/infrastructure/whatsapp/database.go
+@@ -53,7 +53,7 @@ func initDatabase(ctx context.Context, dbLog waLog.Logger, DBURI string) (*sqlst
+ 			return nil, fmt.Errorf("prepare sqlite session file: %w", err)
+ 		}
+ 		DBURI = sqlite.FormatChatStorageURI(DBURI, true, true)
+-		container, err := sqlstore.New(ctx, sqlite.DriverName, DBURI, dbLog)
++		container, err := sqlstore.New(ctx, sqlite.DriverName, sqlite.Keyed(DBURI), dbLog)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+diff --git a/src/infrastructure/whatsapp/store_view.go b/src/infrastructure/whatsapp/store_view.go
+index afb2bc8..d4d413a 100644
+--- a/src/infrastructure/whatsapp/store_view.go
++++ b/src/infrastructure/whatsapp/store_view.go
+@@ -227,9 +227,8 @@ var (
+ 	storeViewDB   *sql.DB
+ )
+ 
+-// storeViewDatabase opens the session database once, read-only. It reuses the URI the
+-// store itself was opened with, so any driver option on that URI (a SQLCipher key
+-// included) applies here too.
++// storeViewDatabase opens the session database once, read-only, with the URI and the
++// key the store itself was opened with.
+ func storeViewDatabase() (*sql.DB, error) {
+ 	storeViewDBMu.Lock()
+ 	defer storeViewDBMu.Unlock()
+@@ -263,7 +262,7 @@ func openStoreViewDatabase(rawURI string) (*sql.DB, error) {
+ 	if strings.Contains(uri, "mode=memory") {
+ 		return nil, fmt.Errorf("in-memory store has no second reader")
+ 	}
+-	db, err := sql.Open(driver, uri)
++	db, err := sql.Open(driver, sqlite.Keyed(uri))
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/src/infrastructure/whatsapp/store_view_keyed_test.go b/src/infrastructure/whatsapp/store_view_keyed_test.go
+new file mode 100644
+index 0000000..2587ef2
+--- /dev/null
++++ b/src/infrastructure/whatsapp/store_view_keyed_test.go
+@@ -0,0 +1,50 @@
++package whatsapp
++
++import (
++	"bytes"
++	"context"
++	"os"
++	"testing"
++
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/sqlite"
++)
++
++func TestShuttleStoreViewReadsAnEncryptedStore(t *testing.T) {
++	t.Setenv(sqlite.KeyEnv, "4f1c2a9e8d7b6c5a4f1c2a9e8d7b6c5a4f1c2a9e8d7b6c5a4f1c2a9e8d7b6c5a")
++	if err := sqlite.LoadKey(); err != nil {
++		t.Skipf("not an encrypting build: %v", err)
++	}
++	t.Cleanup(func() { _ = sqlite.UseKey("") })
++
++	path := seedStoreViewDB(t)
++	head := make([]byte, 16)
++	f, err := os.Open(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, _ = f.Read(head)
++	_ = f.Close()
++	if bytes.HasPrefix(head, []byte("SQLite format 3")) {
++		t.Fatal("fixture was written in plaintext under a key")
++	}
++
++	previous := config.DBURI
++	config.DBURI = "file:" + path
++	t.Cleanup(func() {
++		config.DBURI = previous
++		storeViewDBMu.Lock()
++		if storeViewDB != nil {
++			_ = storeViewDB.Close()
++			storeViewDB = nil
++		}
++		storeViewDBMu.Unlock()
++	})
++	view, err := BuildShuttleStoreView(context.Background(), nil, storeViewA+"@s.whatsapp.net")
++	if err != nil {
++		t.Fatalf("store view: %v", err)
++	}
++	if len(view.LIDMap) != 2 || len(view.Contacts) != 2 || len(view.ChatSettings) != 1 {
++		t.Errorf("encrypted store view: %d lids, %d contacts, %d chats", len(view.LIDMap), len(view.Contacts), len(view.ChatSettings))
++	}
++}
+diff --git a/src/infrastructure/whatsapp/store_view_test.go b/src/infrastructure/whatsapp/store_view_test.go
+index ff013cc..79c149c 100644
+--- a/src/infrastructure/whatsapp/store_view_test.go
++++ b/src/infrastructure/whatsapp/store_view_test.go
+@@ -18,7 +18,7 @@ const (
+ func seedStoreViewDB(t *testing.T) string {
+ 	t.Helper()
+ 	path := filepath.Join(t.TempDir(), "whatsapp.db")
+-	db, err := sql.Open(sqlite.DriverName, "file:"+path)
++	db, err := sql.Open(sqlite.DriverName, sqlite.Keyed("file:"+path))
+ 	if err != nil {
+ 		t.Fatalf("open fixture: %v", err)
+ 	}
+@@ -104,7 +104,7 @@ func TestShuttleStoreViewIsFilteredToItsOwnNumber(t *testing.T) {
+ func TestShuttleStoreViewRowsFollowTheNumberNotTheCompanionSession(t *testing.T) {
+ 	path := seedStoreViewDB(t)
+ 	// Rows written by an earlier pairing of the same number still belong to it.
+-	db, err := sql.Open(sqlite.DriverName, "file:"+path)
++	db, err := sql.Open(sqlite.DriverName, sqlite.Keyed("file:"+path))
+ 	if err != nil {
+ 		t.Fatalf("open fixture: %v", err)
+ 	}
+diff --git a/src/pkg/sqlite/encrypt.go b/src/pkg/sqlite/encrypt.go
+new file mode 100644
+index 0000000..d53a130
+--- /dev/null
++++ b/src/pkg/sqlite/encrypt.go
+@@ -0,0 +1,427 @@
++package sqlite
++
++import (
++	"bytes"
++	"database/sql"
++	"errors"
++	"fmt"
++	"io"
++	"io/fs"
++	"net/url"
++	"os"
++	"path/filepath"
++	"runtime"
++	"strings"
++)
++
++var plainHeader = []byte("SQLite format 3\x00")
++
++// Names a migration leaves next to the store while it runs. Each is judged by the state
++// of the store itself, so a run that stopped anywhere is finished or undone by the next.
++const (
++	encryptingSuffix = ".shuttle-enc"
++	plainSuffix      = ".shuttle-plain"
++	plainWALSuffix   = ".shuttle-plain-wal"
++	// A rollback journal that SQLite keeps after a commit (journal_mode=PERSIST, or a
++	// writer that was killed) still holds the old pages of the plaintext store.
++	plainJournalSuffix = ".shuttle-plain-journal"
++)
++
++// companions are the files SQLite keeps beside a store, and the names a migration moves
++// them to. They are one unit with the store: whatever is in them is as plaintext as it is.
++var companions = []struct{ live, aside string }{
++	{"-wal", plainWALSuffix},
++	{"-journal", plainJournalSuffix},
++}
++
++// restoreCompanions puts the companions a stopped run moved aside back beside the store.
++func restoreCompanions(path string) error {
++	for _, c := range companions {
++		if !exists(path + c.aside) {
++			continue
++		}
++		if exists(path + c.live) {
++			return fmt.Errorf("both %s and %s exist; leaving them for inspection", filepath.Base(path+c.live), filepath.Base(path+c.aside))
++		}
++		if err := os.Rename(path+c.aside, path+c.live); err != nil {
++			return err
++		}
++	}
++	_ = os.Remove(path + "-shm")
++	return nil
++}
++
++// scrubLeftovers destroys what a finished or stopped migration left of the old store.
++func scrubLeftovers(path string) error {
++	paths := []string{path + plainSuffix}
++	for _, c := range companions {
++		paths = append(paths, path+c.aside)
++	}
++	return scrubAll(paths...)
++}
++
++type fileState int
++
++const (
++	fileMissing fileState = iota
++	filePlain
++	fileOther
++)
++
++func stateOf(path string) (fileState, error) {
++	f, err := os.Open(path)
++	if errors.Is(err, fs.ErrNotExist) {
++		return fileMissing, nil
++	}
++	if err != nil {
++		return 0, err
++	}
++	defer f.Close()
++	head := make([]byte, len(plainHeader))
++	n, err := io.ReadFull(f, head)
++	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
++		return 0, err
++	}
++	if n == len(plainHeader) && bytes.Equal(head, plainHeader) {
++		return filePlain, nil
++	}
++	return fileOther, nil
++}
++
++// EncryptFile turns a plaintext SQLite store (with its -wal and -journal) into an encrypted
++// one under the loaded key. The plaintext stays in place until a verified, synced
++// encrypted copy replaces it; only then are the store and every companion overwritten and
++// removed. A store that is already encrypted is
++// checked against the key, and one sealed under the previous key is re-keyed the same
++// way. GOWA must not be running.
++func EncryptFile(path string) error {
++	if dbKey == "" {
++		return errors.New("no database key")
++	}
++	tmp, oldDB := path+encryptingSuffix, path+plainSuffix
++
++	// A run stopped between moving the plaintext aside and putting the encrypted copy in
++	// its place: undo the move and start over.
++	if !exists(path) && exists(oldDB) {
++		if err := os.Rename(oldDB, path); err != nil {
++			return err
++		}
++		if err := restoreCompanions(path); err != nil {
++			return err
++		}
++	}
++	state, err := stateOf(path)
++	if err != nil {
++		return err
++	}
++	if state == filePlain {
++		if exists(oldDB) {
++			return fmt.Errorf("both %s and %s are present; leaving them for inspection", filepath.Base(path), filepath.Base(oldDB))
++		}
++		if err := restoreCompanions(path); err != nil {
++			return err
++		}
++	}
++
++	switch state {
++	case fileMissing:
++		return removeAll(tmp)
++	case fileOther:
++		if err := verifyKeyed(path); err != nil {
++			if previousKey == "" || verifyKeyedWith(path, previousKey) != nil {
++				return fmt.Errorf("%s is neither a plaintext SQLite database nor opens with this key: %w", filepath.Base(path), err)
++			}
++			return replaceWithCopy(path, FileURIForPath(path, "mode=ro&"+keyParamsFor(previousKey)))
++		}
++		if err := removeAll(tmp); err != nil {
++			return err
++		}
++		return scrubLeftovers(path)
++	}
++
++	// Fold the -wal into the file and roll back any hot journal first, so the copy reads one
++	// consistent plaintext store and what is left beside it is only stale pages to destroy.
++	if err := settlePlain(path); err != nil {
++		return fmt.Errorf("settle plaintext store: %w", err)
++	}
++	return replaceWithCopy(path, FileURIForPath(path, "mode=ro"))
++}
++
++// replaceWithCopy writes the store read through srcURI into a copy under the loaded key,
++// verifies it, and swaps it in. The original moves aside before the copy takes its name and
++// is scrubbed only after, so a run stopped anywhere is finished or undone by the next.
++func replaceWithCopy(path, srcURI string) error {
++	tmp, oldDB := path+encryptingSuffix, path+plainSuffix
++	if err := removeAll(tmp); err != nil {
++		return err
++	}
++	counts, err := exportEncrypted(srcURI, tmp)
++	if err != nil {
++		_ = removeAll(tmp)
++		return fmt.Errorf("export: %w", err)
++	}
++	if err := verifyCopy(tmp, counts); err != nil {
++		_ = removeAll(tmp)
++		return fmt.Errorf("verify: %w", err)
++	}
++	if err := syncFile(tmp); err != nil {
++		_ = removeAll(tmp)
++		return err
++	}
++
++	if err := os.Rename(path, oldDB); err != nil {
++		_ = removeAll(tmp)
++		return err
++	}
++	// The companions move with the store: left at the old names they would be taken for
++	// the encrypted store's own -wal or -journal, and they hold plaintext pages.
++	for _, c := range companions {
++		if exists(path + c.live) {
++			if err := os.Rename(path+c.live, path+c.aside); err != nil {
++				return err
++			}
++		}
++	}
++	_ = os.Remove(path + "-shm")
++	if err := os.Rename(tmp, path); err != nil {
++		return err
++	}
++	syncDir(filepath.Dir(path))
++	return scrubLeftovers(path)
++}
++
++// settlePlain opens a plaintext store read-write once so SQLite rolls back a hot journal
++// and checkpoints the -wal into the main file, and leaves no -wal or -shm behind. It
++// changes no row.
++func settlePlain(path string) error {
++	db, err := sql.Open(DriverName, FileURIForPath(path, ""))
++	if err != nil {
++		return err
++	}
++	db.SetMaxOpenConns(1)
++	var tables int
++	err = db.QueryRow("SELECT count(*) FROM sqlite_schema").Scan(&tables)
++	if err == nil {
++		var busy, logFrames, checkpointed int
++		err = db.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed)
++	}
++	if closeErr := db.Close(); err == nil {
++		err = closeErr
++	}
++	return err
++}
++
++// tableCounts is the row count of every table in the plaintext store, the yardstick the
++// encrypted copy is checked against.
++type tableCounts struct {
++	rows        map[string]int64
++	userVersion int64
++}
++
++func exportEncrypted(srcURI, tmp string) (tableCounts, error) {
++	counts := tableCounts{rows: map[string]int64{}}
++	src, err := sql.Open(DriverName, srcURI)
++	if err != nil {
++		return counts, err
++	}
++	defer src.Close()
++	src.SetMaxOpenConns(1)
++
++	tables, err := tableNames(src)
++	if err != nil {
++		return counts, err
++	}
++	for _, table := range tables {
++		var n int64
++		if err := src.QueryRow(`SELECT count(*) FROM "` + strings.ReplaceAll(table, `"`, `""`) + `"`).Scan(&n); err != nil {
++			return counts, err
++		}
++		counts.rows[table] = n
++	}
++	if err := src.QueryRow("PRAGMA user_version").Scan(&counts.userVersion); err != nil {
++		return counts, err
++	}
++	// VACUUM INTO reads one consistent snapshot, the -wal included, and the cipher
++	// parameters on the target URI make SQLite write it encrypted.
++	if _, err := src.Exec("VACUUM INTO ?", FileURIForPath(tmp, keyParams())); err != nil {
++		return counts, err
++	}
++	return counts, nil
++}
++
++func verifyCopy(tmp string, want tableCounts) error {
++	state, err := stateOf(tmp)
++	if err != nil {
++		return err
++	}
++	if state != fileOther {
++		return errors.New("the copy was not written encrypted")
++	}
++	db, err := sql.Open(DriverName, FileURIForPath(tmp, "mode=ro&"+keyParams()))
++	if err != nil {
++		return err
++	}
++	defer db.Close()
++	db.SetMaxOpenConns(1)
++	var check string
++	if err := db.QueryRow("PRAGMA integrity_check").Scan(&check); err != nil {
++		return err
++	}
++	if check != "ok" {
++		return fmt.Errorf("integrity check: %s", check)
++	}
++	tables, err := tableNames(db)
++	if err != nil {
++		return err
++	}
++	if len(tables) != len(want.rows) {
++		return fmt.Errorf("copy has %d tables, the original %d", len(tables), len(want.rows))
++	}
++	for _, table := range tables {
++		expected, ok := want.rows[table]
++		if !ok {
++			return fmt.Errorf("table %q is not in the original", table)
++		}
++		var n int64
++		if err := db.QueryRow(`SELECT count(*) FROM "` + strings.ReplaceAll(table, `"`, `""`) + `"`).Scan(&n); err != nil {
++			return err
++		}
++		if n != expected {
++			return fmt.Errorf("table %q has %d rows, the original %d", table, n, expected)
++		}
++	}
++	var userVersion int64
++	if err := db.QueryRow("PRAGMA user_version").Scan(&userVersion); err != nil {
++		return err
++	}
++	if userVersion != want.userVersion {
++		return fmt.Errorf("user_version %d, the original %d", userVersion, want.userVersion)
++	}
++	return nil
++}
++
++func verifyKeyed(path string) error {
++	return verifyKeyedWith(path, dbKey)
++}
++
++func verifyKeyedWith(path, key string) error {
++	db, err := sql.Open(DriverName, FileURIForPath(path, "mode=ro&"+keyParamsFor(key)))
++	if err != nil {
++		return err
++	}
++	defer db.Close()
++	var n int
++	return db.QueryRow("SELECT count(*) FROM sqlite_schema").Scan(&n)
++}
++
++func tableNames(db *sql.DB) ([]string, error) {
++	rows, err := db.Query(`SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_stat%' ORDER BY name`)
++	if err != nil {
++		return nil, err
++	}
++	defer rows.Close()
++	var names []string
++	for rows.Next() {
++		var name string
++		if err := rows.Scan(&name); err != nil {
++			return nil, err
++		}
++		names = append(names, name)
++	}
++	return names, rows.Err()
++}
++
++// FileURIForPath is the file: URI SQLite reads for a filesystem path on every OS
++// (file:///C:/... on Windows), with the given query.
++func FileURIForPath(path, query string) string {
++	abs, err := filepath.Abs(path)
++	if err != nil {
++		abs = path
++	}
++	p := filepath.ToSlash(abs)
++	if !strings.HasPrefix(p, "/") {
++		p = "/" + p
++	}
++	return (&url.URL{Scheme: "file", Path: p, RawQuery: query}).String()
++}
++
++func exists(path string) bool {
++	_, err := os.Lstat(path)
++	return err == nil
++}
++
++func removeAll(path string) error {
++	for _, p := range []string{path, path + "-wal", path + "-shm", path + "-journal"} {
++		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
++			return err
++		}
++	}
++	return nil
++}
++
++// scrubAll overwrites the plaintext before removing it, so the old pages are not left
++// readable in the freed blocks of a filesystem that rewrites in place. Copy-on-write
++// filesystems and SSD wear levelling may still keep old copies.
++func scrubAll(paths ...string) error {
++	for _, path := range paths {
++		if err := scrub(path); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func scrub(path string) error {
++	f, err := os.OpenFile(path, os.O_WRONLY, 0)
++	if errors.Is(err, fs.ErrNotExist) {
++		return nil
++	}
++	if err != nil {
++		return err
++	}
++	info, err := f.Stat()
++	if err == nil {
++		zeros := make([]byte, 1<<16)
++		for left := info.Size(); left > 0 && err == nil; {
++			chunk := int64(len(zeros))
++			if left < chunk {
++				chunk = left
++			}
++			_, err = f.Write(zeros[:chunk])
++			left -= chunk
++		}
++	}
++	if err == nil {
++		err = f.Sync()
++	}
++	if closeErr := f.Close(); err == nil {
++		err = closeErr
++	}
++	if err != nil {
++		return err
++	}
++	return os.Remove(path)
++}
++
++func syncFile(path string) error {
++	f, err := os.OpenFile(path, os.O_RDWR, 0)
++	if err != nil {
++		return err
++	}
++	err = f.Sync()
++	if closeErr := f.Close(); err == nil {
++		err = closeErr
++	}
++	return err
++}
++
++// syncDir makes the renames durable. Windows has no directory handle to sync.
++func syncDir(dir string) {
++	if runtime.GOOS == "windows" {
++		return
++	}
++	if d, err := os.Open(dir); err == nil {
++		_ = d.Sync()
++		_ = d.Close()
++	}
++}
+diff --git a/src/pkg/sqlite/encrypt_test.go b/src/pkg/sqlite/encrypt_test.go
+new file mode 100644
+index 0000000..b42911b
+--- /dev/null
++++ b/src/pkg/sqlite/encrypt_test.go
+@@ -0,0 +1,479 @@
++package sqlite
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"database/sql"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++const testKey = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
++
++func useTestKey(t *testing.T, key string) {
++	t.Helper()
++	t.Setenv(KeyEnv, key)
++	if err := LoadKey(); err != nil {
++		t.Skipf("not an encrypting build: %v", err)
++	}
++	t.Cleanup(func() { _ = UseKey("") })
++}
++
++// seedPlainStore writes a plaintext WAL database the way GOWA leaves one: the newest rows
++// only in the -wal, which is copied while the writer still holds it.
++func seedPlainStore(t *testing.T, path string, rows int) {
++	t.Helper()
++	work := filepath.Join(t.TempDir(), "w.db")
++	db, err := sql.Open(DriverName, FileURIForPath(work, "_journal_mode=WAL"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer db.Close()
++	db.SetMaxOpenConns(1)
++	for _, statement := range []string{
++		`PRAGMA wal_autocheckpoint=0`,
++		`CREATE TABLE whatsmeow_device (jid TEXT PRIMARY KEY, noise_key BLOB)`,
++		`CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT, body TEXT)`,
++		`CREATE INDEX messages_chat ON messages(chat)`,
++		`INSERT INTO whatsmeow_device VALUES ('628100000001:7@s.whatsapp.net', x'0102030405')`,
++		`PRAGMA user_version=12`,
++	} {
++		if _, err := db.Exec(statement); err != nil {
++			t.Fatalf("%s: %v", statement, err)
++		}
++	}
++	for i := 0; i < rows; i++ {
++		if _, err := db.Exec(`INSERT INTO messages(chat, body) VALUES (?, ?)`, "628111111111@s.whatsapp.net", "plaintext body marker"); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	copyFile(t, work, path)
++	copyFile(t, work+"-wal", path+"-wal")
++	if info, err := os.Stat(path + "-wal"); err != nil || info.Size() == 0 {
++		t.Fatalf("fixture has no -wal to migrate: %v", err)
++	}
++}
++
++func copyFile(t *testing.T, from, to string) {
++	t.Helper()
++	b, err := os.ReadFile(from)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(to, b, 0o600); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func digest(t *testing.T, path string) [32]byte {
++	t.Helper()
++	b, err := os.ReadFile(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return sha256.Sum256(b)
++}
++
++func countKeyed(t *testing.T, path string) (messages int, userVersion int) {
++	t.Helper()
++	db, err := sql.Open(DriverName, Keyed(FileURIForPath(path, "mode=ro")))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer db.Close()
++	if err := db.QueryRow(`SELECT count(*) FROM messages`).Scan(&messages); err != nil {
++		t.Fatalf("read encrypted store: %v", err)
++	}
++	if err := db.QueryRow(`PRAGMA user_version`).Scan(&userVersion); err != nil {
++		t.Fatal(err)
++	}
++	return messages, userVersion
++}
++
++func assertOnlyTheStore(t *testing.T, path string) {
++	t.Helper()
++	entries, err := os.ReadDir(filepath.Dir(path))
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, e := range entries {
++		if e.Name() != filepath.Base(path) {
++			t.Errorf("left behind %s", e.Name())
++		}
++	}
++}
++
++func TestEncryptFileMigratesAPlaintextStoreWithItsWAL(t *testing.T) {
++	useTestKey(t, testKey)
++	path := filepath.Join(t.TempDir(), "storages", "whatsapp.db")
++	seedPlainStore(t, path, 250)
++
++	if err := EncryptFile(path); err != nil {
++		t.Fatalf("encrypt: %v", err)
++	}
++	if state, _ := stateOf(path); state != fileOther {
++		t.Fatal("store still starts with the plaintext SQLite header")
++	}
++	raw, _ := os.ReadFile(path)
++	for _, marker := range []string{"whatsmeow_device", "plaintext body marker", "CREATE TABLE"} {
++		if bytes.Contains(raw, []byte(marker)) {
++			t.Errorf("encrypted store contains %q in the clear", marker)
++		}
++	}
++	if messages, version := countKeyed(t, path); messages != 250 || version != 12 {
++		t.Errorf("encrypted store: %d messages, user_version %d; want 250 and 12", messages, version)
++	}
++	assertOnlyTheStore(t, path)
++
++	plain, err := sql.Open(DriverName, FileURIForPath(path, "mode=ro"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer plain.Close()
++	var n int
++	if err := plain.QueryRow(`SELECT count(*) FROM sqlite_schema`).Scan(&n); err == nil {
++		t.Error("the encrypted store opened without a key")
++	}
++}
++
++func TestEncryptFileTwiceLeavesTheEncryptedStoreAlone(t *testing.T) {
++	useTestKey(t, testKey)
++	path := filepath.Join(t.TempDir(), "chatstorage.db")
++	seedPlainStore(t, path, 10)
++	if err := EncryptFile(path); err != nil {
++		t.Fatal(err)
++	}
++	before := digest(t, path)
++	if err := EncryptFile(path); err != nil {
++		t.Fatalf("second run: %v", err)
++	}
++	if digest(t, path) != before {
++		t.Error("second run rewrote an encrypted store")
++	}
++}
++
++func TestEncryptFileRefusesAStoreThatDoesNotOpenWithTheKey(t *testing.T) {
++	useTestKey(t, testKey)
++	dir := t.TempDir()
++	encrypted := filepath.Join(dir, "whatsapp.db")
++	seedPlainStore(t, encrypted, 3)
++	if err := EncryptFile(encrypted); err != nil {
++		t.Fatal(err)
++	}
++	foreign := filepath.Join(dir, "chatstorage.db")
++	if err := os.WriteFile(foreign, bytes.Repeat([]byte{0x5a}, 8192), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	wantEncrypted, wantForeign := digest(t, encrypted), digest(t, foreign)
++
++	if err := UseKey(strings.Repeat("ab", 32)); err != nil {
++		t.Fatal(err)
++	}
++	if err := EncryptFile(encrypted); err == nil {
++		t.Error("a store under another key was accepted")
++	}
++	if err := EncryptFile(foreign); err == nil {
++		t.Error("a file that is no database was accepted")
++	}
++	if digest(t, encrypted) != wantEncrypted || digest(t, foreign) != wantForeign {
++		t.Error("a refused file was changed")
++	}
++}
++
++func TestEncryptFileFinishesARunThatStoppedMidSwap(t *testing.T) {
++	useTestKey(t, testKey)
++	path := filepath.Join(t.TempDir(), "whatsapp.db")
++	seedPlainStore(t, path, 40)
++	// Stopped after moving the plaintext aside, with a half-written copy.
++	if err := os.Rename(path, path+plainSuffix); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Rename(path+"-wal", path+plainWALSuffix); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(path+encryptingSuffix, []byte("partial"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++
++	if err := EncryptFile(path); err != nil {
++		t.Fatalf("resume: %v", err)
++	}
++	if messages, _ := countKeyed(t, path); messages != 40 {
++		t.Errorf("resumed store has %d messages, want 40 (the -wal rows included)", messages)
++	}
++	assertOnlyTheStore(t, path)
++}
++
++func TestEncryptFileScrubsPlaintextLeftAfterTheSwap(t *testing.T) {
++	useTestKey(t, testKey)
++	path := filepath.Join(t.TempDir(), "whatsapp.db")
++	seedPlainStore(t, path, 5)
++	copyFile(t, path, filepath.Join(filepath.Dir(path), "keep"))
++	copyFile(t, path+"-wal", filepath.Join(filepath.Dir(path), "keep-wal"))
++	if err := EncryptFile(path); err != nil {
++		t.Fatal(err)
++	}
++	// Stopped after the encrypted copy took the store's place, before the scrub.
++	if err := os.Rename(filepath.Join(filepath.Dir(path), "keep"), path+plainSuffix); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Rename(filepath.Join(filepath.Dir(path), "keep-wal"), path+plainWALSuffix); err != nil {
++		t.Fatal(err)
++	}
++	if err := EncryptFile(path); err != nil {
++		t.Fatal(err)
++	}
++	if messages, _ := countKeyed(t, path); messages != 5 {
++		t.Errorf("store has %d messages, want 5", messages)
++	}
++	assertOnlyTheStore(t, path)
++}
++
++func TestEncryptFileWithNoStoreCreatesNothing(t *testing.T) {
++	useTestKey(t, testKey)
++	path := filepath.Join(t.TempDir(), "whatsapp.db")
++	if err := EncryptFile(path); err != nil {
++		t.Fatal(err)
++	}
++	if exists(path) {
++		t.Error("a missing store was created")
++	}
++}
++
++const otherKey = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
++
++// restoredUnderOtherKey leaves a store sealed under testKey, then switches to otherKey with
++// testKey as the previous key, as after a restore onto an install with another key.
++func restoredUnderOtherKey(t *testing.T, path string, rows int) {
++	t.Helper()
++	useTestKey(t, testKey)
++	seedPlainStore(t, path, rows)
++	if err := EncryptFile(path); err != nil {
++		t.Fatal(err)
++	}
++	if err := UseKey(otherKey); err != nil {
++		t.Fatal(err)
++	}
++	if err := UsePreviousKey(testKey); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = UsePreviousKey("") })
++}
++
++func TestEncryptFileRekeysAStoreSealedUnderThePreviousKey(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "whatsapp.db")
++	restoredUnderOtherKey(t, path, 30)
++
++	if err := EncryptFile(path); err != nil {
++		t.Fatalf("rekey: %v", err)
++	}
++	if messages, version := countKeyed(t, path); messages != 30 || version != 12 {
++		t.Errorf("rekeyed store: %d messages, user_version %d; want 30 and 12", messages, version)
++	}
++	if err := verifyKeyedWith(path, testKey); err == nil {
++		t.Error("the previous key still opens the rekeyed store")
++	}
++	assertOnlyTheStore(t, path)
++	before := digest(t, path)
++	if err := EncryptFile(path); err != nil || digest(t, path) != before {
++		t.Errorf("a second run rewrote the rekeyed store: %v", err)
++	}
++}
++
++func TestEncryptFileRekeysTheRowsOnlyInThePreviousKeysWAL(t *testing.T) {
++	useTestKey(t, testKey)
++	path := filepath.Join(t.TempDir(), "chatstorage.db")
++	work := filepath.Join(t.TempDir(), "w.db")
++	db, err := sql.Open(DriverName, Keyed(FileURIForPath(work, "_journal_mode=WAL")))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer db.Close()
++	db.SetMaxOpenConns(1)
++	for _, statement := range []string{
++		`PRAGMA wal_autocheckpoint=0`,
++		`CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT, body TEXT)`,
++		`INSERT INTO messages(chat, body) VALUES ('a', 'one'), ('a', 'two'), ('a', 'three')`,
++	} {
++		if _, err := db.Exec(statement); err != nil {
++			t.Fatalf("%s: %v", statement, err)
++		}
++	}
++	copyFile(t, work, path)
++	copyFile(t, work+"-wal", path+"-wal")
++	if err := UseKey(otherKey); err != nil {
++		t.Fatal(err)
++	}
++	if err := UsePreviousKey(testKey); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = UsePreviousKey("") })
++
++	if err := EncryptFile(path); err != nil {
++		t.Fatalf("rekey: %v", err)
++	}
++	if messages, _ := countKeyed(t, path); messages != 3 {
++		t.Errorf("rekeyed store has %d messages, want 3 (the -wal rows included)", messages)
++	}
++	assertOnlyTheStore(t, path)
++}
++
++func TestEncryptFileFinishesARekeyThatStoppedMidSwap(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "whatsapp.db")
++	restoredUnderOtherKey(t, path, 12)
++	// Stopped after moving the old store aside, with a half-written copy.
++	if err := os.Rename(path, path+plainSuffix); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(path+encryptingSuffix, []byte("partial"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++
++	if err := EncryptFile(path); err != nil {
++		t.Fatalf("resume: %v", err)
++	}
++	if messages, _ := countKeyed(t, path); messages != 12 {
++		t.Errorf("resumed store has %d messages, want 12", messages)
++	}
++	assertOnlyTheStore(t, path)
++}
++
++func TestEncryptFileKeepsAStoreNeitherKeyOpens(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "whatsapp.db")
++	restoredUnderOtherKey(t, path, 3)
++	if err := UsePreviousKey(strings.Repeat("cd", 32)); err != nil {
++		t.Fatal(err)
++	}
++	want := digest(t, path)
++	if err := EncryptFile(path); err == nil {
++		t.Error("a store under an unknown key was accepted")
++	}
++	if digest(t, path) != want {
++		t.Error("a refused store was changed")
++	}
++	assertOnlyTheStore(t, path)
++}
++
++func TestLoadPreviousKeyIsOptionalAndLeavesTheEnvironment(t *testing.T) {
++	t.Setenv(PreviousKeyEnv, "")
++	if err := LoadPreviousKey(); err != nil || previousKey != "" {
++		t.Errorf("no previous key: %v, %q", err, previousKey)
++	}
++	t.Setenv(PreviousKeyEnv, "not-hex")
++	if err := LoadPreviousKey(); err == nil {
++		t.Error("a malformed previous key was accepted")
++	}
++	t.Setenv(PreviousKeyEnv, testKey)
++	if err := LoadPreviousKey(); err != nil || previousKey != testKey {
++		t.Errorf("previous key: %v, %q", err, previousKey)
++	}
++	t.Cleanup(func() { _ = UsePreviousKey("") })
++	if _, set := os.LookupEnv(PreviousKeyEnv); set {
++		t.Error("the previous key is still in the environment")
++	}
++}
++
++func TestLoadKeyRequiresAKeyAndRemovesItFromTheEnvironment(t *testing.T) {
++	t.Setenv(KeyEnv, "")
++	if err := LoadKey(); err == nil {
++		t.Error("an empty key was accepted")
++	}
++	t.Setenv(KeyEnv, "not-hex")
++	if err := LoadKey(); err == nil {
++		t.Error("a malformed key was accepted")
++	}
++	useTestKey(t, testKey)
++	if _, set := os.LookupEnv(KeyEnv); set {
++		t.Error("the key is still in the environment")
++	}
++	if got := Keyed("file:/x/whatsapp.db?_foreign_keys=on"); !strings.HasSuffix(got, "&cipher=sqlcipher&legacy=4&key=x%27"+testKey+"%27") {
++		t.Errorf("Keyed = %q", got)
++	}
++}
++
++// plainJournal is what a persistent rollback journal looks like after its commit: a zeroed
++// header, so SQLite ignores it, followed by the old pages of the plaintext store.
++func plainJournal(t *testing.T, path string) {
++	t.Helper()
++	body := append(make([]byte, 512), bytes.Repeat([]byte("plaintext body marker "), 200)...)
++	if err := os.WriteFile(path, body, 0o600); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func assertNoPlaintextAnywhere(t *testing.T, dir string) {
++	t.Helper()
++	entries, err := os.ReadDir(dir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, e := range entries {
++		raw, err := os.ReadFile(filepath.Join(dir, e.Name()))
++		if err != nil {
++			t.Fatal(err)
++		}
++		if bytes.Contains(raw, []byte("plaintext body marker")) || bytes.HasPrefix(raw, plainHeader) {
++			t.Errorf("%s still holds plaintext", e.Name())
++		}
++	}
++}
++
++func TestEncryptFileDestroysAPersistentJournalAndEveryCompanion(t *testing.T) {
++	useTestKey(t, testKey)
++	path := filepath.Join(t.TempDir(), "whatsapp.db")
++	seedPlainStore(t, path, 30)
++	plainJournal(t, path+"-journal")
++	if err := os.WriteFile(path+"-shm", bytes.Repeat([]byte{1}, 32768), 0o600); err != nil {
++		t.Fatal(err)
++	}
++
++	if err := EncryptFile(path); err != nil {
++		t.Fatal(err)
++	}
++	if messages, _ := countKeyed(t, path); messages != 30 {
++		t.Errorf("store has %d messages, want 30", messages)
++	}
++	assertOnlyTheStore(t, path)
++	assertNoPlaintextAnywhere(t, filepath.Dir(path))
++}
++
++func TestEncryptFileFinishesAScrubThatStoppedBeforeTheJournal(t *testing.T) {
++	useTestKey(t, testKey)
++	path := filepath.Join(t.TempDir(), "whatsapp.db")
++	seedPlainStore(t, path, 5)
++	if err := EncryptFile(path); err != nil {
++		t.Fatal(err)
++	}
++	// Stopped after the swap, with the plaintext journal still moved aside.
++	plainJournal(t, path+plainJournalSuffix)
++	if err := EncryptFile(path); err != nil {
++		t.Fatal(err)
++	}
++	assertOnlyTheStore(t, path)
++}
++
++func TestEncryptFileUndoesAMoveThatStoppedAfterTheJournalMovedAside(t *testing.T) {
++	useTestKey(t, testKey)
++	path := filepath.Join(t.TempDir(), "whatsapp.db")
++	seedPlainStore(t, path, 8)
++	plainJournal(t, path+"-journal")
++	// Stopped after the plaintext, its -wal and its journal moved aside.
++	for live, aside := range map[string]string{"": plainSuffix, "-wal": plainWALSuffix, "-journal": plainJournalSuffix} {
++		if err := os.Rename(path+live, path+aside); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := EncryptFile(path); err != nil {
++		t.Fatalf("resume: %v", err)
++	}
++	if messages, _ := countKeyed(t, path); messages != 8 {
++		t.Errorf("resumed store has %d messages, want 8", messages)
++	}
++	assertOnlyTheStore(t, path)
++	assertNoPlaintextAnywhere(t, filepath.Dir(path))
++}
+diff --git a/src/pkg/sqlite/key.go b/src/pkg/sqlite/key.go
+new file mode 100644
+index 0000000..549685d
+--- /dev/null
++++ b/src/pkg/sqlite/key.go
+@@ -0,0 +1,116 @@
++package sqlite
++
++import (
++	"database/sql"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"os"
++	"strings"
++)
++
++// KeyEnv is the environment fallback for the database key: 64 hex digits, a raw 256-bit
++// SQLCipher key. The Shuttle connector does not use it, because an environment stays
++// readable in /proc/<pid>/environ; it sends the key on stdin (see SecretsEnv). Shuttle
++// builds GOWA against SQLite3 Multiple Ciphers, which reads the key from the URI inside
++// sqlite3_open_v2, so every pooled connection is keyed before its first statement.
++const KeyEnv = "SHUTTLE_GOWA_DB_KEY"
++
++// PreviousKeyEnv optionally carries the key the stores were sealed under before a restore
++// onto an install with another key. Only shuttle-encrypt-db reads it, to re-key them.
++const PreviousKeyEnv = "SHUTTLE_GOWA_DB_KEY_PREVIOUS"
++
++var dbKey, previousKey string
++
++// LoadKey makes sure a key is set, from the secrets read off stdin or else from the
++// environment (taken out of it, so the programs GOWA starts, ffmpeg, do not inherit it),
++// and refuses a build that cannot encrypt. Without a key GOWA would create a fresh
++// plaintext store, so a missing key is an error.
++func LoadKey() error {
++	raw := os.Getenv(KeyEnv)
++	_ = os.Unsetenv(KeyEnv)
++	if dbKey == "" {
++		if raw == "" {
++			return fmt.Errorf("%s is not set; refusing to open the stores unencrypted", KeyEnv)
++		}
++		if err := UseKey(raw); err != nil {
++			return err
++		}
++	}
++	if err := checkCipherSupport(); err != nil {
++		dbKey = ""
++		return err
++	}
++	return nil
++}
++
++// LoadPreviousKey takes the optional previous key out of the environment, unless the
++// secrets on stdin already set it.
++func LoadPreviousKey() error {
++	raw := os.Getenv(PreviousKeyEnv)
++	_ = os.Unsetenv(PreviousKeyEnv)
++	if previousKey != "" {
++		return nil
++	}
++	return UsePreviousKey(raw)
++}
++
++// UsePreviousKey sets the previous key directly; an empty key clears it.
++func UsePreviousKey(hexKey string) error {
++	if hexKey == "" {
++		previousKey = ""
++		return nil
++	}
++	if b, err := hex.DecodeString(hexKey); err != nil || len(b) != 32 {
++		return errors.New("the previous database key must be 64 hex digits")
++	}
++	previousKey = strings.ToLower(hexKey)
++	return nil
++}
++
++// UseKey sets the key directly; an empty key clears it.
++func UseKey(hexKey string) error {
++	if hexKey == "" {
++		dbKey = ""
++		return nil
++	}
++	if b, err := hex.DecodeString(hexKey); err != nil || len(b) != 32 {
++		return errors.New("the database key must be 64 hex digits")
++	}
++	dbKey = strings.ToLower(hexKey)
++	return nil
++}
++
++func checkCipherSupport() error {
++	db, err := sql.Open(DriverName, ":memory:")
++	if err != nil {
++		return err
++	}
++	defer db.Close()
++	var version string
++	if err := db.QueryRow("SELECT sqlite3mc_version()").Scan(&version); err != nil {
++		return fmt.Errorf("this build's SQLite cannot encrypt (no SQLite3 Multiple Ciphers): %w", err)
++	}
++	return nil
++}
++
++// Keyed adds the cipher and key to a file: URI. Other URIs, and every URI while no key
++// is set, are returned unchanged.
++func Keyed(uri string) string {
++	if dbKey == "" || !strings.HasPrefix(uri, "file:") {
++		return uri
++	}
++	separator := "?"
++	if strings.Contains(uri, "?") {
++		separator = "&"
++	}
++	return uri + separator + keyParams()
++}
++
++func keyParams() string {
++	return keyParamsFor(dbKey)
++}
++
++func keyParamsFor(key string) string {
++	return "cipher=sqlcipher&legacy=4&key=x%27" + key + "%27"
++}
+diff --git a/src/pkg/sqlite/secrets.go b/src/pkg/sqlite/secrets.go
+new file mode 100644
+index 0000000..b7dbbd0
+--- /dev/null
++++ b/src/pkg/sqlite/secrets.go
+@@ -0,0 +1,66 @@
++package sqlite
++
++import (
++	"bufio"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"strings"
++)
++
++// SecretsEnv tells GOWA that the Shuttle connector sends its secrets as one JSON line on
++// stdin. The value is not secret. Environment variables stay readable in /proc/<pid>/environ
++// and in the environment of every process GOWA starts, a pipe does not.
++const SecretsEnv = "SHUTTLE_GOWA_SECRETS"
++
++// SecretsStdin is the value of SecretsEnv that selects stdin.
++const SecretsStdin = "stdin"
++
++// maxSecretsLine bounds what a misbehaving parent can make GOWA buffer.
++const maxSecretsLine = 4096
++
++// Secrets are what the connector hands over on stdin. Empty fields are absent.
++type Secrets struct {
++	DBKey         string `json:"db_key"`
++	DBKeyPrevious string `json:"db_key_previous"`
++	BasicAuth     string `json:"basic_auth"`
++}
++
++// ReadSecrets reads the one JSON line of secrets, installs the database keys, and returns
++// the REST credential ("user:password"). The line is the only thing read from r.
++func ReadSecrets(r io.Reader) (Secrets, error) {
++	var secrets Secrets
++	line, err := bufio.NewReaderSize(io.LimitReader(r, maxSecretsLine+1), maxSecretsLine+1).ReadBytes('\n')
++	if err != nil && !errors.Is(err, io.EOF) {
++		return secrets, fmt.Errorf("read secrets: %w", err)
++	}
++	if len(line) > maxSecretsLine {
++		return secrets, errors.New("the secrets line is too long")
++	}
++	if strings.TrimSpace(string(line)) == "" {
++		return secrets, errors.New("no secrets arrived on stdin")
++	}
++	if err := json.Unmarshal(line, &secrets); err != nil {
++		return Secrets{}, errors.New("the secrets line is not valid JSON")
++	}
++	if err := UseKey(secrets.DBKey); err != nil {
++		return Secrets{}, err
++	}
++	if err := UsePreviousKey(secrets.DBKeyPrevious); err != nil {
++		return Secrets{}, err
++	}
++	return secrets, nil
++}
++
++// SecretsFromStdin reads the secrets when SecretsEnv selects stdin, and returns whether it
++// did. The variable is removed so the programs GOWA starts do not see it.
++func SecretsFromStdin() (Secrets, bool, error) {
++	if os.Getenv(SecretsEnv) != SecretsStdin {
++		return Secrets{}, false, nil
++	}
++	_ = os.Unsetenv(SecretsEnv)
++	secrets, err := ReadSecrets(os.Stdin)
++	return secrets, true, err
++}
+diff --git a/src/pkg/sqlite/secrets_test.go b/src/pkg/sqlite/secrets_test.go
+new file mode 100644
+index 0000000..3ffb920
+--- /dev/null
++++ b/src/pkg/sqlite/secrets_test.go
+@@ -0,0 +1,43 @@
++package sqlite
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestReadSecretsInstallsTheKeysAndReturnsTheCredential(t *testing.T) {
++	t.Cleanup(func() { _ = UseKey(""); _ = UsePreviousKey("") })
++	line := `{"db_key":"` + testKey + `","db_key_previous":"` + otherKey + `","basic_auth":"shuttle:pw"}` + "\n"
++	secrets, err := ReadSecrets(strings.NewReader(line + "ignored second line\n"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if dbKey != testKey || previousKey != otherKey || secrets.BasicAuth != "shuttle:pw" {
++		t.Errorf("got key %q previous %q auth %q", dbKey, previousKey, secrets.BasicAuth)
++	}
++}
++
++func TestReadSecretsRefusesGarbageAndSetsNothing(t *testing.T) {
++	t.Cleanup(func() { _ = UseKey(""); _ = UsePreviousKey("") })
++	for name, input := range map[string]string{
++		"empty":     "",
++		"not json":  "key=" + testKey + "\n",
++		"bad key":   `{"db_key":"abc"}` + "\n",
++		"too long":  `{"basic_auth":"` + strings.Repeat("x", maxSecretsLine) + `"}` + "\n",
++		"bad prior": `{"db_key":"` + testKey + `","db_key_previous":"zz"}` + "\n",
++	} {
++		_ = UseKey("")
++		if _, err := ReadSecrets(strings.NewReader(input)); err == nil {
++			t.Errorf("%s: accepted", name)
++		}
++	}
++}
++
++func TestLoadKeyKeepsAKeyThatArrivedOnStdin(t *testing.T) {
++	t.Setenv(KeyEnv, "")
++	useTestKey(t, testKey)
++	t.Setenv(KeyEnv, "")
++	if err := LoadKey(); err != nil || dbKey != testKey {
++		t.Errorf("LoadKey with a key already set: %v, %q", err, dbKey)
++	}
++}

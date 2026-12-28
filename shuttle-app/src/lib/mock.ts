@@ -1,4 +1,6 @@
 import type {
+  EmailAccountSettings,
+  EmailSendPayload,
   Account,
   AccountPatch,
   AppConfig,
@@ -23,12 +25,16 @@ import type {
   BackupManifest,
   ChatNote,
   ComponentsOverview,
+  DiagnosticsLogEntry,
+  DiagnosticsLogs,
+  DiagnosticsReport,
   NoteSchedule,
   ScheduledMessage,
   ScheduleMessageDraft,
   SenderContact,
-  SearchResults,
-  SearchScope,
+  SearchEvent,
+  SearchMessageHit,
+  SessionRevokeOutcome,
   ShuttleEvent,
   StatusItem,
   Translation,
@@ -914,7 +920,7 @@ const CONNECTORS: ConnectorInfo[] = [
     name: 'WhatsApp',
     description: 'Scan QR code with WhatsApp on your phone',
     auth_type: 'qr',
-    capabilities: ['text', 'media', 'read_receipts', 'groups'],
+    capabilities: ['text', 'media', 'read_receipts', 'groups', 'calls:audio', 'calls:video'],
     actions: {
       react: true,
       edit: true,
@@ -929,7 +935,7 @@ const CONNECTORS: ConnectorInfo[] = [
     name: 'Telegram',
     description: 'Log in with your phone number',
     auth_type: 'phone',
-    capabilities: ['text', 'media', 'read_receipts', 'groups', 'channels'],
+    capabilities: ['text', 'media', 'read_receipts', 'groups', 'channels', 'calls:audio'],
     actions: NO_ACTIONS,
   },
   {
@@ -959,7 +965,7 @@ const CONNECTORS: ConnectorInfo[] = [
   {
     id: 'email',
     name: 'Email',
-    description: 'Connect IMAP and SMTP',
+    description: 'Gmail, Microsoft 365 or IMAP and SMTP',
     auth_type: 'email',
     capabilities: ['text'],
     actions: NO_ACTIONS,
@@ -968,6 +974,18 @@ const CONNECTORS: ConnectorInfo[] = [
 
 let accounts = [...DEMO_ACCOUNTS];
 // Match a typo in a complete name or word in the standalone demo.
+function demoMessageHits(query: string, scoped: Conversation[]): SearchMessageHit[] {
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return [];
+  const has = (text: string) => words.every((word) => text.toLowerCase().includes(word));
+  return scoped.flatMap((conversation) => (messages[conversation.id] ?? []).flatMap((message) => {
+    const filename = mediaFilename(message);
+    const text = has(message.body) && message.body.replace(/^📎\s*/, '').trim() !== filename;
+    const matched_filename = !text && filename && has(filename) ? filename : null;
+    return text || matched_filename ? [{ message, conversation, matched_filename, typo: false }] : [];
+  })).sort((a, b) => Date.parse(b.message.timestamp) - Date.parse(a.message.timestamp)).slice(0, 50);
+}
+
 function demoNameTypo(query: string, name: string): boolean {
   if (Math.abs(query.length - name.length) > 1) return false;
   let i = 0;
@@ -1005,7 +1023,10 @@ let appConfig: AppConfig = {
   privacy: {
     crash_reports: false,
     usage_diagnostics: false,
+    email_remote_images: false,
+    email_image_senders: [],
   },
+  email_undo_send_seconds: 5,
   sleep: {
     enabled: false,
     after_minutes: 5,
@@ -1118,17 +1139,153 @@ const MOCK_COMPONENTS: ComponentsOverview = {
       connector_id: 'email',
       connector_label: 'Email',
       components: [
-        { id: 'script:email', label: 'Email connector', installed: false, optional: false, version: null, size: 31_000, source: null },
-        { id: 'script:shuttle_ipc', label: 'Shuttle Ipc connector', installed: false, optional: false, version: null, size: 12_000, source: null },
-        { id: 'python-runtime', label: 'Python runtime', installed: false, optional: true, version: null, size: 15_000_000, source: null },
+        { id: 'native:email', label: 'Email connector', installed: false, optional: false, version: null, size: 4_000_000, source: null },
       ],
     },
   ],
 };
 
+function mockNetworkFilter<T extends { account_id: string }>(list: T[], connectorIds?: string[]): T[] {
+  if (!connectorIds?.length) return list;
+  const ok = new Set(accounts.filter((a) => connectorIds.includes(a.connector_id)).map((a) => a.id));
+  return list.filter((c) => ok.has(c.account_id));
+}
+
+let composeDrafts: string | null = null;
+const emailSettings: Record<string, EmailAccountSettings> = {};
+
 export const mockApi = {
   listAccounts: async () => accounts,
   listConnectors: async () => CONNECTORS,
+  diagnosticsReport: async (): Promise<DiagnosticsReport> => {
+    const networks = CONNECTORS.map((connector) => {
+      const list = accounts.filter((account) => account.connector_id === connector.id);
+      const count = (status: Account['status']) => list.filter((account) => account.status === status).length;
+      return {
+        connector_id: connector.id,
+        label: connector.name,
+        total: list.length,
+        connected: count('connected'),
+        awaiting_auth: count('awaiting_auth'),
+        error: count('error'),
+        sleeping: count('sleeping'),
+        disconnected: count('disconnected'),
+        connecting: count('connecting'),
+        disabled: list.filter((account) => account.disabled).length,
+      };
+    });
+    const sum = (key: keyof (typeof networks)[number]) =>
+      networks.reduce((total, network) => total + (network[key] as number), 0);
+    const messageCount = Object.values(messages).reduce((total, list) => total + list.length, 0);
+    return {
+      generated_at: new Date().toISOString(),
+      app: {
+        version: '0.0.0-dev',
+        build_channel: 'testing',
+        git_commit: null,
+        platform: 'web',
+        uptime_seconds: 3720,
+        process_cpu_percent: 4.2,
+        process_memory_bytes: 180 * 1024 * 1024,
+        sidecar_count: 2,
+        sidecar_cpu_percent: 6.8,
+        sidecar_memory_bytes: 240 * 1024 * 1024,
+      },
+      os: {
+        name: 'Preview (web)',
+        family: 'web',
+        version: null,
+        kernel: null,
+        architecture: 'browser',
+        distribution: null,
+        session_type: null,
+      },
+      cpu: {
+        brand: 'Preview CPU',
+        vendor: null,
+        physical_cores: 6,
+        logical_cores: 12,
+        usage_percent: 18.4,
+        per_core_percent: [10, 20, 15, 25, 12, 17],
+        frequency_mhz: 2600,
+      },
+      memory: {
+        total_bytes: 16 * 1024 ** 3,
+        used_bytes: 9 * 1024 ** 3,
+        available_bytes: 7 * 1024 ** 3,
+        free_bytes: 3 * 1024 ** 3,
+        swap_total_bytes: 8 * 1024 ** 3,
+        swap_used_bytes: 512 * 1024 ** 2,
+        swap_free_bytes: 8 * 1024 ** 3 - 512 * 1024 ** 2,
+      },
+      storage: {
+        app_data_bytes: 420 * 1024 ** 2,
+        media_cache_bytes: 190 * 1024 ** 2,
+        media_cache_files: 84,
+        disks: [
+          { name: 'Preview disk', mount: '/', file_system: 'ext4', total_bytes: 250 * 1024 ** 3, available_bytes: 90 * 1024 ** 3, used_bytes: 160 * 1024 ** 3, removable: false },
+        ],
+      },
+      accounts: {
+        total: sum('total'),
+        connected: sum('connected'),
+        awaiting_auth: sum('awaiting_auth'),
+        error: sum('error'),
+        sleeping: sum('sleeping'),
+        disconnected: sum('disconnected'),
+        connecting: sum('connecting'),
+        disabled: sum('disabled'),
+        networks,
+      },
+      data: { conversations: conversations.length, messages: messageCount },
+      components: [
+        { id: 'python-runtime', version: '3.13.2', source: 'system' },
+        { id: 'script:whatsapp', version: '0.0.0-dev', source: 'managed' },
+      ],
+      logs: { last_30m: 4, last_60m: 6, oldest: new Date(Date.now() - 59 * 60_000).toISOString(), newest: new Date().toISOString() },
+    };
+  },
+  diagnosticsLogs: async (minutes = 30, limit?: number): Promise<DiagnosticsLogs> => {
+    const window = Math.max(1, Math.min(60, Math.round(minutes)));
+    const count = window >= 60 ? 6 : 4;
+    const all: DiagnosticsLogEntry[] = Array.from({ length: count }, (_, index) => ({
+      at: new Date(Date.now() - (count - index) * 5 * 60_000).toISOString(),
+      level: index === count - 1 ? 'WARN' : 'INFO',
+      target: index % 2 === 0 ? 'connector' : 'shuttle_lib::connectors',
+      message:
+        index === count - 1
+          ? 'sample warning: reconnect finished, no private data included'
+          : 'sample log line: session connected',
+    }));
+    const entries = limit && all.length > limit ? all.slice(all.length - limit) : all;
+    return { window_minutes: window, total: all.length, entries };
+  },
+  diagnosticsReportText: async (logMinutes = 30): Promise<string> => {
+    const report = await mockApi.diagnosticsReport();
+    const lines = [
+      'Shuttle diagnostics report',
+      `Generated: ${report.generated_at}`,
+      '',
+      '== Application ==',
+      `Version: ${report.app.version}`,
+      `Platform: ${report.app.platform}`,
+      '',
+      '== Operating system ==',
+      `OS: ${report.os.name}`,
+      '',
+      '== Memory ==',
+      `RAM: ${(report.memory.total_bytes / 1024 ** 3).toFixed(1)} GB total, ${(report.memory.available_bytes / 1024 ** 3).toFixed(1)} GB available`,
+      '',
+      '== Accounts ==',
+      `Total: ${report.accounts.total}`,
+    ];
+    if (logMinutes > 0) {
+      const logs = await mockApi.diagnosticsLogs(logMinutes);
+      lines.push('', `== Redacted logs (last ${logs.window_minutes} minutes) ==`);
+      for (const entry of logs.entries) lines.push(`${entry.at} ${entry.level} ${entry.target}: ${entry.message}`);
+    }
+    return lines.join('\n') + '\n';
+  },
   componentsOverview: async () => MOCK_COMPONENTS,
   createAccount: async (connectorId: string, name: string) => {
     const a: Account = {
@@ -1151,9 +1308,64 @@ export const mockApi = {
     accounts = accounts.filter((a) => a.id !== id);
     conversations = conversations.filter((c) => c.account_id !== id);
   },
+  // Answers like each network really does, so every result state can be seen in the demo.
+  revokeAccountSession: async (
+    id: string,
+    options: { terminateOtherSessions?: boolean; deleteChats?: boolean } = {}
+  ): Promise<SessionRevokeOutcome> => {
+    await new Promise((r) => setTimeout(r, 250));
+    const account = accounts.find((a) => a.id === id);
+    accounts = accounts.map((a) => (a.id === id ? { ...a, status: 'disconnected' as const } : a));
+    if (options.deleteChats) conversations = conversations.filter((c) => c.account_id !== id);
+    emitLater({ kind: 'account.session.revoked', payload: { account_id: id } });
+    // A banner can only be exercised by hand otherwise; this one fires on demand.
+    emitLater({
+      kind: 'account.session.alert',
+      payload: {
+        account_id: id,
+        alert: 'session_opened_elsewhere',
+        message:
+          'This account was opened somewhere else. If that was not you, sign out everywhere.',
+      },
+    });
+    switch (account?.connector_id) {
+      case 'whatsapp':
+        return {
+          status: 'revoked',
+          message: 'WhatsApp unlinked this device and its session keys were removed from this computer.',
+        };
+      case 'telegram':
+        return {
+          status: 'revoked',
+          message: 'Telegram ended this app’s session. A copy of it no longer works.',
+        };
+      case 'instagram':
+        return {
+          status: 'requested',
+          message:
+            'Instagram accepted the sign-out request, but it cannot confirm that another copy of this login stops working. Check Meta Accounts Center.',
+        };
+      case 'messenger':
+        return {
+          status: 'requested',
+          message:
+            'Facebook accepted the sign-out request, but it cannot confirm that another copy of this login stops working. Check Meta Accounts Center.',
+        };
+      default:
+        return {
+          status: 'unsupported',
+          message:
+            'Shuttle removes your saved login from this computer. Revoke access or rotate the app password at your mail provider to end remote access.',
+        };
+    }
+  },
   updateAccount: async (id: string, patch: AccountPatch) => {
-    accounts = accounts.map((a) => (a.id === id ? { ...a, ...patch, metadata: { ...a.metadata, ...(patch.accent_color ? { accent_color: patch.accent_color } : {}) } } : a));
+    accounts = accounts.map((a) => (a.id === id ? { ...a, ...patch, metadata: { ...a.metadata, ...(patch.mail_sync_months != null ? { mail_sync_months: patch.mail_sync_months } : {}), ...(patch.accent_color ? { accent_color: patch.accent_color } : {}) } } : a));
     return accounts.find((a) => a.id === id)!;
+  },
+  reorderAccounts: async (ids: string[]) => {
+    const rank = (id: string) => (ids.includes(id) ? ids.indexOf(id) : ids.length);
+    accounts = [...accounts].sort((a, b) => rank(a.id) - rank(b.id));
   },
   wakeAccount: async (_accountId: string) => 'already running',
   setActiveAccount: async (_accountId: string | null) => {},
@@ -1164,9 +1376,11 @@ export const mockApi = {
     priorityGroup?: string,
     archivedOnly?: boolean,
     offset = 0,
-    limit = 30
+    limit = 30,
+    connectorIds?: string[]
   ) => {
     let list = accountId ? conversations.filter((c) => c.account_id === accountId) : conversations;
+    list = mockNetworkFilter(list, connectorIds);
     list = list.filter((c) => (archivedOnly ? c.archived : !c.archived));
     if (workspaceId) list = list.filter((c) => (c.workspace_id ?? 'default') === workspaceId);
     if (priorityGroup) list = list.filter((c) => c.priority_group === priorityGroup);
@@ -1176,9 +1390,11 @@ export const mockApi = {
     accountId?: string,
     workspaceId?: string,
     priorityGroup?: string,
-    archivedOnly?: boolean
+    archivedOnly?: boolean,
+    connectorIds?: string[]
   ) => {
     let list = accountId ? conversations.filter((c) => c.account_id === accountId) : conversations;
+    list = mockNetworkFilter(list, connectorIds);
     list = list.filter((c) => (archivedOnly ? c.archived : !c.archived));
     if (workspaceId) list = list.filter((c) => (c.workspace_id ?? 'default') === workspaceId);
     if (priorityGroup) list = list.filter((c) => c.priority_group === priorityGroup);
@@ -1246,14 +1462,21 @@ export const mockApi = {
   ): Promise<MessagePage> => {
     const all = messages[conversationId] ?? [];
     const at = (id: string) => all.findIndex((m) => m.id === id);
-    if (anchor.kind === 'newest') {
+    const unread = anchor.kind === 'open'
+      ? conversations.find((c) => c.id === conversationId)?.unread_count ?? 0
+      : 0;
+    const firstUnread = unread > 0
+      ? all.filter((m) => m.direction === 'inbound').at(-unread)
+      : undefined;
+    const messageId = 'message_id' in anchor ? anchor.message_id : firstUnread?.id;
+    if (!messageId) {
       return {
         messages: all.slice(-limit),
         has_older: all.length > limit,
         has_newer: false,
       };
     }
-    const index = at(anchor.message_id);
+    const index = at(messageId);
     if (index < 0) return { messages: [], has_older: false, has_newer: false };
     if (anchor.kind === 'before') {
       const end = index;
@@ -1288,6 +1511,7 @@ export const mockApi = {
       messages: all.slice(start, end),
       has_older: start > 0,
       has_newer: end < all.length,
+      first_unread_message_id: firstUnread?.id,
     };
   },
   sendMessage: async (
@@ -1346,6 +1570,38 @@ export const mockApi = {
       `[${attachment.kind}]`;
     return mockApi.sendMessage(accountId, conversationId, body, attachment.reply_to_message_id ?? null);
   },
+  sendEmailMessage: async (_accountId: string, conversationId: string, payload: EmailSendPayload) =>
+    mockApi.sendMessage(_accountId, conversationId, payload.text, payload.reply_to_message_id ?? null),
+  loadComposeDrafts: async () => composeDrafts,
+  setAsideComposeDrafts: async () => {
+    composeDrafts = null;
+    return 'compose-drafts.enc.damaged';
+  },
+  findSentMessage: async (_accountId: string, _messageId: string): Promise<Message | null> => null,
+  getEmailSharedMailbox: async (_accountId: string): Promise<string | null> => null,
+  saveEmailDraft: async (
+    _accountId: string,
+    _conversationId: string,
+    _payload: EmailSendPayload
+  ): Promise<string | null> => null,
+
+  deleteEmailDraft: async (_accountId: string, _conversationId: string) => {},
+
+  discardEmailCompose: async (_accountId: string, _conversationId: string) => false,
+
+  saveComposeDrafts: async (json: string) => {
+    composeDrafts = json;
+  },
+  getEmailAccountSettings: async (accountId: string): Promise<EmailAccountSettings> =>
+    emailSettings[accountId] ?? { display_name: '', signature_html: '', signature_on_reply: true, aliases: [] },
+  setEmailAccountSettings: async (accountId: string, settings: EmailAccountSettings) => {
+    emailSettings[accountId] = settings;
+  },
+  respondEmailInvite: async (conversationId: string, messageId: string, response: string) => {
+    const msg = messages[conversationId]?.find((m) => m.id === messageId);
+    if (msg) msg.metadata = { ...msg.metadata, email_invite_response: response };
+  },
+  unsubscribeEmail: async (_conversationId: string, _messageId: string) => ({ done: true, open_url: null }),
   markRead: async (conversationId: string) => {
     conversations = conversations.map((c) =>
       c.id === conversationId ? { ...c, unread_count: 0 } : c
@@ -1356,31 +1612,27 @@ export const mockApi = {
       c.id === conversationId ? { ...c, unread_count: Math.max(1, c.unread_count) } : c
     );
   },
-  searchMessages: async (
-    query: string, scope: SearchScope, accountId?: string, conversationId?: string
-  ): Promise<SearchResults> => {
-    const q = query.trim().toLowerCase();
-    if (!q) return { names: [], messages: [] };
+  searchMessages: async (query: string, conversationId: string): Promise<SearchMessageHit[]> =>
+    demoMessageHits(query, conversations.filter((c) => c.id === conversationId)),
+  searchInbox: async (
+    query: string, accountIds: string[] | null, onEvent: (event: SearchEvent) => void
+  ): Promise<void> => {
+    const nameQuery = query.trim().toLowerCase().replace(/\s+/g, ' ');
+    if (!nameQuery) return;
     const scoped = conversations.filter((c) => !c.remote_id.toLowerCase().startsWith('status@') &&
-      (scope === 'global' || (scope === 'account' ? c.account_id === accountId : c.id === conversationId)));
-    const nameQuery = q.replace(/\s+/g, ' ');
-    const names = scope === 'conversation' ? [] : scoped.flatMap((conversation) => {
+      (!accountIds || accountIds.includes(c.account_id)));
+    const names = scoped.flatMap((conversation) => {
       const title = conversation.title.toLowerCase().trim().replace(/\s+/g, ' ');
       const typo = nameQuery.length >= 4 && [title, ...title.split(' ')].some((name) => demoNameTypo(nameQuery, name));
       const rank = title === nameQuery ? 0 : title.startsWith(nameQuery) ? 1 : title.includes(` ${nameQuery}`) ? 2 :
         nameQuery.length >= 3 && title.includes(nameQuery) ? 3 : typo ? 4 : null;
       return rank === null ? [] : [{ conversation, rank }];
-    }).sort((a, b) => a.rank - b.rank || a.conversation.title.localeCompare(b.conversation.title))
+    }).sort((a, b) => a.rank - b.rank || Date.parse(b.conversation.last_message_at ?? '') - Date.parse(a.conversation.last_message_at ?? ''))
       .slice(0, 50).map(({ conversation }) => ({ conversation }));
-    const hits = scoped.flatMap((conversation) => (messages[conversation.id] ?? []).flatMap((message) => {
-      const filename = mediaFilename(message);
-      const body = message.body.toLowerCase();
-      const text = body.includes(q) && message.body.replace(/^📎\s*/, '').trim() !== filename;
-      const matched_filename = !text && filename?.toLowerCase().includes(q) ? filename : null;
-      const rank = text ? (body === q ? 0 : body.startsWith(q) ? 1 : 2) : 3;
-      return text || matched_filename ? [{ message, conversation, matched_filename, rank }] : [];
-    })).sort((a, b) => a.rank - b.rank || Date.parse(b.message.timestamp) - Date.parse(a.message.timestamp));
-    return { names, messages: hits.slice(0, 50) };
+    onEvent({ kind: 'found', names, messages: [] });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    onEvent({ kind: 'found', names: [], messages: demoMessageHits(query, scoped) });
+    onEvent({ kind: 'local_done', mail: false });
   },
   searchConversations: async (query: string) => {
     const q = query.toLowerCase();

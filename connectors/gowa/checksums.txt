@@ -5,3 +5,5 @@ fb788c01ff4d4b982840389e20b8096303c42f82fa525925bc8be80159d22e4f  whatsapp_9.12.
 d2f3b9ca3a537f800bf534390c1d6a50fcb066ed36d7d8f238852a77e8257eba  whatsapp_9.12.0_linux_arm64.zip
 d07f7cb22e204fedb9049f2c63be853b9703acfe255f719fedd294af5e2564a9  whatsapp_9.12.0_linux_armv7.zip
 ccd8e15692acb297f2c6507b918d5334ffb66bd00c5025f9c4355d3947c7cdbc  whatsapp_9.12.0_windows_amd64.zip
+# sqlite3mc amalgamation the patched build links (utelle/SQLite3MultipleCiphers v2.7.1); checked by build.sh.
+d6bc59678e015c5ac6d3ec5d7b657c351230b36c8052b185e446c9d52ba01af0  sqlite3mc-2.7.1-sqlite-3.54.1-amalgamation.zip

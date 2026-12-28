@@ -37,6 +37,7 @@
   let picked = $state<{ item: CalendarItem; anchor: HTMLElement } | null>(null);
   let sourcesShown = $state(false);
   let editor = $state<{ anchor: HTMLElement; date: string; time?: string; entryId?: string } | null>(null);
+  let addButton = $state<HTMLButtonElement | null>(null);
   let error = $state<string | null>(null);
   let now = $state(Date.now());
   let request = 0;
@@ -119,6 +120,12 @@
     return days.some((d) => dayKey(d) === today) ? today : dayKey(days[0]);
   }
 
+  /** Open the new-event form from outside the calendar (for example New → Event). */
+  export function openNewEvent() {
+    const anchor = addButton ?? (typeof document !== 'undefined' ? document.body : null);
+    if (anchor) add(defaultDate(), undefined, anchor);
+  }
+
   async function openPerson(person: TaggedPerson) {
     try {
       let id = person.conversation_id;
@@ -149,7 +156,7 @@
       <button type="button" aria-label="Later" onclick={() => step(1)}>›</button>
       <strong>{title}</strong>
       <span class="spacer"></span>
-      <button type="button" class="add" onclick={(e) => add(defaultDate(), undefined, e.currentTarget)}>+ Add</button>
+      <button type="button" class="add" bind:this={addButton} onclick={(e) => add(defaultDate(), undefined, e.currentTarget)}>+ Add</button>
       <div class="modes" role="group" aria-label="View">
         <button type="button" class:active={mode === 'agenda'} aria-pressed={mode === 'agenda'} onclick={() => (mode = 'agenda')}>Agenda</button>
         <button type="button" class:active={mode === 'week'} aria-pressed={mode === 'week'} onclick={() => (mode = 'week')}>Week</button>

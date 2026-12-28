@@ -2,7 +2,10 @@ mod forward;
 mod message_ops;
 mod process_lock;
 pub(crate) mod process_tree;
+mod mail;
+pub use mail::EmailExtras;
 mod protocol;
+pub(crate) mod restore_key;
 
 pub use forward::{ForwardResult, ForwardTarget};
 pub use message_ops::{message_actions, MessageOpResult};
@@ -16,7 +19,7 @@ use crate::notifications;
 use crate::telemetry::TelemetryManager;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,11 +60,126 @@ pub struct ConnectorManager {
     event_tx: broadcast::Sender<AppEvent>,
     components: Arc<ComponentManager>,
     data_dir: PathBuf,
-    /// Message ops waiting for the connector's `ok` / `error`, by request id.
-    pending_ops: Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>,
+    /// Message ops / draft saves waiting for the connector's `ok` / `error`, by request id.
+    pending_ops: Mutex<HashMap<String, oneshot::Sender<Result<Option<String>, String>>>>,
+    /// Email sends waiting for the connector's actual send result, by message id.
+    pending_sends: Mutex<HashMap<String, oneshot::Sender<Result<String, String>>>>,
+    /// Session revokes waiting for the connector's `session_revoked` reply, by account id.
+    pending_revokes: Mutex<HashMap<String, oneshot::Sender<SessionRevokeOutcome>>>,
+    /// Every live call. For one this core placed, the link lets a connector that names its calls
+    /// itself still answer the UI's hangup and muting. Entries leave on `call.ended` /
+    /// `call.error`, or when the connector behind them goes away.
+    calls: Mutex<Vec<CallLink>>,
     /// Per connector: when its sidecar last exited and how many exits in a row came soon after
     /// the previous one. Drives the restart backoff so a sidecar that dies on start can't loop.
     crash_streak: Mutex<HashMap<String, (Instant, u32)>>,
+    mail: mail::MailState,
+}
+
+/// One live call. For a call placed here the core mints the id the UI carries, while the connector usually
+/// tracks the same call under an id of its own (`ntgcalls` and signal-cli both do). Requests are
+/// translated toward the connector, events toward the UI, so both sides keep their own id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CallLink {
+    account_id: String,
+    /// The id the UI carries, and the one every `call.*` event is rewritten to.
+    call_id: String,
+    /// The connector's own id, learned from its first event about this call. `None` while the
+    /// connector has not spoken yet.
+    connector_call_id: Option<String>,
+    /// The conversation as the local database names it, and as `CallState` reports it.
+    conversation_id: String,
+    /// The conversation as the network names it.
+    remote_conversation_id: String,
+}
+
+/// Points a connector's `call.*` payload at the ids the UI and the database use. Returns the
+/// core call id when the payload was about a known call. An id decides; the chat only does for a
+/// call the connector has not named yet, so a late event about an earlier call in the same chat
+/// never lands on the new one.
+fn adopt_call_ids(
+    links: &mut [CallLink],
+    account_id: &str,
+    payload: &mut serde_json::Value,
+) -> Option<String> {
+    let object = payload.as_object_mut()?;
+    let field = |name: &str| {
+        object
+            .get(name)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let connector_call_id = field("call_id");
+    // The core id a connector got with `start_call` and repeats with its own.
+    let client_call_id = field("client_call_id");
+    let conversation_id = field("conversation_id");
+    let inbound = field("direction") == "inbound";
+    let mine = |link: &CallLink| link.account_id == account_id;
+    let by_id = links.iter().position(|link| {
+        mine(link)
+            && (link.call_id == client_call_id
+                || (!connector_call_id.is_empty()
+                    && (connector_call_id == link.call_id
+                        || link.connector_call_id.as_deref()
+                            == Some(connector_call_id.as_str()))))
+    });
+    let by_chat = || {
+        if inbound || !client_call_id.is_empty() || conversation_id.is_empty() {
+            return None;
+        }
+        links.iter().position(|link| {
+            mine(link)
+                && (link.connector_call_id.is_none() || connector_call_id.is_empty())
+                && (conversation_id == link.conversation_id
+                    || conversation_id == link.remote_conversation_id)
+        })
+    };
+    let index = by_id.or_else(by_chat)?;
+    let link = &mut links[index];
+    if link.connector_call_id.is_none() && !connector_call_id.is_empty() {
+        link.connector_call_id = Some(connector_call_id);
+    }
+    let call_id = link.call_id.clone();
+    let conversation_id = link.conversation_id.clone();
+    object.insert("call_id".into(), serde_json::json!(call_id));
+    object.insert("conversation_id".into(), serde_json::json!(conversation_id));
+    Some(link.call_id.clone())
+}
+
+/// Remembers a call the connector reported and this core did not place, so it can be ended if
+/// the connector goes away without saying so.
+fn remember_call(links: &mut Vec<CallLink>, account_id: &str, payload: &serde_json::Value) {
+    let field = |name: &str| payload.get(name).and_then(|v| v.as_str()).unwrap_or_default();
+    let call_id = field("call_id");
+    if call_id.is_empty() {
+        return;
+    }
+    links.push(CallLink {
+        account_id: account_id.to_string(),
+        call_id: call_id.to_string(),
+        connector_call_id: Some(call_id.to_string()),
+        conversation_id: field("conversation_id").to_string(),
+        remote_conversation_id: field("conversation_id").to_string(),
+    });
+}
+
+/// The id to address a call with when talking to the connector: its own once known, otherwise
+/// the id given (an inbound call, which the connector named itself).
+fn connector_call_id(links: &[CallLink], call_id: &str) -> String {
+    links
+        .iter()
+        .find(|link| link.call_id == call_id)
+        .and_then(|link| link.connector_call_id.clone())
+        .unwrap_or_else(|| call_id.to_string())
+}
+
+/// What a "sign out everywhere" got out of the network. Only `Revoked` means the network
+/// confirmed the session is invalid; the shutdown of the local session happens either way.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SessionRevokeOutcome {
+    pub status: SessionRevokeStatus,
+    pub message: String,
 }
 
 /// Exits closer together than this count as one crash loop.
@@ -69,9 +187,146 @@ const CRASH_WINDOW: Duration = Duration::from_secs(90);
 /// After this many quick exits in a row, stop restarting and show an error instead.
 const MAX_QUICK_EXITS: u32 = 6;
 
+const NO_REPLY: &str = "The mail server did not answer in time";
+
+fn unix_millis_after(delay: Duration) -> i64 {
+    Utc::now().timestamp_millis() + delay.as_millis() as i64
+}
+
+fn name_addresses(list: &mut serde_json::Value, names: &BTreeMap<String, String>) {
+    for item in list.as_array_mut().into_iter().flatten() {
+        let name = item["email"]
+            .as_str()
+            .and_then(|email| names.get(&email.to_lowercase()));
+        if let Some(name) = name.filter(|_| item["name"].as_str().is_none_or(str::is_empty)) {
+            item["name"] = serde_json::json!(name);
+        }
+    }
+}
+
 /// Wait before restart number `streak` (1-based): 2 s, 4 s, 8 s, 16 s, then 30 s.
 fn restart_delay(streak: u32) -> Duration {
     Duration::from_secs((2u64 << streak.saturating_sub(1).min(4)).min(30))
+}
+
+/// Clean and deduplicate explicit recipient addresses from the composer.
+fn mail_addresses(list: Option<Vec<String>>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in list.unwrap_or_default() {
+        let value = raw.trim().trim_matches(['<', '>']).to_lowercase();
+        if value.is_empty()
+            || value.len() > 320
+            || !value.contains('@')
+            || value.contains(['\r', '\n', ' ', '\t', ',', ';', '<', '>'])
+        {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == &value) {
+            out.push(value);
+        }
+    }
+    out
+}
+
+fn address_meta(list: &[String]) -> serde_json::Value {
+    serde_json::Value::Array(
+        list.iter()
+            .map(|email| serde_json::json!({ "name": "", "email": email }))
+            .collect(),
+    )
+}
+
+fn mail_thread_title(subject: &str) -> String {
+    let mut s = subject.trim();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        if lower.starts_with("re:") {
+            s = s[3..].trim_start();
+        } else if lower.starts_with("fwd:") {
+            s = s[4..].trim_start();
+        } else if lower.starts_with("fw:") {
+            s = s[3..].trim_start();
+        } else {
+            break;
+        }
+    }
+    if s.is_empty() {
+        "(no subject)".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn reply_subject(subject: &str) -> String {
+    let s = subject.trim();
+    if s.is_empty() {
+        "Re: (no subject)".to_string()
+    } else if s.to_ascii_lowercase().starts_with("re:") {
+        s.to_string()
+    } else {
+        format!("Re: {s}")
+    }
+}
+
+fn meta_email(list: Option<&serde_json::Value>, own: &str) -> Option<String> {
+    let list = list?.as_array()?;
+    for item in list {
+        let raw = if let Some(object) = item.as_object() {
+            object.get("email").and_then(|v| v.as_str()).unwrap_or("")
+        } else {
+            item.as_str().unwrap_or("")
+        };
+        let email = raw.trim().to_lowercase();
+        if email.is_empty()
+            || email == own
+            || !email.contains('@')
+            || email.contains(['\r', '\n', ' ', '\t', ',', ';', '<', '>'])
+        {
+            continue;
+        }
+        return Some(email);
+    }
+    None
+}
+
+/// Address for forwarding into an existing email chat: a fresh compose keeps its typed address,
+/// while a synced thread answers like Reply (the other side of its newest message).
+fn email_forward_recipient(
+    db: &Database,
+    own_email: &str,
+    conversation: &Conversation,
+) -> Result<String, String> {
+    if let Some(address) = conversation
+        .remote_id
+        .strip_prefix("compose:")
+        .and_then(|s| s.split_once(':'))
+        .map(|(_, address)| address.trim())
+        .filter(|address| address.contains('@'))
+    {
+        return Ok(address.to_string());
+    }
+    let own = own_email.trim().to_lowercase();
+    let page = db
+        .message_page(&conversation.id, &MessageAnchor::Newest, 1)
+        .map_err(|e| e.to_string())?;
+    if let Some(message) = page.messages.last() {
+        let reply_to = message.metadata.get("email_reply_to");
+        let from = message.metadata.get("email_from");
+        let to = message.metadata.get("email_to");
+        let candidate = if message.direction == MessageDirection::Inbound {
+            meta_email(reply_to, &own).or_else(|| meta_email(from, &own))
+        } else {
+            meta_email(to, &own).or_else(|| meta_email(from, &own))
+        };
+        if let Some(address) = candidate {
+            return Ok(address);
+        }
+    }
+    let title = conversation.title.trim();
+    if title.contains('@') && !title.contains([' ', ',', ';', '<', '>']) {
+        return Ok(title.to_lowercase());
+    }
+    Err("That email chat has no recipient address. Start a new email instead.".into())
 }
 
 impl ConnectorManager {
@@ -84,6 +339,7 @@ impl ConnectorManager {
         event_tx: broadcast::Sender<AppEvent>,
     ) -> Self {
         process_tree::init();
+        crate::crypto::init(&data_dir);
         Self {
             db,
             config,
@@ -100,6 +356,10 @@ impl ConnectorManager {
             components,
             data_dir,
             pending_ops: Mutex::new(HashMap::new()),
+            pending_sends: Mutex::new(HashMap::new()),
+            pending_revokes: Mutex::new(HashMap::new()),
+            calls: Mutex::new(Vec::new()),
+            mail: Default::default(),
             crash_streak: Mutex::new(HashMap::new()),
         }
     }
@@ -198,6 +458,8 @@ impl ConnectorManager {
                     "media".into(),
                     "read_receipts".into(),
                     "groups".into(),
+                    "calls:audio".into(),
+                    "calls:video".into(),
                 ],
                 actions: message_actions("whatsapp"),
                 needs_api_keys: false,
@@ -213,6 +475,7 @@ impl ConnectorManager {
                     "read_receipts".into(),
                     "groups".into(),
                     "channels".into(),
+                    "calls:audio".into(),
                 ],
                 actions: message_actions("telegram"),
                 needs_api_keys: crate::env::telegram_api_credentials().is_none(),
@@ -252,9 +515,9 @@ impl ConnectorManager {
             ConnectorInfo {
                 id: "email".into(),
                 name: "Email".into(),
-                description: "Connect IMAP and SMTP".into(),
+                description: "Gmail, Microsoft 365 or IMAP and SMTP".into(),
                 auth_type: "email".into(),
-                capabilities: vec!["text".into()],
+                capabilities: vec!["text".into(), "document".into(), "html".into()],
                 actions: message_actions("email"),
                 needs_api_keys: false,
             },
@@ -376,6 +639,9 @@ impl ConnectorManager {
         if self.attach_to_running(connector_id, account_id, credentials.clone())? {
             return Ok("Connector attached".into());
         }
+        // Unseal the saved session before anything runs: a failure here must not leave a
+        // sidecar waiting on an authenticate it will never get.
+        let auth_req = self.authenticate_request(connector_id, account_id, credentials)?;
 
         // Hard cap: one OS process per connector_id. Reclaim orphans from crashed runs.
         process_lock::reclaim(&self.data_dir, connector_id);
@@ -450,7 +716,13 @@ impl ConnectorManager {
                     payload,
                 }) = decode_line::<ConnectorEvent>(&line)
                 {
-                    if event == "account.connected" {
+                    if event == "mail.state"
+                        && (connector_id_owned != "email"
+                            || this.session_owner("email", Some(&account_id), "").is_err())
+                    {
+                        continue;
+                    }
+                    if event == "account.connected" && connector_id_owned != "email" {
                         if let Ok(sync_line) = encode_line(&ConnectorRequest::SyncHistory {
                             account_id: account_id.clone(),
                         }) {
@@ -460,13 +732,29 @@ impl ConnectorManager {
                     if event == "message.received" || event == "message.sent" {
                         this.touch_activity(&account_id);
                     }
-                    handle_connector_event(&db, &config, &event_tx, &event, &account_id, payload)
-                        .await;
+                    handle_connector_event(
+                        &db,
+                        &config,
+                        &event_tx,
+                        &event,
+                        &account_id,
+                        payload,
+                        &this.calls,
+                    )
+                    .await;
                 } else if let Ok(resp) = decode_line::<ConnectorResponse>(&line) {
                     if this.settle_op(&resp) {
                         continue;
                     }
+                    if this.settle_revoke(&resp) {
+                        continue;
+                    }
                     match resp {
+                        resp @ (ConnectorResponse::Status { .. }
+                        | ConnectorResponse::Ok { .. }
+                        | ConnectorResponse::Error { .. }) => {
+                            this.handle_reply(resp, &account_id_owned)
+                        }
                         ConnectorResponse::AuthRequired {
                             method,
                             qr_data,
@@ -486,93 +774,59 @@ impl ConnectorManager {
                                 }),
                             });
                         }
-                        ConnectorResponse::Status {
+                        ConnectorResponse::MailToken {
                             account_id,
-                            status,
-                            identity,
+                            refresh_token,
                         } => {
-                            let st = match status.as_str() {
-                                "connected" => AccountStatus::Connected,
-                                "connecting" => AccountStatus::Connecting,
-                                "error" => AccountStatus::Error,
-                                "awaiting_auth" => AccountStatus::AwaitingAuth,
-                                "sleeping" => AccountStatus::Sleeping,
-                                _ => AccountStatus::Disconnected,
-                            };
-                            let _ = db.update_account_status(&account_id, st);
-                            if let Some(id) = identity.as_deref() {
-                                let _ = db.update_account_identity(&account_id, id);
-                            }
-                            let _ = event_tx.send(AppEvent {
-                                kind: "account.status".into(),
-                                payload: serde_json::json!({
-                                    "account_id": account_id,
-                                    "status": status,
-                                    "identity": identity,
-                                }),
-                            });
-                        }
-                        ConnectorResponse::Ok {
-                            request_id: Some(rid),
-                            message_id: Some(mid),
-                            account_id: resp_account,
-                            ..
-                        } => match db.reconcile_send_ok(resp_account.as_deref(), &rid, &mid) {
-                            Ok(r) => emit_send_reconcile(
-                                &db,
-                                &event_tx,
-                                resp_account.as_deref().unwrap_or(&account_id_owned),
-                                r,
-                            ),
-                            Err(e) => tracing::warn!("send reply {rid}: {e}"),
-                        },
-                        // A send reply (it names the chat) without a message id: the send
-                        // went through, the id comes later with the echo.
-                        ConnectorResponse::Ok {
-                            request_id: Some(rid),
-                            message_id: None,
-                            conversation_id: Some(_),
-                            account_id: resp_account,
-                        } => match db.mark_send_accepted(resp_account.as_deref(), &rid) {
-                            Ok(r) => emit_send_reconcile(
-                                &db,
-                                &event_tx,
-                                resp_account.as_deref().unwrap_or(&account_id_owned),
-                                r,
-                            ),
-                            Err(e) => tracing::warn!("send reply {rid}: {e}"),
-                        },
-                        ConnectorResponse::Error {
-                            message,
-                            account_id: resp_account,
-                            request_id: Some(rid),
-                        } => {
-                            // Answers one send: fail that row, leave the account status alone.
-                            tracing::warn!("send {rid} failed: {message}");
-                            match db.reconcile_send_error(resp_account.as_deref(), &rid) {
-                                Ok(r) => emit_send_reconcile(
-                                    &db,
-                                    &event_tx,
-                                    resp_account.as_deref().unwrap_or(&account_id_owned),
-                                    r,
-                                ),
-                                Err(e) => tracing::warn!("send error reply {rid}: {e}"),
+                            if connector_id_owned == "email"
+                                && this.session_owner("email", Some(&account_id), "").is_ok()
+                                && this.processes.lock().get("email").is_some_and(|p| {
+                                    p.generation == generation && p.accounts.contains(&account_id)
+                                })
+                            {
+                                if let Err(e) = crate::secrets::save(
+                                    &this.data_dir,
+                                    &account_id,
+                                    &serde_json::json!({"refresh_token":refresh_token}),
+                                ) {
+                                    tracing::warn!("Could not save refreshed mail login: {e}");
+                                }
                             }
                         }
-                        ConnectorResponse::Error {
-                            message,
+                        ConnectorResponse::SessionSave {
                             account_id: resp_account,
-                            ..
+                            data_base64,
                         } => {
-                            let aid = resp_account.unwrap_or_else(|| account_id_owned.clone());
-                            let _ = db.update_account_status(&aid, AccountStatus::Error);
-                            let _ = event_tx.send(AppEvent {
-                                kind: "account.error".into(),
-                                payload: serde_json::json!({
-                                    "account_id": aid,
-                                    "message": message,
-                                }),
-                            });
+                            let saved = this
+                                .session_owner(
+                                    &connector_id_owned,
+                                    resp_account.as_deref(),
+                                    &account_id_owned,
+                                )
+                                .and_then(|aid| {
+                                    let plain = crate::crypto::decode_base64(&data_base64)?;
+                                    store_session(&this.data_dir, &connector_id_owned, &aid, &plain)
+                                });
+                            if let Err(e) = saved {
+                                tracing::warn!("{connector_id_owned} session save refused: {e}");
+                            }
+                        }
+                        // Handled here, in the order the lines arrive: the connector transmits
+                        // only after the journal line it wrote.
+                        ConnectorResponse::SendJournal {
+                            account_id,
+                            data_base64,
+                        } => {
+                            if let Err(e) = this.save_send_journal(
+                                &connector_id_owned,
+                                &account_id,
+                                &data_base64,
+                            ) {
+                                tracing::warn!("{connector_id_owned} send journal refused: {e}");
+                            }
+                        }
+                        ConnectorResponse::DatabaseKeyCurrent { account_id } => {
+                            this.settle_restored_key(&connector_id_owned, &account_id);
                         }
                         ConnectorResponse::ContactProfile {
                             conversation_id,
@@ -605,15 +859,6 @@ impl ConnectorManager {
                 .await;
         });
 
-        let auth_req = ConnectorRequest::Authenticate {
-            account_id: account_id.to_string(),
-            files_dir: Some(
-                crate::media_store::account_cache_root(&self.data_dir, account_id)
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            credentials,
-        };
         let line = encode_line(&auth_req).map_err(|e| e.to_string())?;
         tx.send(line).map_err(|e| e.to_string())?;
 
@@ -636,20 +881,76 @@ impl ConnectorManager {
 
     pub fn wipe_account(&self, account_id: &str, connector_id: &str) {
         self.stop_connector(account_id);
-        crate::secrets::delete(&self.data_dir, account_id);
-        let dir = self
-            .data_dir
-            .join("connectors")
-            .join(connector_id)
-            .join(account_id);
-        let _ = std::fs::remove_dir_all(dir);
-        // The linked WhatsApp Web session belongs to the account, so deleting the account
-        // deletes it too. Leaving it behind would keep a signed-in browser profile on disk.
-        let _ = std::fs::remove_dir_all(
-            self.data_dir
-                .join("whatsapp-web")
-                .join(crate::media_store::safe_dir_name(account_id)),
-        );
+        self.mail.forget_account(account_id);
+        let failures = wipe_account_files(&self.data_dir, account_id, connector_id);
+        if !failures.is_empty() {
+            tracing::warn!(
+                account = account_id,
+                "the account's files were only partly removed: {}",
+                failures.join("; ")
+            );
+        }
+    }
+
+    /// The account a connector's `session_save` is for. The id becomes a folder name, so only a
+    /// known account of this connector is accepted.
+    fn session_owner(
+        &self,
+        connector_id: &str,
+        claimed: Option<&str>,
+        fallback: &str,
+    ) -> Result<String, String> {
+        let account_id = claimed.unwrap_or(fallback);
+        if Uuid::parse_str(account_id).is_err() {
+            return Err("the session names an invalid account id".into());
+        }
+        match self.db.get_account(account_id) {
+            Ok(account) if account.connector_id == connector_id => Ok(account_id.to_string()),
+            _ => Err("the session names an account this connector does not serve".into()),
+        }
+    }
+
+    fn save_send_journal(
+        &self,
+        connector_id: &str,
+        account_id: &str,
+        data_base64: &str,
+    ) -> Result<(), String> {
+        if connector_id != "email" {
+            return Err("only the email connector keeps a send journal".into());
+        }
+        let account_id = self.session_owner(connector_id, Some(account_id), "")?;
+        if data_base64.len() > SEND_JOURNAL_LIMIT.div_ceil(3) * 4 {
+            return Err("the send journal is too large".into());
+        }
+        let plain = crate::crypto::decode_base64(data_base64)?;
+        if plain.len() > SEND_JOURNAL_LIMIT {
+            return Err("the send journal is too large".into());
+        }
+        crate::crypto::seal_file(
+            &send_journal_path(&self.data_dir, &account_id),
+            &send_journal_purpose(&account_id),
+            &plain,
+        )
+    }
+
+    /// A connector's store opens under the current key, so the restored backup's key is no
+    /// longer kept for it.
+    fn settle_restored_key(&self, connector_id: &str, account_id: &str) {
+        match self.db.get_account(account_id) {
+            Ok(account) if account.connector_id == connector_id => {}
+            _ => {
+                tracing::warn!("{connector_id} reported a database key for an unknown account");
+                return;
+            }
+        }
+        let Some((_, purpose)) = database_key_purpose(connector_id, account_id) else {
+            return;
+        };
+        match restore_key::settle(&self.data_dir, &purpose) {
+            Ok(()) => tracing::info!("{connector_id}'s store opens under this install's key"),
+            Err(e) => tracing::warn!("{connector_id}: {e}"),
+        }
     }
 
     fn send_to_connector(&self, account_id: &str, req: &ConnectorRequest) -> Result<(), String> {
@@ -691,18 +992,41 @@ impl ConnectorManager {
             running.accounts.insert(account_id.to_string());
             running.tx.clone()
         };
-        let auth_req = ConnectorRequest::Authenticate {
+        let auth_req = self.authenticate_request(connector_id, account_id, credentials)?;
+        let line = encode_line(&auth_req).map_err(|e| e.to_string())?;
+        tx.send(line).map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
+    /// The authenticate message for a connector, with its saved session unsealed for the
+    /// connectors that log in with one. They keep it in memory only: no session file is written.
+    fn authenticate_request(
+        &self,
+        connector_id: &str,
+        account_id: &str,
+        mut credentials: serde_json::Value,
+    ) -> Result<ConnectorRequest, String> {
+        if connector_id == "email" {
+            let account = self.db.get_account(account_id).map_err(|e| e.to_string())?;
+            credentials["sync_months"] = account.metadata["mail_sync_months"].clone();
+            credentials["display_name"] = serde_json::json!(mail::from_name(&account));
+            credentials["aliases"] = serde_json::json!(mail::email_settings(&account).aliases);
+        }
+        add_database_key(&self.data_dir, connector_id, account_id, &mut credentials)?;
+        let session_blob = load_session(&self.data_dir, connector_id, account_id)
+            .map(|plain| crate::crypto::encode_base64(&plain));
+        Ok(ConnectorRequest::Authenticate {
             account_id: account_id.to_string(),
             files_dir: Some(
                 crate::media_store::account_cache_root(&self.data_dir, account_id)
                     .to_string_lossy()
                     .into_owned(),
             ),
+            session_blob,
+            send_journal: (connector_id == "email")
+                .then(|| load_send_journal(&self.data_dir, account_id)),
             credentials,
-        };
-        let line = encode_line(&auth_req).map_err(|e| e.to_string())?;
-        tx.send(line).map_err(|e| e.to_string())?;
-        Ok(true)
+        })
     }
 
     pub fn touch_activity(&self, account_id: &str) {
@@ -828,7 +1152,7 @@ impl ConnectorManager {
                 .entry(account.id.clone())
                 .or_insert(now);
             if running && last.elapsed() >= Duration::from_secs(u64::from(after_min) * 60) {
-                tracing::info!("hibernating account {}", account.name);
+                tracing::info!(account = account.id, "hibernating account");
                 self.sleep_account(&account.id);
                 continue;
             }
@@ -843,7 +1167,7 @@ impl ConnectorManager {
                     self.last_check
                         .lock()
                         .insert(account.id.clone(), Instant::now());
-                    tracing::info!("hibernation check for {}", account.name);
+                    tracing::info!(account = account.id, "hibernation check");
                     let this = Arc::clone(self);
                     let id = account.id.clone();
                     tauri::async_runtime::spawn(async move {
@@ -875,6 +1199,42 @@ impl ConnectorManager {
         Ok(Some(target))
     }
 
+    /// The mail a send with this id already made, if any.
+    pub fn find_sent_message(
+        &self,
+        account_id: &str,
+        message_id: &str,
+    ) -> Result<Option<Message>, String> {
+        self.db
+            .sent_as(account_id, message_id)
+            .map_err(|e| e.to_string())?
+            .map(|(conversation, id)| {
+                self.db
+                    .get_message(&conversation, &id)
+                    .map_err(|e| e.to_string())
+            })
+            .transpose()
+    }
+
+    /// What asking again for a send that already has a row answers. It never sends.
+    fn earlier_send(&self, account_id: &str, id: &str) -> Option<Result<Message, String>> {
+        let row = match self.find_sent_message(account_id, id) {
+            Ok(row) => row?,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(match row.status {
+            MessageStatus::Pending => Err("send_uncertain: This mail is still being sent.".into()),
+            MessageStatus::Failed if row.metadata["email_send_uncertain"] == true => Err(
+                "send_uncertain: This message may already have been sent. Check your Sent folder."
+                    .into(),
+            ),
+            MessageStatus::Failed => {
+                Err("This mail is already in the chat as not sent. Use Retry on it.".into())
+            }
+            _ => Ok(row),
+        })
+    }
+
     pub async fn send_message(
         self: &Arc<Self>,
         account_id: &str,
@@ -883,27 +1243,313 @@ impl ConnectorManager {
         reply_to_message_id: Option<&str>,
         forwarded: bool,
     ) -> Result<Message, String> {
+        self.send_message_inner(
+            account_id,
+            conversation_id,
+            text,
+            reply_to_message_id,
+            forwarded,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            EmailExtras::default(),
+            false,
+            false,
+            false,
+        )
+        .await
+    }
+
+    /// Send an email from the rich composer: HTML body, explicit subject and attachments in
+    /// one MIME message. Other connectors keep using `send_message` / `send_attachment`.
+    pub async fn send_email_message(
+        self: &Arc<Self>,
+        account_id: &str,
+        conversation_id: &str,
+        text: &str,
+        html: Option<&str>,
+        subject: Option<&str>,
+        reply_to_message_id: Option<&str>,
+        to: Option<Vec<String>>,
+        cc: Option<Vec<String>>,
+        bcc: Option<Vec<String>>,
+        delivery_receipt: bool,
+        read_receipt: bool,
+        mut attachments: Vec<crate::models::EmailAttachmentInput>,
+        extras: EmailExtras,
+        forward: Option<(&str, &[usize])>,
+    ) -> Result<Message, String> {
+        let account = self
+            .db
+            .get_account(account_id)
+            .map_err(|e| e.to_string())?;
+        if account.connector_id != "email" {
+            return Err("Rich email messages are only for email accounts".into());
+        }
+        if let Some(id) = extras.client_message_id.as_deref() {
+            if Uuid::parse_str(id).is_err() {
+                return Err("The message id is not a UUID".into());
+            }
+            if let Some(earlier) = self.earlier_send(account_id, id) {
+                return earlier;
+            }
+        }
+        if let Some((original, skip)) = forward {
+            let mail = self.mail_to_forward(account_id, conversation_id, original)?;
+            let files = self.original_attachments(&mail, skip).await?;
+            attachments.extend(Self::read_attachments(files).await?);
+        }
+        self.send_message_inner(
+            account_id,
+            conversation_id,
+            text,
+            reply_to_message_id,
+            false,
+            html,
+            subject,
+            to,
+            cc,
+            bcc,
+            attachments,
+            extras,
+            delivery_receipt,
+            read_receipt,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_message_inner(
+        self: &Arc<Self>,
+        account_id: &str,
+        conversation_id: &str,
+        text: &str,
+        reply_to_message_id: Option<&str>,
+        forwarded: bool,
+        html: Option<&str>,
+        subject: Option<&str>,
+        to_override: Option<Vec<String>>,
+        cc_override: Option<Vec<String>>,
+        bcc_override: Option<Vec<String>>,
+        attachments: Vec<crate::models::EmailAttachmentInput>,
+        extras: EmailExtras,
+        delivery_receipt: bool,
+        read_receipt: bool,
+        wait_for_answer: bool,
+    ) -> Result<Message, String> {
         self.ensure_running(account_id)?;
+        let account = self
+            .db
+            .get_account(account_id)
+            .map_err(|e| e.to_string())?;
+        let is_email = account.connector_id == "email";
+        // Draft saves of this chat finish first and later ones are dropped, so none of them
+        // can leave a provider draft behind the sent mail.
+        let _mail_order = if is_email {
+            self.mail.supersede(conversation_id);
+            Some(self.mail.lock(conversation_id).lock_owned().await)
+        } else {
+            None
+        };
+        // Asked again while the first send held the lock above.
+        if let Some(id) = extras.client_message_id.as_deref() {
+            if let Some(earlier) = self.earlier_send(account_id, id) {
+                return earlier;
+            }
+        }
         let conv = self
             .db
             .get_conversation(conversation_id)
             .map_err(|e| e.to_string())?;
         let reply = self.reply_for_send(conversation_id, reply_to_message_id)?;
+        let reply_msg = reply_to_message_id.and_then(|id| self.db.get_message(conversation_id, id).ok());
+
+        let clean_html = html
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mail_subject = if !is_email {
+            String::new()
+        } else if let Some(explicit) = subject.map(str::trim).filter(|s| !s.is_empty()) {
+            explicit.to_string()
+        } else {
+            // Never taken from the body: a reply keeps its thread's subject and its whole text.
+            reply_msg
+                .as_ref()
+                .and_then(|m| m.metadata.get("email_subject").and_then(|v| v.as_str()))
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty())
+                .or(self
+                    .db
+                    .newest_email_subject(conversation_id)
+                    .map_err(|e| e.to_string())?)
+                .or_else(|| {
+                    (conv.remote_id.starts_with("mail:") && conv.title != "(no subject)")
+                        .then(|| conv.title.clone())
+                })
+                .map(|base| reply_subject(&base))
+                .unwrap_or_default()
+        };
+        let body_text = text.to_string();
+        let from_address = if is_email {
+            self.sender_address(&account, extras.from_address.as_deref())?
+        } else {
+            None
+        };
+        let from_name = is_email.then(|| mail::from_name(&account)).flatten();
+
+        let explicit_to = if is_email {
+            mail_addresses(to_override)
+        } else {
+            vec![]
+        };
+        let mut explicit_cc = if is_email {
+            mail_addresses(cc_override)
+        } else {
+            vec![]
+        };
+        explicit_cc.retain(|addr| !explicit_to.iter().any(|to| to == addr));
+        let mut explicit_bcc = if is_email {
+            mail_addresses(bcc_override)
+        } else {
+            vec![]
+        };
+        explicit_bcc.retain(|addr| {
+            !explicit_to.iter().any(|to| to == addr) && !explicit_cc.iter().any(|cc| cc == addr)
+        });
+        let email_from = if is_email {
+            serde_json::json!([{
+                "name": from_name.clone().unwrap_or_else(|| account.name.clone()),
+                "email": from_address
+                    .clone()
+                    .or_else(|| account.identity.clone())
+                    .unwrap_or_default(),
+            }])
+        } else {
+            serde_json::json!([])
+        };
+        let email_to = if is_email {
+            if !explicit_to.is_empty() {
+                address_meta(&explicit_to)
+            } else {
+                let from_target = reply_msg.as_ref().and_then(|m| {
+                    if m.direction == MessageDirection::Inbound {
+                        m.metadata.get("email_to").and_then(|v| v.as_array())
+                    } else {
+                        m.metadata.get("email_to").and_then(|v| v.as_array())
+                    }
+                });
+                // Default reply recipient: Reply-To first, then From.
+                let reply_target_meta = reply_msg.as_ref().and_then(|m| {
+                    let reply_to = m.metadata.get("email_reply_to").and_then(|v| v.as_array());
+                    let from = m.metadata.get("email_from").and_then(|v| v.as_array());
+                    if m.direction == MessageDirection::Inbound {
+                        reply_to
+                            .filter(|l| !l.is_empty())
+                            .or_else(|| from.filter(|l| !l.is_empty()))
+                    } else {
+                        from_target
+                    }
+                });
+                if let Some(list) = reply_target_meta {
+                    serde_json::Value::Array(list.clone())
+                } else if let Some(rest) = conv
+                    .remote_id
+                    .strip_prefix("compose:")
+                    .and_then(|s| s.split_once(':'))
+                    .map(|(_, address)| address)
+                    .filter(|address| !address.is_empty())
+                {
+                    serde_json::json!([{ "name": "", "email": rest }])
+                } else if conv.title.contains('@') && !conv.title.contains(' ') {
+                    serde_json::json!([{ "name": "", "email": conv.title.trim() }])
+                } else {
+                    serde_json::json!([])
+                }
+            }
+        } else {
+            serde_json::json!([])
+        };
+        let recipient_names = mail::header_names(&extras.recipient_names, &explicit_bcc);
+        let mut email_to = email_to;
+        name_addresses(&mut email_to, &extras.recipient_names);
+        let email_cc = if is_email {
+            address_meta(&explicit_cc)
+        } else {
+            serde_json::json!([])
+        };
+        let email_bcc = if is_email {
+            address_meta(&explicit_bcc)
+        } else {
+            serde_json::json!([])
+        };
+        let (mut email_cc, mut email_bcc) = (email_cc, email_bcc);
+        name_addresses(&mut email_cc, &extras.recipient_names);
+        name_addresses(&mut email_bcc, &extras.recipient_names);
+        let attachment_meta: Vec<serde_json::Value> = if is_email {
+            attachments
+                .iter()
+                .enumerate()
+                .map(|(index, a)| {
+                    let b64_len = a.data_base64.len();
+                    let padding = a.data_base64.ends_with("==") as usize
+                        + (a.data_base64.ends_with('=') && !a.data_base64.ends_with("==")) as usize;
+                    let size = (b64_len * 3 / 4).saturating_sub(padding);
+                    serde_json::json!({
+                        "index": index,
+                        "filename": a.filename,
+                        "mime": a.mime.clone().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "application/octet-stream".into()),
+                        "size": size,
+                        "data_base64": a.data_base64,
+                    })
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+
+        let mut metadata = match &reply {
+            Some(r) => serde_json::json!({ "reply_to": r.meta }),
+            None if forwarded => serde_json::json!({ "forwarded": true }),
+            None => serde_json::json!({}),
+        };
+        if is_email {
+            metadata["email"] = serde_json::json!(true);
+            metadata["email_subject"] = serde_json::json!(mail_subject);
+            metadata["email_from"] = email_from;
+            metadata["email_to"] = email_to;
+            metadata["email_cc"] = email_cc;
+            metadata["email_bcc"] = email_bcc;
+            metadata["email_delivery_receipt"] = serde_json::json!(delivery_receipt);
+            metadata["email_read_receipt"] = serde_json::json!(read_receipt);
+            metadata["email_attachments"] = serde_json::Value::Array(attachment_meta);
+            if let Some(html) = &clean_html {
+                metadata["email_html"] = serde_json::json!(html);
+            }
+        }
+
         let mut msg = Message {
-            id: Uuid::new_v4().to_string(),
+            id: extras
+                .client_message_id
+                .clone()
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
             conversation_id: conversation_id.to_string(),
             remote_id: None,
-            sender_id: None,
+            sender_id: if is_email {
+                from_address.clone().or_else(|| account.identity.clone())
+            } else {
+                None
+            },
             sender_name: Some("You".into()),
             direction: MessageDirection::Outbound,
-            body: text.to_string(),
+            body: body_text.clone(),
             timestamp: Utc::now(),
             status: MessageStatus::Pending,
-            metadata: match &reply {
-                Some(r) => serde_json::json!({ "reply_to": r.meta }),
-                None if forwarded => serde_json::json!({ "forwarded": true }),
-                None => serde_json::json!({}),
-            },
+            metadata,
             starred: false,
             pinned: false,
             reactions: Vec::new(),
@@ -912,20 +1558,70 @@ impl ConnectorManager {
         self.db.insert_message(&msg).map_err(|e| e.to_string())?;
         self.db.resolve_reply(&mut msg);
         self.touch_activity(account_id);
-        let conv = self.db.get_conversation(conversation_id).unwrap_or(conv);
+        if is_email {
+            let title = mail_thread_title(&mail_subject);
+            let _ = self.db.set_conversation_title(conversation_id, &title);
+        }
+        let mut conv = self.db.get_conversation(conversation_id).unwrap_or(conv);
+        if is_email {
+            if let Ok(Some(updated)) = self.db.merge_conversation_metadata(
+                account_id,
+                &conv.remote_id,
+                &serde_json::json!({
+                    "email_last_from": msg.metadata.get("email_from").cloned().unwrap_or(serde_json::json!([])),
+                    "email_last_to": msg.metadata.get("email_to").cloned().unwrap_or(serde_json::json!([])),
+                    "email_last_subject": mail_subject,
+                }),
+            ) {
+                conv = updated;
+            }
+        }
 
+        let timing = is_email.then(|| {
+            mail::send_timing(
+                attachments.iter().map(|a| a.data_base64.len()).sum::<usize>()
+                    + clean_html.as_ref().map_or(0, String::len),
+            )
+        });
+        let wait = timing.map(|(_, wait)| {
+            let (tx, rx) = oneshot::channel();
+            self.pending_sends.lock().insert(msg.id.clone(), tx);
+            (rx, wait)
+        });
         if let Err(e) = self.send_to_connector(
             account_id,
             &ConnectorRequest::SendMessage {
                 account_id: account_id.to_string(),
                 conversation_id: conv.remote_id.clone(),
-                text: text.to_string(),
+                text: body_text,
                 reply_to_id: reply.as_ref().map(|r| r.remote_id.clone()),
                 reply_to_sender: reply.as_ref().and_then(|r| r.sender.clone()),
                 request_id: Some(msg.id.clone()),
                 forwarded,
+                html: if is_email { clean_html } else { None },
+                subject: is_email.then_some(mail_subject),
+                attachments: if is_email { attachments } else { vec![] },
+                to: if is_email { explicit_to } else { vec![] },
+                cc: if is_email { explicit_cc } else { vec![] },
+                bcc: if is_email { explicit_bcc } else { vec![] },
+                draft_id: if is_email {
+                    conv.metadata
+                        .get("email_draft_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                },
+                delivery_receipt: is_email && delivery_receipt,
+                read_receipt: is_email && read_receipt,
+                expires_at: timing.map(|(start, _)| unix_millis_after(start)),
+                from_name,
+                from_address,
+                recipient_names,
             },
         ) {
+            self.forget_send(&msg.id);
             tracing::error!("[send_message] send_to_connector failed: {e}");
             let _ = self
                 .db
@@ -943,6 +1639,42 @@ impl ConnectorManager {
             return Err(e);
         }
 
+        // A plain send returns at once (the scheduler must not send it a second time); its
+        // answer is still awaited, so a silent connector leaves it uncertain, not pending.
+        let wait = match wait {
+            Some((rx, wait)) if !wait_for_answer => {
+                let this = self.clone();
+                let (account, conversation, id) = (
+                    account_id.to_string(),
+                    conversation_id.to_string(),
+                    msg.id.clone(),
+                );
+                tokio::spawn(async move {
+                    let _ = this.await_send(&account, &conversation, &id, rx, wait).await;
+                });
+                None
+            }
+            wait => wait,
+        };
+        if let Some((rx, wait)) = wait {
+            let outcome = self.await_send(account_id, conversation_id, &msg.id, rx, wait).await;
+            if let Ok(stored) = self.db.get_message(conversation_id, &msg.id) {
+                msg = stored;
+            }
+            if let Err(e) = outcome {
+                self.emit(
+                    "message.sent",
+                    serde_json::json!({
+                        "account_id": account_id,
+                        "conversation_id": conversation_id,
+                        "conversation": conv,
+                        "message": msg,
+                    }),
+                );
+                return Err(e);
+            }
+        }
+
         self.emit(
             "message.sent",
             serde_json::json!({
@@ -956,6 +1688,35 @@ impl ConnectorManager {
         Ok(msg)
     }
 
+    /// Wait for the connector's answer to an email send. No answer leaves the row failed and
+    /// marked uncertain: the mail may still go out, and a late `ok` turns the row into sent.
+    async fn await_send(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+        message_id: &str,
+        rx: oneshot::Receiver<Result<String, String>>,
+        wait: Duration,
+    ) -> Result<(), String> {
+        match tokio::time::timeout(wait, rx).await {
+            Ok(Ok(result)) => result.map(drop),
+            _ => {
+                self.forget_send(message_id);
+                if let Ok(failed) =
+                    self.db
+                        .reconcile_send_error(Some(account_id), message_id, true)
+                {
+                    emit_send_reconcile(&self.db, &self.event_tx, account_id, failed);
+                }
+                // An answer that arrived just as the wait ran out has settled the row.
+                match self.db.get_message(conversation_id, message_id) {
+                    Ok(m) if m.status == MessageStatus::Sent => Ok(()),
+                    _ => Err(mail::NO_ANSWER.into()),
+                }
+            }
+        }
+    }
+
     /// Send a failed outbound message again, as the same row: the bubble goes back to pending
     /// and settles on the connector's reply, so nothing is duplicated and the order holds.
     pub async fn retry_message(
@@ -963,7 +1724,21 @@ impl ConnectorManager {
         account_id: &str,
         conversation_id: &str,
         message_id: &str,
+        resend_uncertain: bool,
     ) -> Result<Message, String> {
+        let is_mail = self
+            .db
+            .get_message(conversation_id, message_id)
+            .map_err(|e| e.to_string())?
+            .metadata["email"]
+            .as_bool()
+            == Some(true);
+        let _mail_order = if is_mail {
+            self.mail.supersede(conversation_id);
+            Some(self.mail.lock(conversation_id).lock_owned().await)
+        } else {
+            None
+        };
         let mut msg = self
             .db
             .get_message(conversation_id, message_id)
@@ -971,6 +1746,20 @@ impl ConnectorManager {
         if msg.direction != MessageDirection::Outbound || msg.status != MessageStatus::Failed {
             return Err("Only a message that failed to send can be retried".into());
         }
+        let uncertain = msg.metadata["email_send_uncertain"].as_bool() == Some(true);
+        if uncertain && !resend_uncertain {
+            return Err("send_uncertain: This message may already have been sent. Check your Sent \
+                folder, then choose to send it again."
+                .into());
+        }
+        // The connector sends each request id at most once, so only a send the person asked to
+        // repeat gets a new one.
+        let attempt = msg.metadata["email_send_attempt"].as_u64().unwrap_or(0) + u64::from(uncertain);
+        let request_id = if attempt == 0 {
+            msg.id.clone()
+        } else {
+            format!("{}#{attempt}", msg.id)
+        };
         self.ensure_running(account_id)?;
         let conv = self
             .db
@@ -981,6 +1770,12 @@ impl ConnectorManager {
                 .get(key)
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let raw_text = |key: &str| {
+            msg.metadata
+                .get(key)
+                .and_then(|v| v.as_str())
                 .map(str::to_string)
         };
         let reply_remote = msg
@@ -998,6 +1793,91 @@ impl ConnectorManager {
             .get("forwarded")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let is_email_message = msg
+            .metadata
+            .get("email")
+            .and_then(|v| v.as_bool())
+            == Some(true);
+        let email_recipients = |key: &str| -> Vec<String> {
+            msg.metadata
+                .get(key)
+                .and_then(|v| v.as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|item| {
+                            item.get("email")
+                                .and_then(|v| v.as_str())
+                                .or_else(|| item.as_str())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let email_to = email_recipients("email_to");
+        let email_cc = email_recipients("email_cc");
+        let email_bcc = email_recipients("email_bcc");
+        let delivery_receipt = msg
+            .metadata
+            .get("email_delivery_receipt")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let read_receipt = msg
+            .metadata
+            .get("email_read_receipt")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let account = self
+            .db
+            .get_account(account_id)
+            .map_err(|e| e.to_string())?;
+        let from_address = if is_email_message {
+            self.sender_address(&account, msg.metadata["email_from"][0]["email"].as_str())?
+        } else {
+            None
+        };
+        let mut recipient_names = BTreeMap::new();
+        for key in ["email_to", "email_cc"] {
+            for item in msg.metadata[key].as_array().into_iter().flatten() {
+                if let (Some(email), Some(name)) = (item["email"].as_str(), item["name"].as_str()) {
+                    recipient_names.insert(email.to_string(), name.to_string());
+                }
+            }
+        }
+        let recipient_names = mail::header_names(&recipient_names, &email_bcc);
+        let stored_files = msg.metadata["email_attachments"].as_array();
+        if is_email_message
+            && stored_files.is_some_and(|list| list.iter().any(|f| !f["data_base64"].is_string()))
+        {
+            return Err("The attachments of this mail are no longer stored; write it again".into());
+        }
+        let email_attachments: Vec<crate::models::EmailAttachmentInput> = if is_email_message
+        {
+            msg.metadata
+                .get("email_attachments")
+                .and_then(|v| v.as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|item| {
+                            let filename = item.get("filename")?.as_str()?.to_string();
+                            let data_base64 =
+                                item.get("data_base64")?.as_str()?.to_string();
+                            Some(crate::models::EmailAttachmentInput {
+                                filename,
+                                mime: item
+                                    .get("mime")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string),
+                                data_base64,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
         let request = match text("media_type") {
             None => ConnectorRequest::SendMessage {
                 account_id: account_id.to_string(),
@@ -1005,16 +1885,48 @@ impl ConnectorManager {
                 text: msg.body.clone(),
                 reply_to_id: reply_remote,
                 reply_to_sender: reply_sender,
-                request_id: Some(msg.id.clone()),
+                request_id: Some(request_id),
                 forwarded,
+                html: raw_text("email_html"),
+                subject: is_email_message.then(|| raw_text("email_subject").unwrap_or_default()),
+                attachments: email_attachments,
+                to: if is_email_message { email_to } else { vec![] },
+                cc: if is_email_message { email_cc } else { vec![] },
+                bcc: if is_email_message { email_bcc } else { vec![] },
+                draft_id: if is_email_message {
+                    conv.metadata
+                        .get("email_draft_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                },
+                delivery_receipt: is_email_message && delivery_receipt,
+                read_receipt: is_email_message && read_receipt,
+                expires_at: None,
+                from_name: if is_email_message {
+                    mail::from_name(&account)
+                } else {
+                    None
+                },
+                from_address,
+                recipient_names,
             },
             Some(kind) => {
                 // The body of a captionless attachment is a placeholder such as "[Audio]".
                 let caption = Some(msg.body.clone())
                     .filter(|b| !(b.starts_with('[') && b.ends_with(']')) && !b.is_empty());
-                let data_base64 = text("media_data").and_then(|d| {
-                    d.split_once(";base64,").map(|(_, b64)| b64.to_string())
-                });
+                let data_base64 = if msg.metadata["media_inline"].as_bool() == Some(true) {
+                    self.db
+                        .inline_message_media(conversation_id, message_id)
+                        .map_err(|e| e.to_string())?
+                        .and_then(|data| {
+                            data.split_once(";base64,").map(|(_, b64)| b64.to_string())
+                        })
+                } else {
+                    None
+                };
                 let options: Vec<String> = msg
                     .metadata
                     .get("options")
@@ -1043,16 +1955,48 @@ impl ConnectorManager {
                 }
             }
         };
-        self.db
-            .update_message_status(conversation_id, &msg.id, MessageStatus::Pending)
-            .map_err(|e| e.to_string())?;
+        let mut request = request;
+        let mut wait = None;
+        if let ConnectorRequest::SendMessage {
+            expires_at,
+            attachments,
+            html,
+            ..
+        } = &mut request
+        {
+            if is_email_message {
+                let (start, total) = mail::send_timing(
+                    attachments.iter().map(|a| a.data_base64.len()).sum::<usize>()
+                        + html.as_ref().map_or(0, String::len),
+                );
+                *expires_at = Some(unix_millis_after(start));
+                let (tx, rx) = oneshot::channel();
+                self.pending_sends.lock().insert(msg.id.clone(), tx);
+                wait = Some((rx, total));
+            }
+        }
+        if is_email_message {
+            self.db.mark_email_resending(conversation_id, &msg.id, attempt)
+        } else {
+            self.db
+                .update_message_status(conversation_id, &msg.id, MessageStatus::Pending)
+        }
+        .map_err(|e| e.to_string())?;
         msg.status = MessageStatus::Pending;
-        let outcome = self.send_to_connector(account_id, &request);
+        let mut outcome = self.send_to_connector(account_id, &request);
         if outcome.is_err() {
+            self.forget_send(&msg.id);
             let _ = self
                 .db
                 .update_message_status(conversation_id, &msg.id, MessageStatus::Failed);
             msg.status = MessageStatus::Failed;
+        } else if let Some((rx, total)) = wait {
+            outcome = self.await_send(account_id, conversation_id, &msg.id, rx, total).await;
+        }
+        if is_email_message {
+            if let Ok(stored) = self.db.get_message(conversation_id, &msg.id) {
+                msg = stored;
+            }
         }
         self.emit(
             "message.sent",
@@ -1176,15 +2120,17 @@ impl ConnectorManager {
             reply: None,
         };
         self.db.insert_message(&msg).map_err(|e| e.to_string())?;
+        if msg.metadata.get("media_data").is_some() {
+            msg = self.db.get_message(conversation_id, &msg.id).map_err(|e| e.to_string())?;
+        }
         self.db.resolve_reply(&mut msg);
         self.touch_activity(account_id);
         let conv = self.db.get_conversation(conversation_id).unwrap_or(conv);
 
         let b64_len = data_base64.map(|s| s.len()).unwrap_or(0);
         tracing::info!(
-            "[send_attachment] kind={kind} mime={} b64_len={b64_len} filename={:?} remote_id={}",
+            "[send_attachment] kind={kind} mime={} b64_len={b64_len} remote_id={}",
             mime.unwrap_or("none"),
-            resolved_filename,
             conv.remote_id
         );
         if let Err(e) = self.send_to_connector(
@@ -1265,10 +2211,158 @@ impl ConnectorManager {
                 at,
             ));
         }
-        Ok(self.run_forward(&source.account_id, sources, targets).await)
+        Ok(self
+            .run_forward(None, &source.account_id, sources, targets)
+            .await)
     }
 
     /// Send a scheduled forward that is due: the source message as it is stored now.
+    /// The row id a scheduled mail is sent under, so that it is never sent a second time.
+    fn mail_send_id(&self, msg: &ScheduledMessage) -> Option<String> {
+        let account = self.db.get_account(&msg.dest_account_id).ok()?;
+        (account.connector_id == "email" && Uuid::parse_str(&msg.id).is_ok()).then(|| msg.id.clone())
+    }
+
+    /// A send that returns only once the connector has answered.
+    async fn send_waiting(
+        self: &Arc<Self>,
+        account_id: &str,
+        conversation_id: &str,
+        text: &str,
+        forwarded: bool,
+        client_id: String,
+    ) -> Result<Message, String> {
+        if let Some(earlier) = self.earlier_send(account_id, &client_id) {
+            return earlier;
+        }
+        let extras = EmailExtras {
+            client_message_id: Some(client_id),
+            ..Default::default()
+        };
+        self.send_message_inner(
+            account_id,
+            conversation_id,
+            text,
+            None,
+            forwarded,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            extras,
+            false,
+            false,
+            true,
+        )
+        .await
+    }
+
+    /// Send what is due. Mail waits for the server's answer, which can take minutes, so each
+    /// mail chat runs on its own; `busy` keeps the next tick off the chats still waiting.
+    pub async fn send_due_scheduled(self: &Arc<Self>, busy: &Arc<Mutex<HashSet<String>>>) {
+        // Read before the due list: a chat that finishes in between is skipped, not repeated.
+        let waiting = busy.lock().clone();
+        let Ok(due) = self.db.due_scheduled_messages() else {
+            return;
+        };
+        let mut mail: HashMap<String, Vec<ScheduledMessage>> = HashMap::new();
+        let mut other = Vec::new();
+        for msg in due {
+            if waiting.contains(&msg.dest_conversation_id) {
+                continue;
+            }
+            let is_mail = self
+                .db
+                .get_account(&msg.dest_account_id)
+                .is_ok_and(|a| a.connector_id == "email");
+            if is_mail {
+                mail.entry(msg.dest_conversation_id.clone())
+                    .or_default()
+                    .push(msg);
+            } else {
+                other.push(msg);
+            }
+        }
+        for (conversation, messages) in mail {
+            busy.lock().insert(conversation.clone());
+            let (this, busy) = (self.clone(), busy.clone());
+            tokio::spawn(async move {
+                for msg in messages {
+                    this.send_scheduled(&msg).await;
+                }
+                busy.lock().remove(&conversation);
+            });
+        }
+        for msg in other {
+            self.send_scheduled(&msg).await;
+        }
+    }
+
+    /// Send one scheduled message and record what really happened to it.
+    async fn send_scheduled(self: &Arc<Self>, msg: &ScheduledMessage) {
+        // An earlier one can take minutes, in which this one may have been edited or cancelled.
+        let Some(msg) = self
+            .db
+            .due_scheduled_messages()
+            .ok()
+            .and_then(|due| due.into_iter().find(|m| m.id == msg.id))
+        else {
+            return;
+        };
+        let msg = &msg;
+        let client_id = self.mail_send_id(msg);
+        let sent = if msg.forward {
+            self.send_scheduled_forward(msg).await
+        } else if let Some(id) = client_id.clone() {
+            self.send_waiting(
+                &msg.dest_account_id,
+                &msg.dest_conversation_id,
+                &msg.body,
+                false,
+                id,
+            )
+            .await
+            .map(drop)
+        } else {
+            self.send_message(
+                &msg.dest_account_id,
+                &msg.dest_conversation_id,
+                &msg.body,
+                None,
+                false,
+            )
+            .await
+            .map(drop)
+        };
+        let mut payload = serde_json::json!({
+            "scheduled_message_id": msg.id,
+            "conversation_id": msg.dest_conversation_id,
+            "account_id": msg.dest_account_id,
+        });
+        match sent {
+            Ok(()) => {
+                let _ = self.db.mark_scheduled_message_sent(&msg.id);
+                self.emit("scheduled_message.sent", payload);
+            }
+            Err(e) => {
+                // A mail that may have gone out, or that sits in the chat with its own Retry,
+                // is never sent again on its own.
+                let has_row = client_id.is_some_and(|id| {
+                    matches!(
+                        self.find_sent_message(&msg.dest_account_id, &id),
+                        Ok(Some(_))
+                    )
+                });
+                let give_up = has_row || e.contains("send_uncertain:");
+                let _ = self.db.mark_scheduled_message_attempt(&msg.id, &e, give_up);
+                payload["error"] = serde_json::json!(e);
+                self.emit("scheduled_message.failed", payload);
+            }
+        }
+    }
+
     pub async fn send_scheduled_forward(self: &Arc<Self>, msg: &ScheduledMessage) -> Result<(), String> {
         let (Some(account_id), Some(conversation_id), Some(message_id)) = (
             msg.source_account_id.as_deref(),
@@ -1283,7 +2377,10 @@ impl ConnectorManager {
             account_id: msg.dest_account_id.clone(),
             conversation_id: msg.dest_conversation_id.clone(),
         };
-        let results = self.run_forward(account_id, sources, &[target]).await;
+        let client_id = self.mail_send_id(msg);
+        let results = self
+            .run_forward(client_id, account_id, sources, &[target])
+            .await;
         match results.into_iter().next().map(|r| r.outcome) {
             Some(forward::ForwardOutcome::Sent) => Ok(()),
             Some(forward::ForwardOutcome::NotForwardable { reason }) => Err(reason),
@@ -1294,6 +2391,7 @@ impl ConnectorManager {
 
     async fn run_forward(
         self: &Arc<Self>,
+        client_id: Option<String>,
         source_account_id: &str,
         sources: Vec<(String, Result<(Message, forward::ForwardItem), String>)>,
         targets: &[ForwardTarget],
@@ -1306,8 +2404,8 @@ impl ConnectorManager {
                 async move { this.cached_media_path(&account_id, &msg).await }
             },
             |target, item| {
-                let this = self.clone();
-                async move { this.send_forward_item(&target, item).await }
+                let (this, client_id) = (self.clone(), client_id.clone());
+                async move { this.send_forward_item(&target, item, client_id).await }
             },
         )
         .await
@@ -1317,13 +2415,103 @@ impl ConnectorManager {
         self: &Arc<Self>,
         target: &ForwardTarget,
         item: forward::ForwardItem,
+        client_id: Option<String>,
     ) -> Result<(), String> {
         let (account_id, conversation_id) = (&target.account_id, &target.conversation_id);
         match item {
-            forward::ForwardItem::Text(text) => self
-                .send_message(account_id, conversation_id, &text, None, true)
-                .await
-                .map(drop),
+            forward::ForwardItem::Text(text) => match client_id {
+                Some(id) => self
+                    .send_waiting(account_id, conversation_id, &text, true, id)
+                    .await
+                    .map(drop),
+                None => self
+                    .send_message(account_id, conversation_id, &text, None, true)
+                    .await
+                    .map(drop),
+            },
+            forward::ForwardItem::Email(mail) => {
+                let target = self
+                    .db
+                    .get_account(account_id)
+                    .map_err(|e| e.to_string())?;
+                // Fetch the original attachments before sending anything so a failed download
+                // fails the whole forward instead of leaving a half-forwarded message.
+                let attachments = self.original_attachments(&mail, &[]).await?;
+                if target.connector_id == "email" {
+                    let conversation = self
+                        .db
+                        .get_conversation(conversation_id)
+                        .map_err(|e| e.to_string())?;
+                    let recipient = email_forward_recipient(
+                        &self.db,
+                        target.identity.as_deref().unwrap_or(""),
+                        &conversation,
+                    )?;
+                    let files = Self::read_attachments(attachments).await?;
+                    let subject = forward::forward_subject(&mail);
+                    let html = forward::forward_email_html(&mail);
+                    let text = forward::format_email_for_chat(&mail, "email");
+                    self.send_email_message(
+                        account_id,
+                        conversation_id,
+                        &text,
+                        Some(&html),
+                        Some(&subject),
+                        None,
+                        Some(vec![recipient]),
+                        None,
+                        None,
+                        false,
+                        false,
+                        files,
+                        EmailExtras {
+                            client_message_id: client_id,
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .await
+                    .map(drop)
+                } else {
+                    let text = forward::format_email_for_chat(&mail, &target.connector_id);
+                    self.send_message(account_id, conversation_id, &text, None, true)
+                        .await?;
+                    for (attachment, path) in attachments {
+                        let mime = if attachment.mime.is_empty() {
+                            "application/octet-stream"
+                        } else {
+                            attachment.mime.as_str()
+                        };
+                        let lower = mime.to_ascii_lowercase();
+                        let kind = if lower.starts_with("image/") {
+                            "image"
+                        } else if lower.starts_with("video/") {
+                            "video"
+                        } else {
+                            "document"
+                        };
+                        self.send_attachment(
+                            account_id,
+                            conversation_id,
+                            kind,
+                            None,
+                            Some(&attachment.filename),
+                            Some(mime),
+                            None,
+                            None,
+                            None,
+                            None,
+                            Vec::new(),
+                            None,
+                            None,
+                            Some(&path),
+                            true,
+                        )
+                        .await?;
+                    }
+                    Ok(())
+                }
+            }
             forward::ForwardItem::Media(m) => self
                 .send_attachment(
                     account_id,
@@ -1396,6 +2584,24 @@ impl ConnectorManager {
         tokio::time::timeout(DOWNLOAD_TIMEOUT, wait)
             .await
             .map_err(|_| "the download timed out".to_string())?
+    }
+
+    pub fn set_mail_window(&self, account_id: &str, months: u32) {
+        // Offline and sleeping accounts pick up the saved window on authentication.
+        let _ = self.send_to_connector(account_id, &ConnectorRequest::SetMailWindow {
+            account_id: account_id.to_owned(),
+            months,
+        });
+    }
+
+    pub fn mark_mail_unread(&self, account_id: &str, remote: String) -> Result<(), String> {
+        self.send_to_connector(
+            account_id,
+            &ConnectorRequest::MarkUnread {
+                account_id: account_id.to_string(),
+                conversation_id: remote,
+            },
+        )
     }
 
     pub fn mark_read_remote(&self, account_id: &str, conversation_id: &str) -> Result<(), String> {
@@ -1496,10 +2702,455 @@ impl ConnectorManager {
         };
         self.pending_ops.lock().remove(&request_id);
         match reply {
-            Ok(Ok(result)) => result,
+            Ok(Ok(_)) => Ok(()),
             Ok(Err(_)) => Err("The connector stopped before answering".into()),
             Err(_) => Err("The network did not answer in time".into()),
         }
+    }
+
+    async fn request_reply(
+        &self,
+        account_id: &str,
+        request_id: String,
+        req: ConnectorRequest,
+        timeout: Duration,
+    ) -> Result<Option<String>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.pending_ops.lock().insert(request_id.clone(), tx);
+        let sent = self.send_to_connector(account_id, &req);
+        let reply = match sent {
+            Ok(()) => match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err("The connector stopped before answering".into()),
+                Err(_) => Err(NO_REPLY.into()),
+            },
+            Err(e) => Err(e),
+        };
+        self.pending_ops.lock().remove(&request_id);
+        reply
+    }
+
+    /// Apply a provider-backed mailbox action to email messages; returns one outcome per id.
+    pub async fn apply_mail_action(
+        self: &Arc<Self>,
+        conversation_id: &str,
+        message_ids: &[String],
+        action: &str,
+        folder_id: Option<&str>,
+    ) -> Result<Vec<MessageOpResult>, String> {
+        if !matches!(
+            action,
+            "archive"
+                | "trash"
+                | "delete"
+                | "spam"
+                | "move"
+                | "read"
+                | "unread"
+                | "star"
+                | "unstar"
+                | "add_label"
+                | "remove_label"
+        ) {
+            return Err("Unknown mail action".into());
+        }
+        if matches!(action, "move" | "add_label" | "remove_label")
+            && folder_id.is_none_or(|id| id.trim().is_empty())
+        {
+            return Err("Choose a mail folder first".into());
+        }
+        let conv = self
+            .db
+            .get_conversation(conversation_id)
+            .map_err(|e| e.to_string())?;
+        let account = self
+            .db
+            .get_account(&conv.account_id)
+            .map_err(|e| e.to_string())?;
+        if account.connector_id != "email" {
+            return Err("Mail actions are only for email accounts".into());
+        }
+        self.ensure_running(&account.id)?;
+        self.touch_activity(&account.id);
+        let mut results = Vec::with_capacity(message_ids.len());
+        for message_id in message_ids {
+            let outcome = async {
+                let msg = self
+                    .db
+                    .get_message(conversation_id, message_id)
+                    .map_err(|e| e.to_string())?;
+                let remote = msg
+                    .remote_id
+                    .clone()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| "The message has not synced yet".to_string())?;
+                let request_id = Uuid::new_v4().to_string();
+                let req = ConnectorRequest::MailAction {
+                    account_id: account.id.clone(),
+                    conversation_id: conv.remote_id.clone(),
+                    message_id: remote,
+                    action: action.to_string(),
+                    folder_id: folder_id
+                        .filter(|id| !id.trim().is_empty())
+                        .map(str::to_string),
+                    request_id: request_id.clone(),
+                };
+                self.request_reply(
+                    &account.id,
+                    request_id,
+                    req,
+                    Duration::from_secs(45),
+                )
+                .await?;
+                if action == "star" || action == "unstar" {
+                    self.db
+                        .set_message_starred(message_id, action == "star")
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok::<(), String>(())
+            }
+            .await;
+            results.push(MessageOpResult {
+                message_id: message_id.clone(),
+                error: outcome.err(),
+            });
+        }
+        Ok(results)
+    }
+
+    /// Save an email draft to the provider and remember its id on the conversation.
+    /// `attachments: None` means the ones of this chat's last save.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_email_draft(
+        self: &Arc<Self>,
+        account_id: &str,
+        conversation_id: &str,
+        draft_id: Option<&str>,
+        to: Option<Vec<String>>,
+        cc: Option<Vec<String>>,
+        bcc: Option<Vec<String>>,
+        subject: Option<&str>,
+        text: &str,
+        html: Option<&str>,
+        reply_to_id: Option<&str>,
+        attachments: Option<Vec<crate::models::EmailAttachmentInput>>,
+        extras: EmailExtras,
+        forward: Option<(&str, &[usize])>,
+    ) -> Result<Option<String>, String> {
+        const SAVE_TIMEOUT: Duration = Duration::from_secs(45);
+        let account = self
+            .db
+            .get_account(account_id)
+            .map_err(|e| e.to_string())?;
+        if account.connector_id != "email" {
+            return Err("Drafts are only for email accounts".into());
+        }
+        let epoch = self.mail.epoch(conversation_id);
+        // Fetched before the lock, so that a slow download never holds back a send.
+        let forwarded = match forward {
+            Some((original, skip)) => {
+                let files = self.draft_forward_files(account_id, conversation_id, original, skip, epoch);
+                match files.await {
+                    Some(files) => files,
+                    None => return Ok(None),
+                }
+            }
+            None => Vec::new(),
+        };
+        let _mail_order = self.mail.lock(conversation_id).lock_owned().await;
+        if self.mail.epoch(conversation_id) != epoch {
+            return Ok(None);
+        }
+        let attachments = match attachments {
+            Some(files) => {
+                self.mail
+                    .keep_attachments(account_id, conversation_id, &files);
+                files
+            }
+            None => self.mail.attachments(conversation_id).ok_or(
+                "attachments_needed: Send the attachments again to save this draft",
+            )?,
+        };
+        let mut attachments = attachments;
+        attachments.extend(forwarded);
+        self.ensure_running(account_id)?;
+        let conv = self
+            .db
+            .get_conversation(conversation_id)
+            .map_err(|e| e.to_string())?;
+        let existing = draft_id
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                conv.metadata
+                    .get("email_draft_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+            });
+        let request_id = Uuid::new_v4().to_string();
+        let bcc = bcc.unwrap_or_default();
+        let req = ConnectorRequest::SaveDraft {
+            account_id: account_id.to_string(),
+            conversation_id: conv.remote_id.clone(),
+            draft_id: existing,
+            to: to.unwrap_or_default(),
+            cc: cc.unwrap_or_default(),
+            recipient_names: mail::header_names(&extras.recipient_names, &bcc),
+            bcc,
+            // An empty subject is sent as such, so the connector never takes one from the body.
+            subject: Some(subject.map(str::trim).unwrap_or_default().to_string()),
+            text: text.to_string(),
+            html: html.filter(|s| !s.trim().is_empty()).map(str::to_string),
+            attachments,
+            reply_to_id: reply_to_id
+                .filter(|id| !id.is_empty())
+                .map(str::to_string),
+            request_id: request_id.clone(),
+            from_name: mail::from_name(&account),
+            from_address: self.sender_address(&account, extras.from_address.as_deref())?,
+        };
+        self.mail.late_drafts.lock().insert(
+            request_id.clone(),
+            (account_id.to_string(), conversation_id.to_string(), epoch),
+        );
+        let saved = self
+            .request_reply(account_id, request_id.clone(), req, SAVE_TIMEOUT)
+            .await;
+        if saved.as_ref().err().map(String::as_str) != Some(NO_REPLY) {
+            self.mail.late_drafts.lock().remove(&request_id);
+        }
+        let saved = saved?;
+        if let Some(id) = saved.as_deref().filter(|id| !id.is_empty()) {
+            self.remember_draft(account_id, &conv.remote_id, id);
+        }
+        Ok(saved)
+    }
+
+    fn remember_draft(&self, account_id: &str, remote_id: &str, draft_id: &str) {
+        if let Ok(Some(conv)) = self.db.merge_conversation_metadata(
+            account_id,
+            remote_id,
+            &serde_json::json!({ "email_draft_id": draft_id }),
+        ) {
+            self.emit(
+                "conversation.updated",
+                serde_json::json!({ "account_id": account_id, "conversation": conv }),
+            );
+        }
+    }
+
+    /// The provider made a draft for a save that was already given up on.
+    fn settle_late_draft(&self, account_id: &str, conversation_id: &str, epoch: u64, id: &str) {
+        let superseded = self.mail.epoch(conversation_id) != epoch;
+        match self.db.get_conversation(conversation_id) {
+            Ok(conv) if !superseded => self.remember_draft(account_id, &conv.remote_id, id),
+            _ => {
+                let _ = self.send_to_connector(
+                    account_id,
+                    &ConnectorRequest::DeleteDraft {
+                        account_id: account_id.to_string(),
+                        draft_id: id.to_string(),
+                        request_id: Uuid::new_v4().to_string(),
+                    },
+                );
+            }
+        }
+    }
+
+    pub async fn delete_email_draft(
+        self: &Arc<Self>,
+        account_id: &str,
+        conversation_id: &str,
+    ) -> Result<(), String> {
+        self.mail.supersede(conversation_id);
+        let _mail_order = self.mail.lock(conversation_id).lock_owned().await;
+        let conv = self
+            .db
+            .get_conversation(conversation_id)
+            .map_err(|e| e.to_string())?;
+        let draft_id = conv
+            .metadata
+            .get("email_draft_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        if let Some(draft_id) = draft_id {
+            let request_id = Uuid::new_v4().to_string();
+            let req = ConnectorRequest::DeleteDraft {
+                account_id: account_id.to_string(),
+                draft_id,
+                request_id: request_id.clone(),
+            };
+            let _ = self.ensure_running(account_id);
+            let _ = self
+                .request_reply(account_id, request_id, req, Duration::from_secs(20))
+                .await;
+            self.remember_draft(account_id, &conv.remote_id, "");
+        }
+        Ok(())
+    }
+
+    /// Running email accounts among `ids` (all when `None`): the ones whose server can search.
+    pub fn searchable_mail_accounts(&self, ids: Option<&[String]>) -> Vec<String> {
+        self.db
+            .list_accounts()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| a.connector_id == "email" && !a.disabled)
+            .map(|a| a.id)
+            .filter(|id| ids.is_none_or(|ids| ids.contains(id)) && self.is_running(id))
+            .collect()
+    }
+
+    /// Search one mail account on its server. Matching messages arrive through the normal
+    /// history events before this returns, so the caller can then read them from the inbox.
+    /// False when the server gave no answer.
+    pub async fn search_mail_server(&self, account_id: &str, query: &str) -> bool {
+        let request_id = Uuid::new_v4().to_string();
+        let req = ConnectorRequest::SearchMail {
+            account_id: account_id.to_string(),
+            query: query.trim().to_string(),
+            request_id: request_id.clone(),
+        };
+        self.request_reply(account_id, request_id, req, Duration::from_secs(25))
+            .await
+            .is_ok()
+    }
+
+    /// A connector's answer that no message op is waiting for: account status and send results.
+    fn handle_reply(&self, resp: ConnectorResponse, default_account: &str) {
+        let (db, event_tx) = (&self.db, &self.event_tx);
+        match resp {
+            ConnectorResponse::Status {
+                account_id,
+                status,
+                identity,
+            } => {
+                let st = match status.as_str() {
+                    "connected" => AccountStatus::Connected,
+                    "connecting" => AccountStatus::Connecting,
+                    "error" => AccountStatus::Error,
+                    "awaiting_auth" => AccountStatus::AwaitingAuth,
+                    "sleeping" => AccountStatus::Sleeping,
+                    _ => AccountStatus::Disconnected,
+                };
+                let _ = db.update_account_status(&account_id, st);
+                if let Some(id) = identity.as_deref() {
+                    let _ = db.update_account_identity(&account_id, id);
+                }
+                self.emit(
+                    "account.status",
+                    serde_json::json!({
+                        "account_id": account_id,
+                        "status": status,
+                        "identity": identity,
+                    }),
+                );
+            }
+            ConnectorResponse::Ok {
+                request_id: Some(rid),
+                message_id,
+                account_id: resp_account,
+                conversation_id,
+            } => {
+                let late = self.mail.late_drafts.lock().remove(&rid);
+                if let Some((account, conversation, epoch)) = late {
+                    if let Some(id) = message_id.filter(|id| !id.is_empty()) {
+                        self.settle_late_draft(&account, &conversation, epoch, &id);
+                    }
+                    return;
+                }
+                let row = mail::row_of(&rid);
+                let account = resp_account.as_deref();
+                let reconciled = match (&message_id, &conversation_id) {
+                    (Some(mid), _) => db.reconcile_send_ok(account, row, mid),
+                    // A send reply (it names the chat) without a message id: the send went
+                    // through, the id comes later with the echo.
+                    (None, Some(_)) => db.mark_send_accepted(account, row),
+                    (None, None) => return,
+                };
+                match reconciled {
+                    Ok(r) => emit_send_reconcile(db, event_tx, account.unwrap_or(default_account), r),
+                    Err(e) => tracing::warn!("send reply {rid}: {e}"),
+                }
+                self.settle_send(row, Ok(message_id.unwrap_or_default()));
+            }
+            ConnectorResponse::Error {
+                message,
+                account_id: resp_account,
+                request_id: Some(rid),
+                code,
+            } => {
+                if self.mail.late_drafts.lock().remove(&rid).is_some() {
+                    return;
+                }
+                // Answers one send: fail that row, leave the account status alone.
+                tracing::warn!("send {rid} failed: {message}");
+                let row = mail::row_of(&rid);
+                let account = resp_account.as_deref();
+                if self.is_earlier_attempt(account.unwrap_or(default_account), row, &rid) {
+                    return;
+                }
+                let uncertain = code.as_deref() == Some("send_uncertain");
+                match db.reconcile_send_error(account, row, uncertain) {
+                    Ok(r) => emit_send_reconcile(db, event_tx, account.unwrap_or(default_account), r),
+                    Err(e) => tracing::warn!("send error reply {rid}: {e}"),
+                }
+                let message = if uncertain {
+                    format!("send_uncertain: {message}")
+                } else {
+                    message
+                };
+                self.settle_send(row, Err(message));
+            }
+            ConnectorResponse::Error {
+                message,
+                account_id: resp_account,
+                ..
+            } => {
+                let aid = resp_account.unwrap_or_else(|| default_account.to_string());
+                let _ = db.update_account_status(&aid, AccountStatus::Error);
+                self.emit(
+                    "account.error",
+                    serde_json::json!({ "account_id": aid, "message": message }),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// A resend of an uncertain mail has its own request id; a late error of the attempt
+    /// before it says nothing about the one now waiting.
+    fn is_earlier_attempt(&self, account_id: &str, row: &str, rid: &str) -> bool {
+        let attempt = rid
+            .get(row.len() + 1..)
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(0);
+        let current = self
+            .db
+            .conversation_of_message(account_id, row)
+            .ok()
+            .flatten()
+            .and_then(|conv| self.db.get_message(&conv, row).ok())
+            .and_then(|m| m.metadata["email_send_attempt"].as_u64())
+            .unwrap_or(0);
+        attempt < current
+    }
+
+    fn settle_send(&self, rid: &str, result: Result<String, String>) {
+        if let Some(tx) = self.forget_send(rid) {
+            let _ = tx.send(result);
+        }
+    }
+
+    /// Stop waiting for a send, and do what had to wait for it.
+    fn forget_send(&self, rid: &str) -> Option<oneshot::Sender<Result<String, String>>> {
+        let waiter = self.pending_sends.lock().remove(rid);
+        if let Err(e) = self.push_stale_aliases() {
+            tracing::warn!("could not give the mail connector the new aliases: {e}");
+        }
+        waiter
     }
 
     /// Hand a connector reply to the message op waiting for it. False when none is waiting.
@@ -1507,8 +3158,9 @@ impl ConnectorManager {
         let (rid, result) = match resp {
             ConnectorResponse::Ok {
                 request_id: Some(rid),
+                message_id,
                 ..
-            } => (rid, Ok(())),
+            } => (rid, Ok(message_id.clone())),
             ConnectorResponse::Error {
                 request_id: Some(rid),
                 message,
@@ -1523,6 +3175,166 @@ impl ConnectorManager {
             }
             None => false,
         }
+    }
+
+    /// Wait for one account's `session_revoked`. A second sign-out for the same account is
+    /// refused, so it cannot take the reply the first one is waiting for.
+    fn register_revoke(
+        &self,
+        account_id: &str,
+    ) -> Result<oneshot::Receiver<SessionRevokeOutcome>, String> {
+        let mut pending = self.pending_revokes.lock();
+        if pending.contains_key(account_id) {
+            return Err("A sign-out is already running for this account.".into());
+        }
+        let (tx, rx) = oneshot::channel();
+        pending.insert(account_id.to_string(), tx);
+        Ok(rx)
+    }
+
+    /// Hand a `session_revoked` reply to the sign-out waiting for it. False when none is waiting.
+    fn settle_revoke(&self, resp: &ConnectorResponse) -> bool {
+        let ConnectorResponse::SessionRevoked {
+            account_id,
+            status,
+            message,
+            call_device,
+        } = resp
+        else {
+            return false;
+        };
+        let Some(tx) = self.pending_revokes.lock().remove(account_id) else {
+            return false;
+        };
+        let call_note = match call_device.as_deref() {
+            Some("may_remain_linked") | Some("unknown") => {
+                " WhatsApp calls use a separate linked device; remove it from Linked devices on your phone."
+            }
+            _ => "",
+        };
+        let outcome = SessionRevokeOutcome {
+            status: *status,
+            message: message.clone().unwrap_or_else(|| match status {
+                SessionRevokeStatus::Revoked => "The session no longer works.".into(),
+                SessionRevokeStatus::Requested => {
+                    "The sign-out was accepted; the network cannot confirm it.".into()
+                }
+                SessionRevokeStatus::Failed => "The network did not end the session.".into(),
+                SessionRevokeStatus::Unsupported => {
+                    "This network has no session Shuttle can end.".into()
+                }
+            }),
+        };
+        let mut outcome = outcome;
+        if !call_note.is_empty() && !outcome.message.contains("Linked devices") {
+            outcome.message.push_str(call_note);
+        }
+        let _ = tx.send(outcome);
+        true
+    }
+
+    /// Sign out of one account everywhere: ask the connector to invalidate the session on the
+    /// network's side, then wipe this computer's copy.
+    ///
+    /// The local wipe always runs, so the app cannot keep using a session whose server-side copy
+    /// may still live somewhere. `delete_chats` also drops the account's stored history; the
+    /// account row and its settings stay.
+    pub async fn revoke_session(
+        self: &Arc<Self>,
+        account_id: &str,
+        terminate_other_sessions: bool,
+        delete_chats: bool,
+    ) -> Result<SessionRevokeOutcome, String> {
+        const REVOKE_TIMEOUT: Duration = Duration::from_secs(60);
+        let account = self.db.get_account(account_id).map_err(|e| e.to_string())?;
+
+        // WhatsApp keeps its session in GOWA's shared store, so the device has to be removed
+        // through the connector even when the account is detached; leaving it there would sign
+        // the same device straight back in. The other networks store their session in the
+        // account folder and keyring the core wipes below, so they are never started here.
+        let needs_whatsapp_start =
+            !self.is_running(account_id) && account.connector_id == "whatsapp";
+        if needs_whatsapp_start {
+            if let Err(e) = self.ensure_running(account_id) {
+                tracing::warn!("revoke {account_id}: the WhatsApp connector could not start: {e}");
+            }
+        }
+        let outcome = if !connector_can_revoke(&account.connector_id) {
+            SessionRevokeOutcome {
+                status: SessionRevokeStatus::Unsupported,
+                message: "This network has no session Shuttle can end from here. Its local \
+                          login was removed from this computer."
+                    .into(),
+            }
+        } else if self.is_running(account_id) {
+            let rx = self.register_revoke(account_id)?;
+            let sent = self.send_to_connector(
+                account_id,
+                &ConnectorRequest::RevokeSession {
+                    account_id: account_id.to_string(),
+                    terminate_other_sessions,
+                },
+            );
+            let reply = match sent {
+                Ok(()) => tokio::time::timeout(REVOKE_TIMEOUT, rx).await,
+                Err(e) => {
+                    self.pending_revokes.lock().remove(account_id);
+                    return Err(e);
+                }
+            };
+            self.pending_revokes.lock().remove(account_id);
+            match reply {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(_)) => SessionRevokeOutcome {
+                    status: SessionRevokeStatus::Failed,
+                    message: "The connector stopped before it answered.".into(),
+                },
+                Err(_) => SessionRevokeOutcome {
+                    status: SessionRevokeStatus::Failed,
+                    message: "The network did not answer in time.".into(),
+                },
+            }
+        } else {
+            SessionRevokeOutcome {
+                status: SessionRevokeStatus::Failed,
+                message: "This account is not connected here, so the network was not asked to \
+                          end the session. Its stored login was still removed from this computer."
+                    .into(),
+            }
+        };
+
+        self.stop_connector(account_id);
+        let mut failures = wipe_account_files(&self.data_dir, account_id, &account.connector_id);
+        if !failures.is_empty() {
+            // The stopped sidecar may still hold a file open for a moment (Windows refuses to
+            // delete an open file).
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            failures = wipe_account_files(&self.data_dir, account_id, &account.connector_id);
+        }
+        let mut outcome = outcome;
+        if !failures.is_empty() {
+            outcome.message = format!(
+                "{} This computer's copy was only partly removed: {}.",
+                outcome.message,
+                failures.join("; ")
+            );
+        }
+        if delete_chats {
+            self.db
+                .delete_account_chats(account_id)
+                .map_err(|e| e.to_string())?;
+        }
+        let _ = self.db.update_account_status(account_id, AccountStatus::Disconnected);
+        let _ = self.event_tx.send(AppEvent {
+            kind: "account.session.revoked".into(),
+            payload: serde_json::json!({
+                "account_id": account_id,
+                "status": outcome.status,
+                "message": outcome.message,
+                "chats_deleted": delete_chats,
+            }),
+        });
+        Ok(outcome)
     }
 
     /// Ask the connector to download one message's media into the cache.
@@ -1715,15 +3527,37 @@ impl ConnectorManager {
             .get_conversation(conversation_id)
             .map_err(|e| e.to_string())?;
         let call_id = Uuid::new_v4().to_string();
-        self.send_to_connector(
+        {
+            let mut links = self.calls.lock();
+            links.retain(|link| {
+                !(link.account_id == account_id
+                    && link.remote_conversation_id == conv.remote_id
+                    && link.connector_call_id.is_none())
+            });
+            links.push(CallLink {
+                account_id: account_id.to_string(),
+                call_id: call_id.clone(),
+                connector_call_id: None,
+                conversation_id: conversation_id.to_string(),
+                remote_conversation_id: conv.remote_id.clone(),
+            });
+        }
+        let started = self.send_to_connector(
             account_id,
             &ConnectorRequest::StartCall {
                 account_id: account_id.to_string(),
                 conversation_id: conv.remote_id.clone(),
                 mode: mode.to_string(),
                 share_screen,
+                call_id: call_id.clone(),
             },
-        )?;
+        );
+        if let Err(e) = started {
+            self.calls
+                .lock()
+                .retain(|link| link.call_id != call_id);
+            return Err(e);
+        }
         let state = CallState {
             call_id,
             conversation_id: conversation_id.to_string(),
@@ -1732,6 +3566,8 @@ impl ConnectorManager {
             mode: mode.to_string(),
             status: "ringing".into(),
             remote_name: Some(conv.title.clone()),
+            message: None,
+            media_url: None,
         };
         self.emit(
             "call.ringing",
@@ -1745,7 +3581,7 @@ impl ConnectorManager {
             account_id,
             &ConnectorRequest::AcceptCall {
                 account_id: account_id.to_string(),
-                call_id: call_id.to_string(),
+                call_id: connector_call_id(&self.calls.lock(), call_id),
             },
         )
     }
@@ -1755,7 +3591,7 @@ impl ConnectorManager {
             account_id,
             &ConnectorRequest::RejectCall {
                 account_id: account_id.to_string(),
-                call_id: call_id.to_string(),
+                call_id: connector_call_id(&self.calls.lock(), call_id),
             },
         )
     }
@@ -1765,7 +3601,55 @@ impl ConnectorManager {
             account_id,
             &ConnectorRequest::HangupCall {
                 account_id: account_id.to_string(),
-                call_id: call_id.to_string(),
+                call_id: connector_call_id(&self.calls.lock(), call_id),
+            },
+        )
+    }
+
+    pub fn set_call_muted(
+        &self,
+        account_id: &str,
+        call_id: &str,
+        muted: bool,
+    ) -> Result<(), String> {
+        self.send_to_connector(
+            account_id,
+            &ConnectorRequest::SetCallMuted {
+                account_id: account_id.to_string(),
+                call_id: connector_call_id(&self.calls.lock(), call_id),
+                muted,
+            },
+        )
+    }
+
+    pub fn set_call_video(
+        &self,
+        account_id: &str,
+        call_id: &str,
+        action: &str,
+    ) -> Result<(), String> {
+        self.send_to_connector(
+            account_id,
+            &ConnectorRequest::SetCallVideo {
+                account_id: account_id.to_string(),
+                call_id: connector_call_id(&self.calls.lock(), call_id),
+                action: action.to_string(),
+            },
+        )
+    }
+
+    pub fn set_call_screen_share(
+        &self,
+        account_id: &str,
+        call_id: &str,
+        active: bool,
+    ) -> Result<(), String> {
+        self.send_to_connector(
+            account_id,
+            &ConnectorRequest::SetCallScreenShare {
+                account_id: account_id.to_string(),
+                call_id: connector_call_id(&self.calls.lock(), call_id),
+                active,
             },
         )
     }
@@ -1880,6 +3764,7 @@ impl ConnectorManager {
             );
             running.accounts.is_empty()
         };
+        self.end_calls_of(&[account_id.to_string()]);
         if empty {
             if let Some(mut running) = map.remove(&key) {
                 if send_shutdown_if_last {
@@ -1891,6 +3776,33 @@ impl ConnectorManager {
                 Self::stop_child(&mut running.child);
                 process_lock::clear_pid(&self.data_dir, &key);
             }
+        }
+    }
+
+    /// A call dies with the connector that carried it, and nobody else will report its end. The
+    /// call panel, the ring tone and the window kept open for the call all wait for that event.
+    fn end_calls_of(&self, accounts: &[String]) {
+        let ended: Vec<CallLink> = {
+            let mut links = self.calls.lock();
+            let (ended, live) = links
+                .drain(..)
+                .partition(|link| accounts.contains(&link.account_id));
+            *links = live;
+            ended
+        };
+        for link in ended {
+            self.emit(
+                "call.error",
+                serde_json::json!({
+                    "call_id": link.call_id,
+                    "conversation_id": link.conversation_id,
+                    "account_id": link.account_id,
+                    "direction": "outbound",
+                    "mode": "audio",
+                    "status": "error",
+                    "message": "The account's connection stopped, so the call ended.",
+                }),
+            );
         }
     }
 
@@ -1907,6 +3819,7 @@ impl ConnectorManager {
                 _ => return,
             }
         };
+        self.end_calls_of(&accounts);
         let restart: Vec<String> = accounts
             .into_iter()
             .filter(|id| {
@@ -1993,11 +3906,220 @@ impl ConnectorManager {
     }
 }
 
+/// A saved session is a login, so it gets the same sealing as a password. Only these
+/// connectors hand their session to Shuttle; the others keep their own store.
+fn session_purpose(connector_id: &str, account_id: &str) -> Option<String> {
+    match connector_id {
+        "instagram" | "messenger" | "email" => Some(format!("session:{connector_id}:{account_id}")),
+        _ => None,
+    }
+}
+
+/// The account folder a connector owns.
+fn connector_account_dir(data_dir: &Path, connector_id: &str, account_id: &str) -> PathBuf {
+    data_dir.join("connectors").join(connector_id).join(account_id)
+}
+
+/// Connectors that answer `RevokeSession` with a server-side sign-out. Signal has no such
+/// request, so asking it would only wait for a timeout.
+fn connector_can_revoke(connector_id: &str) -> bool {
+    matches!(
+        connector_id,
+        "whatsapp" | "telegram" | "instagram" | "messenger" | "email"
+    )
+}
+
+/// Everything this computer stores for one account's login: the keyring secrets, the connector's
+/// own folder, and the linked WhatsApp Web profile. Shared by "remove account" and "sign out
+/// everywhere"; the stored chats live in the inbox and are dropped separately. Returns what
+/// could not be removed, so nobody is told a login is gone when it is not.
+fn wipe_account_files(data_dir: &Path, account_id: &str, connector_id: &str) -> Vec<String> {
+    // The keyring entry and every chunk it names, plus the plaintext fallback file: a wipe that
+    // cannot reach one of them must not be reported as a clean sign-out.
+    let mut failures = crate::secrets::delete(data_dir, account_id);
+    // The linked WhatsApp Web session belongs to the account, so losing the login loses it too.
+    // Leaving it behind would keep a signed-in browser profile on disk.
+    let folders = [
+        connector_account_dir(data_dir, connector_id, account_id),
+        data_dir
+            .join("whatsapp-web")
+            .join(crate::media_store::safe_dir_name(account_id)),
+    ];
+    for folder in folders {
+        match std::fs::remove_dir_all(&folder) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => failures.push(format!("{} could not be removed ({e})", folder.display())),
+        }
+    }
+    // macOS keeps the call window's WebKit data under an identifier, not in the profile folder.
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        use sha2::{Digest, Sha256};
+        let d = Sha256::digest(account_id.as_bytes());
+        let h: String = d[..16].iter().map(|b| format!("{b:02X}")).collect();
+        let uuid = format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]);
+        let store = Path::new(&home)
+            .join("Library/WebKit/com.shuttle.app/WebsiteData/Default")
+            .join(uuid);
+        if let Err(e) = std::fs::remove_dir_all(&store) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                failures.push(format!("{} could not be removed ({e})", store.display()));
+            }
+        }
+    }
+    // The account's TDLib database went with its folder. GOWA's store is shared by every
+    // WhatsApp account, so one account leaving does not settle it.
+    if failures.is_empty() && connector_id == "telegram" {
+        if let Some((_, purpose)) = database_key_purpose(connector_id, account_id) {
+            if let Err(e) = restore_key::settle(data_dir, &purpose) {
+                failures.push(format!("the restored backup's key could not be settled: {e}"));
+            }
+        }
+    }
+    failures
+}
+
+/// A plaintext session file from an older build.
+fn legacy_session_path(data_dir: &Path, connector_id: &str, account_id: &str) -> Option<PathBuf> {
+    match connector_id {
+        "instagram" | "messenger" => Some(
+            connector_account_dir(data_dir, connector_id, account_id).join("session.json"),
+        ),
+        _ => None,
+    }
+}
+
+fn sealed_session_path(data_dir: &Path, connector_id: &str, account_id: &str) -> PathBuf {
+    connector_account_dir(data_dir, connector_id, account_id).join("session.enc")
+}
+
+const SEND_JOURNAL_LIMIT: usize = 1024 * 1024;
+
+/// The email connector's send ledger, sealed beside its session so that a send does not have to
+/// rewrite the whole session.
+fn send_journal_path(data_dir: &Path, account_id: &str) -> PathBuf {
+    connector_account_dir(data_dir, "email", account_id).join("send-journal.enc")
+}
+
+fn send_journal_purpose(account_id: &str) -> String {
+    format!("send-journal:email:{account_id}")
+}
+
+/// The saved journal as base64, or empty when there is none.
+fn load_send_journal(data_dir: &Path, account_id: &str) -> String {
+    let path = send_journal_path(data_dir, account_id);
+    match crate::crypto::open_file(&path, &send_journal_purpose(account_id)) {
+        Ok(plain) => crate::crypto::encode_base64(&plain),
+        Err(e) => {
+            if path.exists() {
+                tracing::warn!(account = account_id, "the send journal could not be unsealed: {e}");
+            }
+            String::new()
+        }
+    }
+}
+
+/// Overwrite a plaintext session in place before removing it: a copy taken earlier still reads
+/// it, but a backup made after this does not. Best effort: copy-on-write filesystems and SSD
+/// wear levelling can keep the old blocks anyway.
+fn shred(path: &Path) {
+    use std::io::Write as _;
+    if let Ok(meta) = std::fs::metadata(path) {
+        // Opened without truncation, so the zeros land on the file's own blocks.
+        if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path) {
+            let zeros = vec![0u8; meta.len().min(1 << 20) as usize];
+            let mut left = meta.len();
+            while left > 0 {
+                let chunk = zeros.len().min(left as usize);
+                if file.write_all(&zeros[..chunk]).is_err() {
+                    break;
+                }
+                left -= chunk as u64;
+            }
+            let _ = file.sync_all();
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+/// The saved session for a connector, sealed at rest. A legacy plaintext file is sealed once and
+/// its plaintext removed.
+fn load_session(
+    data_dir: &Path,
+    connector_id: &str,
+    account_id: &str,
+) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    let Some(purpose) = session_purpose(connector_id, account_id) else {
+        return None;
+    };
+    if connector_id == "messenger" {
+        // Loading a pickle runs its code, so a legacy one is shredded unread.
+        shred(&connector_account_dir(data_dir, connector_id, account_id).join("session.pkl"));
+    }
+    let sealed = sealed_session_path(data_dir, connector_id, account_id);
+    match crate::crypto::open_file(&sealed, &purpose) {
+        Ok(plain) => {
+            // A plaintext file left by an interrupted migration is stale, and must still go.
+            if let Some(legacy) = legacy_session_path(data_dir, connector_id, account_id) {
+                if legacy.is_file() {
+                    shred(&legacy);
+                }
+            }
+            return Some(plain);
+        }
+        Err(e) => {
+            if sealed.exists() {
+                tracing::warn!(
+                    account = account_id,
+                    "the saved {connector_id} session could not be unsealed: {e}"
+                );
+            }
+        }
+    }
+    let legacy = legacy_session_path(data_dir, connector_id, account_id)?;
+    if !legacy.is_file() {
+        return None;
+    }
+    let plain = zeroize::Zeroizing::new(std::fs::read(&legacy).ok()?);
+    match crate::crypto::seal_file(&sealed, &purpose, &plain) {
+        Ok(()) => {
+            shred(&legacy);
+            tracing::info!(account = account_id, "sealed the saved {connector_id} session");
+            Some(plain)
+        }
+        Err(e) => {
+            // Without a sealed copy the plaintext must stay readable, so the login is not lost.
+            tracing::warn!(account = account_id, "could not seal the {connector_id} session: {e}");
+            Some(plain)
+        }
+    }
+}
+
+/// A connector's refreshed session, sealed for the core. It never reaches the disk in the clear.
+fn store_session(
+    data_dir: &Path,
+    connector_id: &str,
+    account_id: &str,
+    plain: &[u8],
+) -> Result<(), String> {
+    let Some(purpose) = session_purpose(connector_id, account_id) else {
+        return Ok(());
+    };
+    crate::crypto::seal_file(
+        &sealed_session_path(data_dir, connector_id, account_id),
+        &purpose,
+        plain,
+    )
+}
+
 /// A typed number or a JID, as a JID. A bare number loses spaces, dashes, brackets, a leading `+`
 /// and the `00` international prefix, and must then be a plausible E.164 length (7 to 15 digits).
 fn normalize_remote_id(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if trimmed.contains('@') {
+    // Email compose drafts use `compose:<uuid>:<address>`; attachment-only forwards can omit the
+    // address, so pass those through before the WhatsApp JID fallback inspects the digits.
+    if trimmed.starts_with("compose:") || trimmed.contains('@') {
         return Ok(trimmed.to_string());
     }
     let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -2168,6 +4290,7 @@ fn handle_conversation_event(
         pinned: payload.get("pinned").and_then(|v| v.as_bool()),
         announce_only: payload.get("announce_only").and_then(|v| v.as_bool()),
         self_is_admin: payload.get("self_is_admin").and_then(|v| v.as_bool()),
+        retitle: payload.get("retitle").and_then(|v| v.as_bool()).unwrap_or(false),
         history,
     };
     match db.apply_conversation_event(account_id, &ev) {
@@ -2220,8 +4343,12 @@ fn handle_message_event(
         .and_then(|v| v.as_str())
         .map(|s| !s.is_empty() && s != "text")
         .unwrap_or(false);
+    let is_email = msg_obj
+        .get("email")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     // Skip protocol stubs / empty rows: they would create blank threads.
-    if body.trim().is_empty() && !has_media {
+    if body.trim().is_empty() && !has_media && !is_email {
         return;
     }
     // R1: bulk-sync rows need a real time; live rows without one are stamped now.
@@ -2253,11 +4380,22 @@ fn handle_message_event(
             }
             crate::db::message_preview(&body, &meta)
         });
-    let fallback_title = msg_obj
-        .get("sender_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or(remote_jid.as_str())
-        .to_string();
+    let fallback_title = if is_email {
+        msg_obj
+            .get("email_subject")
+            .and_then(|v| v.as_str())
+            .map(mail_thread_title)
+            .filter(|t| t != "(no subject)")
+    } else {
+        None
+    }
+    .or_else(|| {
+        msg_obj
+            .get("sender_name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    })
+    .unwrap_or_else(|| remote_jid.clone());
     let msg = Message {
         id: Uuid::new_v4().to_string(),
         conversation_id: String::new(),
@@ -2352,6 +4490,16 @@ fn handle_message_event(
             }
         }
         crate::db::IngestKind::Adopted => {
+            if let Some(conv) = outcome.conversation {
+                let _ = event_tx.send(AppEvent {
+                    kind: "conversation.updated".into(),
+                    payload: serde_json::json!({
+                        "account_id": account_id,
+                        "conversation": conv,
+                        "unread_total": db.total_unread().unwrap_or(0),
+                    }),
+                });
+            }
             if let Some(msg) = outcome.message {
                 let _ = event_tx.send(AppEvent {
                     kind: "message.updated".into(),
@@ -2601,6 +4749,45 @@ fn handle_chat_read(
     }
 }
 
+/// `message.status`: the other side received or read what we sent.
+fn handle_message_status_event(
+    db: &Database,
+    event_tx: &broadcast::Sender<AppEvent>,
+    account_id: &str,
+    payload: &serde_json::Value,
+) {
+    let remote_id = value_to_string(payload.get("remote_id")).unwrap_or_default();
+    if remote_id.is_empty() || remote_id.starts_with("status@") {
+        return;
+    }
+    let status = match value_to_string(payload.get("status")).as_deref() {
+        Some("delivered") => MessageStatus::Delivered,
+        Some("read") => MessageStatus::Read,
+        _ => return,
+    };
+    let ids = string_list(payload.get("message_ids"));
+    let through = parse_ts_opt(payload.get("through"));
+    if ids.is_empty() && through.is_none() {
+        return;
+    }
+    let alts = string_list(payload.get("alt_remote_ids"));
+    match db.apply_outbound_receipt(account_id, &remote_id, &alts, &ids, through, &status) {
+        Ok(messages) => {
+            for msg in messages {
+                let _ = event_tx.send(AppEvent {
+                    kind: "message.updated".into(),
+                    payload: serde_json::json!({
+                        "account_id": account_id,
+                        "conversation_id": msg.conversation_id,
+                        "message": msg,
+                    }),
+                });
+            }
+        }
+        Err(e) => tracing::warn!("message.status: {e}"),
+    }
+}
+
 async fn handle_connector_event(
     db: &Database,
     config: &ConfigStore,
@@ -2608,13 +4795,49 @@ async fn handle_connector_event(
     event: &str,
     account_id: &str,
     payload: serde_json::Value,
+    calls: &Mutex<Vec<CallLink>>,
 ) {
     match event {
         "conversation.updated" => handle_conversation_event(db, event_tx, account_id, &payload),
         "message.received" | "message.sent" => {
             handle_message_event(db, config, event_tx, event, account_id, &payload)
         }
+        "mail.draft_cleared" => {
+            if let Some(remote) = payload.get("conversation_id").and_then(|v| v.as_str()) {
+                if let Ok(Some(conv)) = db.merge_conversation_metadata(
+                    account_id,
+                    remote,
+                    &serde_json::json!({ "email_draft_id": "" }),
+                ) {
+                    let _ = event_tx.send(AppEvent {
+                        kind: "conversation.updated".into(),
+                        payload: serde_json::json!({ "account_id": account_id, "conversation": conv }),
+                    });
+                }
+            }
+        }
+        "mail.state" => {
+            if let (Some(remote), Some(unread), Some(folders)) = (
+                payload["remote_id"].as_str(),
+                payload["unread"].as_u64(),
+                payload["folders"].as_array(),
+            ) {
+                if let Ok(Some(conv)) =
+                    db.apply_mail_state(account_id, remote, &serde_json::json!(folders), unread)
+                {
+                    let _ = event_tx.send(AppEvent {
+                        kind: "conversation.updated".into(),
+                        payload: serde_json::json!({
+                            "account_id": account_id,
+                            "conversation": conv,
+                            "unread_total": db.total_unread().unwrap_or(0)
+                        }),
+                    });
+                }
+            }
+        }
         "chat.read" => handle_chat_read(db, event_tx, account_id, &payload),
+        "message.status" => handle_message_status_event(db, event_tx, account_id, &payload),
         "reaction" => handle_reaction_event(db, event_tx, account_id, &payload),
         "poll.changed" => handle_poll_event(db, event_tx, account_id, &payload),
         "message.changed" => handle_message_change_event(db, event_tx, account_id, &payload),
@@ -2670,6 +4893,8 @@ async fn handle_connector_event(
                 payload: serde_json::json!({ "account_id": account_id }),
             });
         }
+        // The connector saw another client use this account's session, or the network ended it.
+        "account.session.alert" => handle_session_alert(db, event_tx, account_id, &payload),
         "history.sync.completed" => {
             let _ = db.refresh_conversation_previews(account_id);
             let _ = db.refresh_titles(account_id);
@@ -2707,6 +4932,24 @@ async fn handle_connector_event(
                         "conversation_id": conv.id,
                         "remote_id": remote_id,
                         "avatar_data": conv.metadata.get("avatar_data"),
+                    }),
+                });
+            }
+        }
+        "mail.folders" => {
+            // Email mailbox/folder catalogue (ids, hierarchy, roles, counts) for the account.
+            let folders = payload
+                .get("folders")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([]));
+            if let Ok(account) =
+                db.merge_account_metadata(account_id, &serde_json::json!({ "mail_folders": folders }))
+            {
+                let _ = event_tx.send(AppEvent {
+                    kind: "account.mail_folders".into(),
+                    payload: serde_json::json!({
+                        "account_id": account_id,
+                        "folders": account.metadata.get("mail_folders"),
                     }),
                 });
             }
@@ -2930,6 +5173,19 @@ async fn handle_connector_event(
                     fields.insert("account_id".into(), serde_json::json!(account_id));
                 }
             }
+            let adopted = {
+                let mut links = calls.lock();
+                adopt_call_ids(&mut links, account_id, &mut payload)
+            };
+            match (e, adopted) {
+                ("call.ended" | "call.error", Some(call_id)) => {
+                    calls.lock().retain(|link| link.call_id != call_id);
+                }
+                ("call.ringing" | "call.connected", None) => {
+                    remember_call(&mut calls.lock(), account_id, &payload);
+                }
+                _ => {}
+            }
             let _ = event_tx.send(AppEvent {
                 kind: e.to_string(),
                 payload,
@@ -2942,6 +5198,38 @@ async fn handle_connector_event(
             });
         }
     }
+}
+
+/// `account.session.alert`: another client used this account's keys, or the network ended the
+/// session. A desktop notification is the point, so it fires even when the window is hidden.
+fn handle_session_alert(
+    db: &Database,
+    event_tx: &broadcast::Sender<AppEvent>,
+    account_id: &str,
+    payload: &serde_json::Value,
+) {
+    let kind = payload
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("session_alert");
+    let message = payload
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Another client used this account's session.");
+    if let Ok(account) = db.get_account(account_id) {
+        notifications::notify(
+            &format!("{}: check this account", account.name),
+            message,
+        );
+    }
+    let _ = event_tx.send(AppEvent {
+        kind: "account.session.alert".into(),
+        payload: serde_json::json!({
+            "account_id": account_id,
+            "alert": kind,
+            "message": message,
+        }),
+    });
 }
 
 fn apply_forward_rules(db: &Database, conv: &Conversation, msg: &Message) {
@@ -3047,6 +5335,8 @@ mod remote_id_tests {
     fn jids_pass_through() {
         assert_eq!(normalize_remote_id("123@lid").unwrap(), "123@lid");
         assert_eq!(normalize_remote_id("120363@g.us").unwrap(), "120363@g.us");
+        assert_eq!(normalize_remote_id("compose:abc:").unwrap(), "compose:abc:");
+        assert_eq!(normalize_remote_id("compose:abc:sam@example.org").unwrap(), "compose:abc:sam@example.org");
     }
 
     #[test]
@@ -3054,6 +5344,296 @@ mod remote_id_tests {
         for raw in ["", "abc", "12345", "1234567890123456", "+00"] {
             assert!(normalize_remote_id(raw).is_err(), "{raw}");
         }
+    }
+
+    #[test]
+    fn forwarding_to_an_email_chat_resolves_its_recipient() {
+        use super::email_forward_recipient;
+        use crate::db::Database;
+        use crate::models::{
+            ConversationType, Message, MessageDirection, MessageStatus,
+        };
+        use chrono::Utc;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let account = db.create_account("email", "Mail").unwrap().id;
+        let compose = db
+            .ensure_conversation(
+                &account,
+                "compose:draft:sam@example.org",
+                "New email",
+                ConversationType::Direct,
+            )
+            .unwrap();
+        assert_eq!(
+            email_forward_recipient(&db, "me@example.org", &compose).unwrap(),
+            "sam@example.org"
+        );
+
+        let thread = db
+            .ensure_conversation(&account, "mail:thread-1", "Subject", ConversationType::Direct)
+            .unwrap();
+        assert!(email_forward_recipient(&db, "me@example.org", &thread).is_err());
+
+        let push = |id: &str, conversation_id: &str, direction: MessageDirection, metadata: serde_json::Value| {
+            db.insert_message(&Message {
+                id: id.to_string(),
+                conversation_id: conversation_id.to_string(),
+                remote_id: Some(id.to_string()),
+                sender_id: None,
+                sender_name: None,
+                direction,
+                body: "hello".into(),
+                timestamp: Utc::now(),
+                status: MessageStatus::Delivered,
+                metadata,
+                starred: false,
+                pinned: false,
+                reactions: Vec::new(),
+                reply: None,
+            })
+            .unwrap();
+        };
+        push(
+            "m1",
+            &thread.id,
+            MessageDirection::Inbound,
+            json!({
+                "email_from": [{"name": "Alice", "email": "alice@example.org"}],
+                "email_reply_to": [{"name": "Reply desk", "email": "reply@example.org"}],
+                "email_to": [{"name": "Me", "email": "me@example.org"}]
+            }),
+        );
+        assert_eq!(
+            email_forward_recipient(&db, "me@example.org", &thread).unwrap(),
+            "reply@example.org"
+        );
+
+        let fresh = db
+            .ensure_conversation(&account, "mail:thread-2", "Outbound", ConversationType::Direct)
+            .unwrap();
+        push(
+            "m2",
+            &fresh.id,
+            MessageDirection::Outbound,
+            json!({
+                "email_from": [{"name": "Me", "email": "me@example.org"}],
+                "email_to": [{"name": "Me", "email": "me@example.org"}, {"name": "Bob", "email": "bob@example.org"}]
+            }),
+        );
+        assert_eq!(
+            email_forward_recipient(&db, "me@example.org", &fresh).unwrap(),
+            "bob@example.org"
+        );
+    }
+}
+
+/// The credentials field and key purpose of a connector's own database. One GOWA serves every
+/// WhatsApp account, so its key is per install, not per account.
+fn database_key_purpose(connector_id: &str, account_id: &str) -> Option<(&'static str, String)> {
+    match connector_id {
+        "telegram" => Some(("database_encryption_key", format!("telegram-db:{account_id}"))),
+        "whatsapp" => Some(("gowa_db_key", "gowa-db".to_string())),
+        _ => None,
+    }
+}
+
+/// The key a connector encrypts its local database with, derived from the data key, and the
+/// restored backup's key for the same store while it still waits for a re-key.
+fn add_database_key(
+    data_dir: &Path,
+    connector_id: &str,
+    account_id: &str,
+    credentials: &mut serde_json::Value,
+) -> Result<(), String> {
+    let Some((field, purpose)) = database_key_purpose(connector_id, account_id) else {
+        return Ok(());
+    };
+    let key = crate::crypto::subkey(&purpose)?;
+    let mut fields = vec![(field.to_string(), crate::crypto::encode_base64(&key[..]))];
+    match restore_key::previous_subkey(data_dir, &purpose) {
+        Ok(Some(previous)) => fields.push((
+            format!("{field}_previous"),
+            crate::crypto::encode_base64(&previous[..]),
+        )),
+        Ok(None) => {}
+        // The stored fallback key is damaged. Starting the connector without the old key would
+        // leave its store unopened on every attempt with only a generic failure, so say what is
+        // wrong and where the entry is instead.
+        Err(e) => return Err(e),
+    }
+    if !credentials.is_object() {
+        *credentials = serde_json::json!({});
+    }
+    if let Some(obj) = credentials.as_object_mut() {
+        for (name, value) in fields {
+            obj.insert(name, serde_json::Value::String(value));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    fn account_dir_for(connector_id: &str, account_id: &str) -> (tempfile::TempDir, PathBuf) {
+        crate::crypto::use_test_key();
+        let data_dir = tempfile::tempdir().unwrap();
+        let sealed = sealed_session_path(data_dir.path(), connector_id, account_id);
+        std::fs::create_dir_all(sealed.parent().unwrap()).unwrap();
+        (data_dir, sealed)
+    }
+
+    #[test]
+    fn whatsapp_gets_one_gowa_key_for_every_account() {
+        crate::crypto::use_test_key();
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut first = serde_json::Value::Null;
+        add_database_key(data_dir.path(), "whatsapp", "acc-1", &mut first).unwrap();
+        let mut second = serde_json::json!({ "other": 1 });
+        add_database_key(data_dir.path(), "whatsapp", "acc-2", &mut second).unwrap();
+        let key = first["gowa_db_key"].as_str().expect("a key");
+        assert_eq!(crate::crypto::decode_base64(key).unwrap().len(), 32);
+        assert_eq!(second["gowa_db_key"], first["gowa_db_key"]);
+        assert_eq!(second["other"], 1);
+        let mut signal = serde_json::json!({});
+        add_database_key(data_dir.path(), "signal", "acc-1", &mut signal).unwrap();
+        assert!(signal.get("gowa_db_key").is_none());
+        assert!(
+            first.get("gowa_db_key_previous").is_none(),
+            "no restore, no old key"
+        );
+    }
+
+    #[test]
+    fn a_damaged_stored_key_stops_the_connector_with_the_reason_in_its_error() {
+        crate::crypto::use_test_key();
+        let data_dir = tempfile::tempdir().unwrap();
+        let local = *crate::crypto::data_key().unwrap().clone();
+        std::fs::create_dir_all(data_dir.path().join("gowa/storages")).unwrap();
+        std::fs::write(data_dir.path().join("gowa/storages/whatsapp.db"), b"x").unwrap();
+        restore_key::keep(data_dir.path(), &[5u8; 32], &local).unwrap();
+        let entry = restore_key::entry_path(data_dir.path());
+        let mut raw = std::fs::read(&entry).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xff;
+        std::fs::write(&entry, raw).unwrap();
+
+        let err = add_database_key(data_dir.path(), "whatsapp", "acc-1", &mut serde_json::json!({}))
+            .unwrap_err();
+
+        assert!(err.contains("cannot be unsealed"), "{err}");
+        assert!(
+            err.contains("restore-previous-key.enc"),
+            "the person is told which file to look at: {err}"
+        );
+    }
+
+    #[test]
+    fn a_restored_store_gets_the_backups_key_until_it_reports_the_current_one() {
+        crate::crypto::use_test_key();
+        let data_dir = tempfile::tempdir().unwrap();
+        let local = *crate::crypto::data_key().unwrap().clone();
+        let backup_key = [5u8; 32];
+        std::fs::create_dir_all(data_dir.path().join("gowa/storages")).unwrap();
+        std::fs::write(data_dir.path().join("gowa/storages/whatsapp.db"), b"x").unwrap();
+        std::fs::create_dir_all(data_dir.path().join("connectors/telegram/acc-1/td.bin")).unwrap();
+        restore_key::keep(data_dir.path(), &backup_key, &local).unwrap();
+
+        let mut wa = serde_json::json!({});
+        add_database_key(data_dir.path(), "whatsapp", "acc-9", &mut wa).unwrap();
+        let expected = crate::crypto::subkey_with(&backup_key, "gowa-db").unwrap();
+        assert_eq!(
+            wa["gowa_db_key_previous"],
+            crate::crypto::encode_base64(&expected[..])
+        );
+        assert_ne!(wa["gowa_db_key_previous"], wa["gowa_db_key"]);
+        let mut tg = serde_json::json!({});
+        add_database_key(data_dir.path(), "telegram", "acc-1", &mut tg).unwrap();
+        let expected = crate::crypto::subkey_with(&backup_key, "telegram-db:acc-1").unwrap();
+        assert_eq!(
+            tg["database_encryption_key_previous"],
+            crate::crypto::encode_base64(&expected[..])
+        );
+
+        restore_key::settle(data_dir.path(), "gowa-db").unwrap();
+        let mut wa = serde_json::json!({});
+        add_database_key(data_dir.path(), "whatsapp", "acc-9", &mut wa).unwrap();
+        assert!(wa.get("gowa_db_key_previous").is_none(), "a re-keyed store gets no old key");
+    }
+
+    #[test]
+    fn a_legacy_plaintext_session_is_sealed_once_and_removed() {
+        let (data_dir, sealed) = account_dir_for("messenger", "acc-1");
+        let legacy = sealed.with_file_name("session.json");
+        std::fs::write(&legacy, br#"{"c_user":"42","xs":"token"}"#).unwrap();
+
+        let first = load_session(data_dir.path(), "messenger", "acc-1").expect("loaded");
+        assert_eq!(&first[..], br#"{"c_user":"42","xs":"token"}"#);
+        assert!(!legacy.exists(), "the plaintext session is removed");
+        let blob = std::fs::read(&sealed).unwrap();
+        assert!(
+            !blob.windows(6).any(|w| w == b"c_user"),
+            "the session is not readable on disk"
+        );
+
+        let again = load_session(data_dir.path(), "messenger", "acc-1").expect("restart");
+        assert_eq!(&again[..], &first[..], "a restart reads the same session");
+    }
+
+    #[test]
+    fn a_plaintext_file_left_by_an_interrupted_migration_is_still_removed() {
+        let (data_dir, sealed) = account_dir_for("messenger", "acc-1");
+        store_session(data_dir.path(), "messenger", "acc-1", b"{\"c_user\":\"42\"}").unwrap();
+        let legacy = sealed.with_file_name("session.json");
+        std::fs::write(&legacy, br#"{"c_user":"42"}"#).unwrap();
+
+        assert!(load_session(data_dir.path(), "messenger", "acc-1").is_some());
+        assert!(!legacy.exists(), "the stale plaintext copy is gone");
+    }
+
+    #[test]
+    fn a_legacy_pickle_is_removed_without_being_used() {
+        let (data_dir, sealed) = account_dir_for("messenger", "acc-1");
+        let pickle = sealed.with_file_name("session.pkl");
+        std::fs::write(&pickle, b"not really a pickle").unwrap();
+        assert!(load_session(data_dir.path(), "messenger", "acc-1").is_none());
+        assert!(!pickle.exists(), "the unreadable legacy session is gone");
+    }
+
+    #[test]
+    fn a_session_only_opens_for_the_account_it_was_sealed_for() {
+        let (data_dir, sealed) = account_dir_for("instagram", "acc-1");
+        store_session(data_dir.path(), "instagram", "acc-1", b"{\"sessionid\":\"s\"}").unwrap();
+
+        let other = sealed_session_path(data_dir.path(), "instagram", "acc-2");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::copy(&sealed, &other).unwrap();
+        assert!(
+            load_session(data_dir.path(), "instagram", "acc-2").is_none(),
+            "a blob moved to another account does not open"
+        );
+    }
+
+    #[test]
+    fn a_tampered_session_is_not_passed_to_the_connector() {
+        let (data_dir, sealed) = account_dir_for("instagram", "acc-1");
+        store_session(data_dir.path(), "instagram", "acc-1", b"{\"sessionid\":\"s\"}").unwrap();
+        let mut blob = std::fs::read(&sealed).unwrap();
+        *blob.last_mut().unwrap() ^= 0x01;
+        std::fs::write(&sealed, blob).unwrap();
+        assert!(load_session(data_dir.path(), "instagram", "acc-1").is_none());
+    }
+
+    #[test]
+    fn a_connector_that_keeps_its_own_store_gets_no_session_blob() {
+        let data_dir = tempfile::tempdir().unwrap();
+        assert!(load_session(data_dir.path(), "telegram", "acc-1").is_none());
+        assert!(store_session(data_dir.path(), "whatsapp", "acc-1", b"x").is_ok());
+        assert!(!sealed_session_path(data_dir.path(), "whatsapp", "acc-1").exists());
     }
 }
 
@@ -3065,5 +5645,386 @@ mod restart_delay_tests {
     fn backs_off_then_caps() {
         let secs: Vec<u64> = (1..=7).map(|n| restart_delay(n).as_secs()).collect();
         assert_eq!(secs, [2, 4, 8, 16, 30, 30, 30]);
+    }
+}
+
+#[cfg(test)]
+mod revoke_tests {
+    use super::*;
+
+    fn manager(data_dir: &Path) -> Arc<ConnectorManager> {
+        crate::crypto::use_test_key();
+        let db = Arc::new(Database::open(data_dir).unwrap());
+        let config = Arc::new(ConfigStore::open(data_dir, db.clone()));
+        let (event_tx, _) = broadcast::channel(16);
+        Arc::new(ConnectorManager::new(
+            db.clone(),
+            config.clone(),
+            data_dir.to_path_buf(),
+            crate::telemetry::TelemetryManager::new("test", config, db),
+            Arc::new(ComponentManager::new(data_dir, event_tx.clone())),
+            event_tx,
+        ))
+    }
+
+    /// An account whose login left a sealed session, keyring secrets and a connector folder.
+    fn signed_in_account(dir: &Path, manager: &ConnectorManager, connector_id: &str) -> String {
+        let account = manager.db.create_account(connector_id, "Work").unwrap();
+        // The plaintext fallback is where the OS keyring would hold this; writing it directly
+        // keeps the test off a real keyring, which a test machine may not have.
+        crate::secrets::write_secret_file(
+            &crate::secrets::secret_dir(dir).join(format!("{}.json", account.id)),
+            br#"{"email":"a@b","password":"secret"}"#,
+        )
+        .unwrap();
+        let folder = connector_account_dir(dir, connector_id, &account.id);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("state.bin"), b"session state").unwrap();
+        store_session(dir, connector_id, &account.id, br#"{"cookies":"abc"}"#).unwrap();
+        account.id
+    }
+
+    #[tokio::test]
+    async fn a_revoke_wipes_the_session_secrets_and_connector_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let connectors = manager(dir.path());
+        let account = signed_in_account(dir.path(), &connectors, "instagram");
+
+        let outcome = connectors.revoke_session(&account, false, false).await.unwrap();
+
+        // No connector process is running here, so the network step is reported, not claimed.
+        assert_eq!(outcome.status, SessionRevokeStatus::Failed);
+        assert!(!outcome.message.is_empty());
+        assert!(
+            !crate::secrets::secret_dir(dir.path())
+                .join(format!("{account}.json"))
+                .exists(),
+            "the saved secret is gone"
+        );
+        assert!(load_session(dir.path(), "instagram", &account).is_none());
+        assert!(!connector_account_dir(dir.path(), "instagram", &account).exists());
+    }
+
+    #[tokio::test]
+    async fn stored_chats_survive_unless_the_person_asks_for_them_to_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let connectors = manager(dir.path());
+        // Messenger keeps its session in the account folder, so no connector process starts.
+        let account = signed_in_account(dir.path(), &connectors, "messenger");
+        let conv = connectors
+            .db
+            .ensure_conversation(&account, "1@s.whatsapp.net", "Sam", ConversationType::Direct)
+            .unwrap();
+
+        connectors.revoke_session(&account, false, false).await.unwrap();
+        assert!(connectors.db.get_conversation(&conv.id).is_ok(), "chats stay");
+
+        connectors.revoke_session(&account, false, true).await.unwrap();
+        assert!(
+            connectors.db.get_conversation(&conv.id).is_err(),
+            "chats go when asked"
+        );
+        assert!(connectors.db.get_account(&account).is_ok(), "the account row stays");
+    }
+
+    #[tokio::test]
+    async fn a_revoke_emits_one_account_scoped_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let connectors = manager(dir.path());
+        let account = signed_in_account(dir.path(), &connectors, "telegram");
+        let mut events = connectors.subscribe();
+
+        connectors.revoke_session(&account, true, false).await.unwrap();
+
+        // Starting a connector can announce a status first; the revoke event is the one that
+        // names its answer.
+        let mut revoked = None;
+        while let Ok(event) = events.try_recv() {
+            if event.kind == "account.session.revoked" {
+                revoked = Some(event);
+                break;
+            }
+        }
+        let event = revoked.expect("a revoke event");
+        assert_eq!(event.payload["account_id"], account);
+        assert_eq!(event.payload["status"], "failed");
+    }
+
+    #[tokio::test]
+    async fn a_network_without_a_sign_out_request_is_not_asked_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let connectors = manager(dir.path());
+        let account = signed_in_account(dir.path(), &connectors, "signal");
+
+        let outcome = connectors.revoke_session(&account, false, false).await.unwrap();
+
+        assert_eq!(outcome.status, SessionRevokeStatus::Unsupported);
+        assert!(outcome.message.contains("no session"), "{}", outcome.message);
+        assert!(!connector_account_dir(dir.path(), "signal", &account).exists());
+    }
+
+    #[test]
+    fn a_second_sign_out_cannot_take_the_first_ones_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let connectors = manager(dir.path());
+        let mut first = connectors.register_revoke("acc-1").unwrap();
+        assert!(connectors.register_revoke("acc-1").is_err());
+
+        let settled = connectors.settle_revoke(&ConnectorResponse::SessionRevoked {
+            account_id: "acc-1".into(),
+            status: SessionRevokeStatus::Revoked,
+            message: None,
+            call_device: None,
+        });
+        assert!(settled);
+        assert_eq!(
+            first.try_recv().unwrap().status,
+            SessionRevokeStatus::Revoked,
+            "the first caller still gets the connector's answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_login_file_that_could_not_be_removed_is_reported_by_name_and_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let connectors = manager(dir.path());
+        let account = signed_in_account(dir.path(), &connectors, "instagram");
+        // Something sits at the fallback path that `remove_file` cannot remove, which is what a
+        // refused delete looks like to `secrets::delete`.
+        let fallback = crate::secrets::secret_dir(dir.path()).join(format!("{account}.json"));
+        std::fs::remove_file(&fallback).unwrap();
+        std::fs::create_dir(&fallback).unwrap();
+
+        let outcome = connectors.revoke_session(&account, false, false).await.unwrap();
+
+        assert!(
+            outcome.message.contains("only partly removed"),
+            "{}",
+            outcome.message
+        );
+        assert!(
+            outcome.message.contains("could not be removed"),
+            "the reason is named, not just the leftover: {}",
+            outcome.message
+        );
+        assert!(
+            outcome.message.contains(&format!("{account}.json")),
+            "the file that stayed is named: {}",
+            outcome.message
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_login_that_could_not_be_removed_is_not_reported_as_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let connectors = manager(dir.path());
+        let account = signed_in_account(dir.path(), &connectors, "instagram");
+        let parent = dir.path().join("connectors/instagram");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let outcome = connectors.revoke_session(&account, false, false).await;
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let outcome = outcome.unwrap();
+        assert!(
+            outcome.message.contains("only partly removed"),
+            "{}",
+            outcome.message
+        );
+        assert!(outcome.message.contains("could not be removed"), "{}", outcome.message);
+        assert!(connector_account_dir(dir.path(), "instagram", &account).exists());
+    }
+
+    #[test]
+    fn a_session_is_saved_only_for_a_known_account_of_that_connector() {
+        let dir = tempfile::tempdir().unwrap();
+        let connectors = manager(dir.path());
+        let mine = connectors.db.create_account("instagram", "Mine").unwrap().id;
+        let other = connectors.db.create_account("messenger", "Other").unwrap().id;
+
+        assert_eq!(connectors.session_owner("instagram", Some(&mine), &mine).unwrap(), mine);
+        assert_eq!(connectors.session_owner("instagram", None, &mine).unwrap(), mine);
+        for claimed in ["../../secrets", "acc-1", &Uuid::new_v4().to_string(), &other] {
+            assert!(
+                connectors.session_owner("instagram", Some(claimed), &mine).is_err(),
+                "{claimed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shredded_file_is_zeroed_in_place_then_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        std::fs::write(&path, br#"{"c_user":"42"}"#).unwrap();
+        let link = dir.path().join("other-name");
+        std::fs::hard_link(&path, &link).unwrap();
+
+        shred(&path);
+
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&link).unwrap(), vec![0u8; 15], "the same file was zeroed");
+    }
+
+    #[test]
+    fn a_session_alert_becomes_a_core_event_for_that_account_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let connectors = manager(dir.path());
+        let mine = connectors.db.create_account("whatsapp", "Mine").unwrap();
+        let other = connectors.db.create_account("whatsapp", "Other").unwrap();
+        let (tx, _) = broadcast::channel(16);
+        let mut events = tx.subscribe();
+
+        handle_session_alert(
+            &connectors.db,
+            &tx,
+            &mine.id,
+            &serde_json::json!({
+                "kind": "whatsapp_stream_replaced",
+                "message": "opened somewhere else",
+            }),
+        );
+
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.kind, "account.session.alert");
+        assert_eq!(event.payload["account_id"], mine.id);
+        assert_eq!(event.payload["alert"], "whatsapp_stream_replaced");
+        assert_eq!(event.payload["message"], "opened somewhere else");
+        assert_ne!(mine.id, other.id);
+    }
+}
+
+#[cfg(test)]
+mod call_id_tests {
+    use super::{adopt_call_ids, connector_call_id, remember_call, CallLink};
+    use serde_json::json;
+
+    fn outbound() -> Vec<CallLink> {
+        vec![CallLink {
+            account_id: "acc-a".into(),
+            call_id: "core-1".into(),
+            connector_call_id: None,
+            conversation_id: "conv-1".into(),
+            remote_conversation_id: "555@s.whatsapp.net".into(),
+        }]
+    }
+
+    #[test]
+    fn a_connector_naming_its_own_call_is_rewritten_to_the_ui_ids() {
+        let mut links = outbound();
+        let mut event = json!({
+            "call_id": "peer-7",
+            "conversation_id": "555@s.whatsapp.net",
+            "direction": "outbound",
+            "status": "connected"
+        });
+        assert_eq!(
+            adopt_call_ids(&mut links, "acc-a", &mut event),
+            Some("core-1".into())
+        );
+        assert_eq!(event["call_id"], "core-1");
+        assert_eq!(event["conversation_id"], "conv-1");
+        // A hangup from the UI now reaches the connector under the id it knows.
+        assert_eq!(connector_call_id(&links, "core-1"), "peer-7");
+        assert_eq!(event["direction"], "outbound");
+    }
+
+    #[test]
+    fn the_connectors_later_events_still_land_on_the_same_call() {
+        let mut links = outbound();
+        let mut first = json!({ "call_id": "peer-7", "conversation_id": "555@s.whatsapp.net" });
+        adopt_call_ids(&mut links, "acc-a", &mut first);
+        let mut ended = json!({ "call_id": "peer-7", "status": "ended" });
+        assert_eq!(
+            adopt_call_ids(&mut links, "acc-a", &mut ended),
+            Some("core-1".into())
+        );
+        assert_eq!(ended["call_id"], "core-1");
+        assert_eq!(ended["conversation_id"], "conv-1");
+    }
+
+    #[test]
+    fn a_connector_echoing_the_ui_id_needs_no_rewrite() {
+        let mut links = outbound();
+        let mut event = json!({ "call_id": "core-1", "conversation_id": "conv-1" });
+        assert_eq!(
+            adopt_call_ids(&mut links, "acc-a", &mut event),
+            Some("core-1".into())
+        );
+        assert_eq!(connector_call_id(&links, "core-1"), "core-1");
+    }
+
+    #[test]
+    fn a_late_event_about_the_previous_call_in_a_chat_does_not_touch_the_new_one() {
+        let mut links = outbound();
+        links[0].connector_call_id = Some("peer-1".into());
+        links.push(CallLink {
+            call_id: "core-2".into(),
+            connector_call_id: None,
+            ..links[0].clone()
+        });
+        let mut late = json!({ "call_id": "peer-1", "conversation_id": "555@s.whatsapp.net" });
+        assert_eq!(
+            adopt_call_ids(&mut links, "acc-a", &mut late),
+            Some("core-1".into())
+        );
+        // The same event once the first call is gone, and one that names its core id.
+        links.remove(0);
+        let mut named = json!({
+            "call_id": "peer-1",
+            "client_call_id": "core-1",
+            "conversation_id": "555@s.whatsapp.net"
+        });
+        assert_eq!(adopt_call_ids(&mut links, "acc-a", &mut named), None);
+        let mut ringing = json!({
+            "call_id": "peer-3",
+            "conversation_id": "555@s.whatsapp.net",
+            "direction": "inbound"
+        });
+        assert_eq!(adopt_call_ids(&mut links, "acc-a", &mut ringing), None);
+        assert_eq!(links[0].connector_call_id, None);
+        let mut new = json!({ "call_id": "peer-2", "client_call_id": "core-2" });
+        assert_eq!(
+            adopt_call_ids(&mut links, "acc-a", &mut new),
+            Some("core-2".into())
+        );
+    }
+
+    #[test]
+    fn an_inbound_call_is_remembered_under_its_own_id() {
+        let mut links = Vec::new();
+        let ringing = json!({ "call_id": "peer-9", "conversation_id": "999@s.whatsapp.net" });
+        remember_call(&mut links, "acc-a", &ringing);
+        remember_call(&mut links, "acc-a", &json!({ "conversation_id": "x" }));
+        assert_eq!(links.len(), 1);
+        let mut ended = json!({ "call_id": "peer-9", "direction": "inbound" });
+        assert_eq!(
+            adopt_call_ids(&mut links, "acc-a", &mut ended),
+            Some("peer-9".into())
+        );
+        assert_eq!(ended["conversation_id"], "999@s.whatsapp.net");
+    }
+
+    #[test]
+    fn another_account_and_an_inbound_call_pass_through_untouched() {
+        let mut links = outbound();
+        let mut inbound = json!({
+            "call_id": "peer-9",
+            "conversation_id": "999@s.whatsapp.net",
+            "direction": "inbound"
+        });
+        let before = inbound.clone();
+        assert_eq!(adopt_call_ids(&mut links, "acc-a", &mut inbound), None);
+        assert_eq!(inbound, before);
+        let mut other_account = json!({ "call_id": "peer-7", "conversation_id": "conv-1" });
+        assert_eq!(
+            adopt_call_ids(&mut links, "acc-b", &mut other_account),
+            None
+        );
+        // An unlinked call keeps the id the connector gave it, which is what accept and
+        // reject send back.
+        assert_eq!(connector_call_id(&links, "peer-9"), "peer-9");
     }
 }

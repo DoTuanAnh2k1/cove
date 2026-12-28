@@ -4,10 +4,11 @@
 <dict>
   <!-- Tauri merges this file into the bundle's Info.plist. macOS 12 and later hand a WKWebView
        microphone capture request to the app process, and the OS prompt cannot appear without a
-       usage description: without this key the process is killed the first time it asks. -->
+       usage description: without this key the process is killed the first time it asks. A
+       connector is a child process of this app, so its own capture is attributed here too. -->
   <key>NSMicrophoneUsageDescription</key>
-  <string>Shuttle uses the microphone to record voice notes, and to carry your side of a WhatsApp call.</string>
+  <string>Shuttle uses the microphone to record voice notes, and to carry your side of a WhatsApp or Telegram call.</string>
   <key>NSCameraUsageDescription</key>
-  <string>Shuttle uses the camera for your video in a WhatsApp video call.</string>
+  <string>Shuttle uses the camera for your video in a WhatsApp or Telegram video call.</string>
 </dict>
 </plist>

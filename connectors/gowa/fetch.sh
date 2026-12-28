@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
-# Download the pinned GOWA (go-whatsapp-web-multidevice) release for this OS/arch
-# and verify its SHA-256 against connectors/gowa/checksums.txt before installing.
+# Build the pinned GOWA (go-whatsapp-web-multidevice) commit with Shuttle's patches (build.sh).
+# SHUTTLE_GOWA_UPSTREAM=1 instead downloads the stock release for this OS/arch and verifies
+# its SHA-256 against connectors/gowa/checksums.txt before installing.
 #
 # Environment:
-#   SHUTTLE_GOWA_VERSION   release tag to fetch instead of the pinned one (empty = pinned)
-#   SHUTTLE_GOWA_UPSTREAM  1 = skip the patched source build, download the stock release
+#   SHUTTLE_GOWA_VERSION   release tag to fetch instead of the pinned one (empty = pinned);
+#                          only with SHUTTLE_GOWA_UPSTREAM=1, as the patches fit the pin only
+#   SHUTTLE_GOWA_UPSTREAM  1 = skip the patched source build, download the stock release.
+#                          The stock build does not encrypt its stores, so the WhatsApp
+#                          connector refuses to start it; use it only to test GOWA itself.
 #
 # Flags:
 #   --print-version       print the release tag this script would fetch, then exit
 #
 # Exit codes:
 #   0  installed (verified, or unverified with a warning)
-#   1  unsupported platform, no matching asset, or network/extract failure
-#   3  SHA-256 mismatch against checksums.txt (archive deleted; do not package it)
+#   1  patched build failed, unsupported platform, no matching asset, or network/extract failure
+#   2  go or git missing, so the patched build cannot run
+#   3  SHA-256 mismatch against checksums.txt, or a moved GOWA tag (nothing installed)
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
@@ -31,18 +36,22 @@ if [[ "${1:-}" == "--print-version" ]]; then
   exit 0
 fi
 
-# Preferred path: build the pinned commit with Shuttle's patches (webhook previews). Needs go,
-# git and a C compiler. SHUTTLE_GOWA_UPSTREAM=1 skips it; a build problem falls back to the
-# stock release below, which works but sends no previews for live media.
-if [[ "${SHUTTLE_GOWA_UPSTREAM:-}" != "1" && "$GOWA_VERSION" == "$GOWA_PINNED_VERSION" ]]; then
+# Shuttle runs only the patched build: it encrypts the stores (see build.sh). Needs go, git
+# and a C compiler. A failed build installs nothing; there is no fallback to the stock release.
+if [[ "${SHUTTLE_GOWA_UPSTREAM:-}" != "1" ]]; then
+  if [[ "$GOWA_VERSION" != "$GOWA_PINNED_VERSION" ]]; then
+    echo "error: Shuttle's patches apply to $GOWA_PINNED_VERSION only; move the pin to build $GOWA_VERSION" >&2
+    exit 1
+  fi
   build_rc=0
   "$DIR/build.sh" "$GOWA_VERSION" "$GOWA_PINNED_COMMIT" || build_rc=$?
   case "$build_rc" in
     0) exit 0 ;;
-    3) exit 3 ;;
-    2) echo "note: go or git not found; installing the stock GOWA (no live media previews)" >&2 ;;
-    *) echo "warning: patched GOWA build failed (exit $build_rc); installing the stock GOWA (no live media previews)" >&2 ;;
+    2) echo "error: go and git are needed to build the encrypting GOWA; nothing installed" >&2 ;;
+    3) ;;
+    *) echo "error: patched GOWA build failed (exit $build_rc); nothing installed" >&2 ;;
   esac
+  exit "$build_rc"
 fi
 
 os="$(uname -s)"

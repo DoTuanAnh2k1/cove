@@ -1,3 +1,5 @@
+use crate::models::EmailAttachmentInput;
+use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -36,6 +38,13 @@ pub enum ConnectorRequest {
         account_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         files_dir: Option<String>,
+        /// The core-unsealed saved session (base64), for connectors that log in with one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_blob: Option<String>,
+        /// Email only: the last send journal (base64), or empty. Its presence tells the
+        /// connector that this core keeps one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        send_journal: Option<String>,
         #[serde(default)]
         credentials: Value,
     },
@@ -59,6 +68,45 @@ pub enum ConnectorRequest {
         /// Mark the message as forwarded on networks that show it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         forwarded: bool,
+        /// Email-only rich HTML body; plain `text` stays the accessible fallback.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        html: Option<String>,
+        /// Email-only explicit subject for a new message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subject: Option<String>,
+        /// Email-only attachments sent in the same message as the rich body.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<EmailAttachmentInput>,
+        /// Email-only explicit primary recipients (empty = derive from the conversation/reply).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        to: Vec<String>,
+        /// Email-only Cc recipients.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cc: Vec<String>,
+        /// Email-only Bcc recipients (envelope only on SMTP; never shown to other recipients).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bcc: Vec<String>,
+        /// Email-only provider draft id removed after a successful send.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft_id: Option<String>,
+        /// Email-only request for a delivery notification header.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        delivery_receipt: bool,
+        /// Email-only request for a read notification header.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        read_receipt: bool,
+        /// Email-only: unix ms after which the connector must not start this send.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<i64>,
+        /// Email-only display name for From.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_name: Option<String>,
+        /// Email-only alias to send as; unset means the account address.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_address: Option<String>,
+        /// Email-only display names for To/Cc headers, keyed by lowercase address.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        recipient_names: BTreeMap<String, String>,
     },
     SendAttachment {
         account_id: String,
@@ -108,6 +156,83 @@ pub enum ConnectorRequest {
         message_id: String,
         op: MessageOp,
         request_id: String,
+    },
+    /// Apply a provider-backed mailbox action (archive/move/trash/delete/spam/label/read/star)
+    /// to one message (remote id).
+    MailAction {
+        account_id: String,
+        conversation_id: String,
+        message_id: String,
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder_id: Option<String>,
+        request_id: String,
+    },
+    /// Save a rich compose draft on the mail provider. The `ok` reply carries `message_id` as
+    /// the provider draft id.
+    SaveDraft {
+        account_id: String,
+        conversation_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        to: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cc: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bcc: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subject: Option<String>,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        html: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<EmailAttachmentInput>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_id: Option<String>,
+        request_id: String,
+        /// Email-only display name for From.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_name: Option<String>,
+        /// Email-only alias to send as; unset means the account address.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_address: Option<String>,
+        /// Email-only display names for To/Cc headers, keyed by lowercase address.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        recipient_names: BTreeMap<String, String>,
+    },
+    /// Mail an iTIP reply to the organizer of an invitation.
+    RespondInvite {
+        account_id: String,
+        conversation_id: String,
+        message_id: String,
+        response: String,
+        ics: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_address: Option<String>,
+        request_id: String,
+    },
+    DeleteDraft {
+        account_id: String,
+        draft_id: String,
+        request_id: String,
+    },
+    /// Search the provider mailbox itself; matching messages are emitted as normal history
+    /// events before the `ok` reply so the local search sees them.
+    SearchMail {
+        account_id: String,
+        query: String,
+        request_id: String,
+    },
+    SetMailWindow {
+        account_id: String,
+        months: u32,
+    },
+    MarkUnread {
+        account_id: String,
+        conversation_id: String,
     },
     MarkRead {
         account_id: String,
@@ -172,6 +297,10 @@ pub enum ConnectorRequest {
         mode: String,
         #[serde(default)]
         share_screen: bool,
+        /// The id the UI carries for this call. A connector that echoes it in its `call.*`
+        /// events needs no id translation in the core.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        call_id: String,
     },
     AcceptCall {
         account_id: String,
@@ -184,6 +313,33 @@ pub enum ConnectorRequest {
     HangupCall {
         account_id: String,
         call_id: String,
+    },
+    /// Mute or unmute a call's microphone.
+    SetCallMuted {
+        account_id: String,
+        call_id: String,
+        muted: bool,
+    },
+    /// Change a native call's camera/upgrade state: start, accept, reject, stop, enable or disable.
+    SetCallVideo {
+        account_id: String,
+        call_id: String,
+        action: String,
+    },
+    /// Toggle screen sharing on a native call (the media itself comes from the webview).
+    SetCallScreenShare {
+        account_id: String,
+        call_id: String,
+        active: bool,
+    },
+    /// End this app's session on the network's side. The connector answers with
+    /// `session_revoked`; the core then wipes the local session and keyring secrets.
+    RevokeSession {
+        account_id: String,
+        /// Telegram only: also call `terminateAllOtherSessions`, which signs the person's own
+        /// phone and desktop clients out.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        terminate_other_sessions: bool,
     },
     Shutdown,
 }
@@ -237,7 +393,47 @@ pub enum ConnectorResponse {
         /// Set when the error answers a specific send request.
         #[serde(default)]
         request_id: Option<String>,
+        /// Machine-readable reason, such as `send_uncertain` or `send_expired`.
+        #[serde(default)]
+        code: Option<String>,
     },
+    /// A connector's refreshed session for the core to seal on disk. The connector never writes
+    /// it: `data_base64` holds its own session state (instagrapi settings, fbchat cookies).
+    SessionSave {
+        #[serde(default)]
+        account_id: Option<String>,
+        data_base64: String,
+    },
+    /// The email connector's send ledger, to be sealed before the next line is processed.
+    SendJournal {
+        account_id: String,
+        data_base64: String,
+    },
+    /// The answer to `RevokeSession`. Only `Revoked` means the network confirmed the session is
+    /// invalid; `Requested` means the call was accepted but replay cannot be ruled out.
+    SessionRevoked {
+        account_id: String,
+        status: SessionRevokeStatus,
+        #[serde(default)]
+        message: Option<String>,
+        /// WhatsApp only: whether the separate call device may still be linked
+        /// (`none`, `may_remain_linked`, `unknown`).
+        #[serde(default)]
+        call_device: Option<String>,
+    },
+    /// The connector's own database opened under the current data key (re-keyed from a restored
+    /// backup's key if it had to be), so that backup's key is no longer needed for it.
+    DatabaseKeyCurrent { account_id: String },
+    MailToken { account_id: String, refresh_token: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRevokeStatus {
+    Revoked,
+    Requested,
+    Failed,
+    Unsupported,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,9 +470,24 @@ mod tests {
             reply_to_sender: None,
             request_id: None,
             forwarded: false,
+            html: None,
+            subject: None,
+            attachments: vec![],
+            to: vec![],
+            cc: vec![],
+            bcc: vec![],
+            draft_id: None,
+            expires_at: None,
+            from_name: None,
+            from_address: None,
+            recipient_names: Default::default(),
+            delivery_receipt: false,
+            read_receipt: false,
         })
         .unwrap();
         assert!(!line.contains("request_id"));
+        assert!(!line.contains("html"));
+        assert!(!line.contains("subject"));
         assert!(!line.contains("reply_to"));
         assert!(!line.contains("forwarded"));
         let line = encode_line(&ConnectorRequest::SendMessage {
@@ -287,9 +498,35 @@ mod tests {
             reply_to_sender: Some("p@s.whatsapp.net".into()),
             request_id: Some("r".into()),
             forwarded: true,
+            html: Some("<b>Hi</b>".into()),
+            subject: Some("Hello".into()),
+            attachments: vec![EmailAttachmentInput {
+                filename: "a.txt".into(),
+                mime: Some("text/plain".into()),
+                data_base64: "QQ==".into(),
+            }],
+            to: vec!["you@example.org".into()],
+            cc: vec!["bob@example.org".into()],
+            bcc: vec!["carol@example.org".into()],
+            draft_id: Some("draft-1".into()),
+            expires_at: Some(1_800_000_000_000),
+            from_name: Some("Sam".into()),
+            from_address: None,
+            recipient_names: Default::default(),
+            delivery_receipt: true,
+            read_receipt: true,
         })
         .unwrap();
         assert!(line.contains("\"forwarded\":true"));
+        assert!(line.contains("\"html\":\"<b>Hi</b>\""));
+        assert!(line.contains("\"subject\":\"Hello\""));
+        assert!(line.contains("\"attachments\""));
+        assert!(line.contains("\"to\":[\"you@example.org\"]"));
+        assert!(line.contains("\"cc\":[\"bob@example.org\"]"));
+        assert!(line.contains("\"bcc\":[\"carol@example.org\"]"));
+        assert!(line.contains("\"draft_id\":\"draft-1\""));
+        assert!(line.contains("\"delivery_receipt\":true"));
+        assert!(line.contains("\"read_receipt\":true"));
         assert!(line.contains("\"reply_to_id\":\"ORIG\""));
         assert!(line.contains("\"reply_to_sender\":\"p@s.whatsapp.net\""));
         let line = encode_line(&ConnectorRequest::MarkRead {
@@ -299,6 +536,42 @@ mod tests {
         })
         .unwrap();
         assert!(line.contains("\"message_id\":\"m\""));
+    }
+
+    #[test]
+    fn mail_action_and_draft_requests_round_trip() {
+        let line = encode_line(&ConnectorRequest::MailAction {
+            account_id: "a".into(),
+            conversation_id: "mail:t".into(),
+            message_id: "m".into(),
+            action: "move".into(),
+            folder_id: Some("Label_1".into()),
+            request_id: "r1".into(),
+        })
+        .unwrap();
+        assert!(line.contains("\"type\":\"mail_action\""));
+        assert!(line.contains("\"folder_id\":\"Label_1\""));
+        let line = encode_line(&ConnectorRequest::SaveDraft {
+            account_id: "a".into(),
+            conversation_id: "compose:x:you@example.org".into(),
+            draft_id: Some("d1".into()),
+            to: vec!["you@example.org".into()],
+            cc: vec![],
+            bcc: vec!["hidden@example.org".into()],
+            subject: Some("Hi".into()),
+            text: "Body".into(),
+            html: Some("<p>Body</p>".into()),
+            attachments: vec![],
+            reply_to_id: None,
+            from_name: None,
+            from_address: None,
+            recipient_names: Default::default(),
+            request_id: "r2".into(),
+        })
+        .unwrap();
+        assert!(line.contains("\"type\":\"save_draft\""));
+        assert!(line.contains("\"bcc\":[\"hidden@example.org\"]"));
+        assert!(line.contains("\"draft_id\":\"d1\""));
     }
 
     #[test]
@@ -382,6 +655,105 @@ mod tests {
                 request_id: None,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn a_session_blob_travels_beside_the_credentials_and_back() {
+        let line = encode_line(&ConnectorRequest::Authenticate {
+            account_id: "a".into(),
+            files_dir: None,
+            session_blob: Some("QUJD".into()),
+            send_journal: None,
+            credentials: serde_json::json!({ "email": "e" }),
+        })
+        .unwrap();
+        assert!(line.contains("\"session_blob\":\"QUJD\""));
+        let plain = encode_line(&ConnectorRequest::Authenticate {
+            account_id: "a".into(),
+            files_dir: None,
+            session_blob: None,
+            send_journal: None,
+            credentials: serde_json::json!({}),
+        })
+        .unwrap();
+        assert!(!plain.contains("session_blob"));
+
+        let save: ConnectorResponse =
+            decode_line(r#"{"type":"session_save","account_id":"a","data_base64":"QUJD"}"#)
+                .unwrap();
+        match save {
+            ConnectorResponse::SessionSave {
+                account_id,
+                data_base64,
+            } => {
+                assert_eq!(account_id.as_deref(), Some("a"));
+                assert_eq!(data_base64, "QUJD");
+            }
+            _ => panic!("expected a session save"),
+        }
+    }
+
+    #[test]
+    fn a_revoke_request_and_its_reply_cross_the_boundary() {
+        let line = encode_line(&ConnectorRequest::RevokeSession {
+            account_id: "acc".into(),
+            terminate_other_sessions: true,
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&line).unwrap(),
+            serde_json::json!({
+                "type": "revoke_session",
+                "account_id": "acc",
+                "terminate_other_sessions": true,
+            })
+        );
+        let plain = encode_line(&ConnectorRequest::RevokeSession {
+            account_id: "acc".into(),
+            terminate_other_sessions: false,
+        })
+        .unwrap();
+        assert!(!plain.contains("terminate_other_sessions"));
+
+        let reply: ConnectorResponse = decode_line(
+            r#"{"type":"session_revoked","account_id":"acc","status":"revoked","message":"ok"}"#,
+        )
+        .unwrap();
+        match reply {
+            ConnectorResponse::SessionRevoked {
+                account_id,
+                status,
+                message,
+                ..
+            } => {
+                assert_eq!(account_id, "acc");
+                assert_eq!(status, SessionRevokeStatus::Revoked);
+                assert_eq!(message.as_deref(), Some("ok"));
+            }
+            _ => panic!("expected a session revoke reply"),
+        }
+        let failed: ConnectorResponse = decode_line(
+            r#"{"type":"session_revoked","account_id":"acc","status":"failed"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            failed,
+            ConnectorResponse::SessionRevoked {
+                status: SessionRevokeStatus::Failed,
+                message: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_rekeyed_store_is_reported_for_its_account() {
+        let reply: ConnectorResponse =
+            decode_line(r#"{"type":"database_key_current","account_id":"acc"}"#).unwrap();
+        assert!(matches!(
+            reply,
+            ConnectorResponse::DatabaseKeyCurrent { account_id } if account_id == "acc"
         ));
     }
 }

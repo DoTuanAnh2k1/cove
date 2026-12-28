@@ -20,24 +20,41 @@ from urllib.parse import urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from shuttle_ipc import (
+    SESSION_FAILED,
+    SESSION_REQUESTED,
     account_dir,
     account_media_dir,
     creds,
     emit_auth,
     emit_error,
     emit_event,
+    emit_session_revoked,
     emit_status,
     log,
     now_iso,
     read_line,
     req_account_id,
+    save_session,
     send,
+    session_credentials,
+    session_from,
     to_rfc3339,
 )
 
 CONNECTOR_ID = "instagram"
 VERSION = "1.1.0"
 CAPABILITIES = ["text", "media"]
+
+# Instagram answers a logout, but replaying a session ID cannot be verified from here; say so.
+SESSION_REQUESTED_MESSAGE = (
+    "Instagram accepted the sign-out request, but it cannot confirm that another copy of this "
+    "login stops working. Check Meta Accounts Center > Password and security > Where you're "
+    "logged in."
+)
+SESSION_FAILED_HINT = (
+    "Check Meta Accounts Center > Password and security > Where you're logged in and end the "
+    "session there."
+)
 
 # Media is only ever fetched from Instagram's own CDNs.
 MEDIA_HOSTS = ("cdninstagram.com", "fbcdn.net", "fbsbx.com", "instagram.com")
@@ -1042,10 +1059,10 @@ class InstagramSession:
             return
 
         cl = Client()
-        settings = self.dir / "session.json"
-        if settings.exists():
+        saved = session_from(self.credentials)
+        if saved:
             try:
-                cl.load_settings(settings)
+                cl.set_settings(saved)
             except Exception as e:
                 log(CONNECTOR_ID, f"session load: {e}")
         code = str(
@@ -1076,11 +1093,10 @@ class InstagramSession:
             )
             emit_status(self.account_id, "awaiting_auth")
             return
-        cl.dump_settings(settings)
         try:
-            settings.chmod(0o600)
-        except OSError:
-            pass
+            save_session(self.account_id, cl.get_settings())
+        except Exception as e:
+            log(CONNECTOR_ID, f"session save: {e}")
         self.client = cl
         self.fresh = False
         # Background requests must never start a challenge on their own.
@@ -1267,6 +1283,44 @@ class InstagramSession:
             self.client.direct_send(text, thread_ids=[thread_id])
         send({"type": "ok", "request_id": None})
 
+    # ------------------------------------------------------ sign out everywhere
+
+    def revoke(self) -> None:
+        """Ask Instagram to end this session; its answer is all this app can learn."""
+        if not self.client:
+            emit_session_revoked(
+                self.account_id,
+                SESSION_FAILED,
+                f"Instagram is not logged in here, so there is no session to end. {SESSION_FAILED_HINT}",
+            )
+            return
+        logout = getattr(self.client, "logout", None)
+        if not callable(logout):
+            emit_session_revoked(
+                self.account_id,
+                SESSION_FAILED,
+                f"This Instagram client cannot sign out. {SESSION_FAILED_HINT}",
+            )
+            return
+        try:
+            with self.api:
+                ended = bool(logout())
+        except Exception as e:
+            emit_session_revoked(
+                self.account_id,
+                SESSION_FAILED,
+                f"Instagram could not be asked to end this session ({e}). {SESSION_FAILED_HINT}",
+            )
+            return
+        if ended:
+            emit_session_revoked(self.account_id, SESSION_REQUESTED, SESSION_REQUESTED_MESSAGE)
+        else:
+            emit_session_revoked(
+                self.account_id,
+                SESSION_FAILED,
+                f"Instagram refused the sign-out request. {SESSION_FAILED_HINT}",
+            )
+
     def shutdown(self) -> None:
         self.stop.set()
 
@@ -1298,7 +1352,7 @@ def main() -> None:
                 old = sessions.pop(account_id, None)
                 if old:
                     old.shutdown()
-                session = InstagramSession(account_id, creds(req))
+                session = InstagramSession(account_id, session_credentials(req))
                 sessions[account_id] = session
                 session.start()
             except Exception as e:
@@ -1307,6 +1361,15 @@ def main() -> None:
         elif rtype == "submit_auth":
             if session:
                 session.submit(creds(req))
+        elif rtype == "revoke_session":
+            if session:
+                session.revoke()
+            else:
+                emit_session_revoked(
+                    account_id,
+                    SESSION_FAILED,
+                    "This Instagram account is not logged in here, so there is no session to end.",
+                )
         elif rtype == "sync_history":
             # The poll thread runs the history sync; this only brings the stories up to date.
             if session and session.client and time.time() - session._stories_at > 60:

@@ -16,6 +16,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=TELEGRAM_API_HASH");
     println!("cargo:rerun-if-env-changed=SHUTTLE_TELEGRAM_API_ID");
     println!("cargo:rerun-if-env-changed=SHUTTLE_TELEGRAM_API_HASH");
+    emit_embedded("SHUTTLE_MICROSOFT_CLIENT_ID", "SHUTTLE_MICROSOFT_CLIENT_ID");
+    println!("cargo:rerun-if-env-changed=SHUTTLE_MICROSOFT_CLIENT_ID");
     emit_embedded("SHUTTLE_GOOGLE_CLIENT_ID", "SHUTTLE_GOOGLE_CLIENT_ID");
     emit_embedded(
         "SHUTTLE_GOOGLE_CLIENT_SECRET",

@@ -1,4 +1,4 @@
-import { invoke, convertFileSrc } from '@tauri-apps/api/core';
+import { Channel, invoke, convertFileSrc } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { isTauri, mockApi } from './mock';
 import type {
@@ -6,7 +6,12 @@ import type {
   AccountPatch,
   AppConfig,
   AttachmentPayload,
+  EmailSendPayload,
+  EmailContact,
+  MailAction,
   AppInfo,
+  DiagnosticsLogs,
+  DiagnosticsReport,
   ChatTodo,
   ConnectorInfo,
   ComponentInstallProgress,
@@ -18,6 +23,7 @@ import type {
   MediaCacheInfo,
   Conversation,
   Contact,
+  EmailAccountSettings,
   ContactProfileBundle,
   CallState,
   ConversationPatch,
@@ -37,9 +43,10 @@ import type {
   NoteSchedule,
   ScheduledMessage,
   ScheduleMessageDraft,
-  SearchResults,
-  SearchScope,
+  SearchEvent,
+  SearchMessageHit,
   SenderContact,
+  SessionRevokeOutcome,
   ShuttleEvent,
   Translation,
   Workspace,
@@ -81,6 +88,22 @@ export async function appInfo(): Promise<AppInfo> {
   return isTauri()
     ? invoke('app_info')
     : { version: '0.0.0-dev', os: 'web', platform: 'web' };
+}
+
+export async function diagnosticsReport(): Promise<DiagnosticsReport> {
+  return isTauri() ? invoke('diagnostics_report') : mockApi.diagnosticsReport();
+}
+
+export async function diagnosticsLogs(minutes: number, limit?: number): Promise<DiagnosticsLogs> {
+  return isTauri()
+    ? invoke('diagnostics_logs', limit == null ? { minutes } : { minutes, limit })
+    : mockApi.diagnosticsLogs(minutes, limit);
+}
+
+export async function diagnosticsReportText(logMinutes: number): Promise<string> {
+  return isTauri()
+    ? invoke('diagnostics_report_text', { logMinutes })
+    : mockApi.diagnosticsReportText(logMinutes);
 }
 
 export async function componentsOverview(): Promise<ComponentsOverview> {
@@ -137,7 +160,7 @@ export function onComponentInstallProgress(
 
 export function formatBytes(bytes: number): string {
   if (bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB'];
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   let value = bytes;
   let unit = 0;
   while (value >= 1024 && unit < units.length - 1) {
@@ -157,10 +180,33 @@ export async function deleteAccount(accountId: string): Promise<void> {
   return isTauri() ? invoke('delete_account', { accountId }) : mockApi.deleteAccount(accountId);
 }
 
+/**
+ * Sign out of an account everywhere: the network is asked to invalidate the session, then this
+ * computer's copy goes. `deleteChats` also drops the stored history; `terminateOtherSessions`
+ * is Telegram-only and signs the person's own phone and desktop clients out.
+ */
+export async function revokeAccountSession(
+  accountId: string,
+  options: { terminateOtherSessions?: boolean; deleteChats?: boolean } = {}
+): Promise<SessionRevokeOutcome> {
+  return isTauri()
+    ? invoke('revoke_account_session', {
+        accountId,
+        terminateOtherSessions: options.terminateOtherSessions ?? false,
+        deleteChats: options.deleteChats ?? false,
+      })
+    : mockApi.revokeAccountSession(accountId, options);
+}
+
 export async function updateAccount(accountId: string, patch: AccountPatch): Promise<Account> {
   return isTauri()
     ? invoke('update_account', { accountId, patch })
     : mockApi.updateAccount(accountId, patch);
+}
+
+/** Saves the account order shown in the sidebar and Settings > Accounts. */
+export async function reorderAccounts(ids: string[]): Promise<void> {
+  return isTauri() ? invoke('reorder_accounts', { ids }) : mockApi.reorderAccounts(ids);
 }
 
 export async function wakeAccount(accountId: string): Promise<string> {
@@ -198,7 +244,8 @@ export async function listConversations(
   archivedOnly?: boolean,
   offset = 0,
   limit = 30,
-  folderId?: string
+  folderId?: string,
+  connectorIds?: string[]
 ): Promise<Conversation[]> {
   return isTauri()
     ? invoke('list_conversations', {
@@ -209,8 +256,9 @@ export async function listConversations(
         archivedOnly: archivedOnly ?? false,
         offset,
         limit,
+        connectorIds: connectorIds?.length ? connectorIds : null,
       })
-    : mockApi.listConversations(accountId, workspaceId, priorityGroup, archivedOnly, offset, limit);
+    : mockApi.listConversations(accountId, workspaceId, priorityGroup, archivedOnly, offset, limit, connectorIds);
 }
 
 export async function countConversations(
@@ -218,7 +266,8 @@ export async function countConversations(
   workspaceId?: string,
   priorityGroup?: string,
   archivedOnly?: boolean,
-  folderId?: string
+  folderId?: string,
+  connectorIds?: string[]
 ): Promise<number> {
   return isTauri()
     ? invoke('count_conversations', {
@@ -227,8 +276,9 @@ export async function countConversations(
         priorityGroup: priorityGroup ?? null,
         folderId: folderId ?? null,
         archivedOnly: archivedOnly ?? false,
+        connectorIds: connectorIds?.length ? connectorIds : null,
       })
-    : mockApi.countConversations(accountId, workspaceId, priorityGroup, archivedOnly);
+    : mockApi.countConversations(accountId, workspaceId, priorityGroup, archivedOnly, connectorIds);
 }
 
 export async function listContacts(accountId: string): Promise<Contact[]> {
@@ -469,6 +519,13 @@ export async function readMessageMedia(path: string): Promise<string> {
   return convertFileSrc(localPath);
 }
 
+export function readInlineMessageMedia(msg: Pick<Message, 'conversation_id' | 'id'>): Promise<string> {
+  return invoke<string>('read_inline_message_media', {
+    conversationId: msg.conversation_id,
+    messageId: msg.id,
+  });
+}
+
 /** The two names that head a generated file name. */
 export interface MediaNameOwner {
   accountName?: string | null;
@@ -573,7 +630,7 @@ export const MESSAGE_PAGE_ROWS = 50;
 
 /**
  * One page of a chat's messages, oldest first, with whether the chat has more on each side.
- * The anchor names a message already on screen, so no timestamp ever crosses the IPC boundary.
+ * An anchor can open at the first unread row or name a message already on screen.
  */
 export async function getMessagePage(
   conversationId: string,
@@ -601,14 +658,184 @@ export async function sendMessage(
     : mockApi.sendMessage(accountId, conversationId, text, replyToMessageId ?? null);
 }
 
+/** Send a rich HTML email with its subject, replies and attachments in one message. */
+export async function sendEmailMessage(
+  accountId: string,
+  conversationId: string,
+  payload: EmailSendPayload
+): Promise<Message> {
+  return isTauri()
+    ? invoke('send_email_message', {
+        accountId,
+        conversationId,
+        text: payload.text,
+        html: payload.html ?? null,
+        subject: payload.subject ?? null,
+        to: payload.to ?? null,
+        cc: payload.cc ?? null,
+        bcc: payload.bcc ?? null,
+        deliveryReceipt: payload.delivery_receipt ?? false,
+        readReceipt: payload.read_receipt ?? false,
+        replyToMessageId: payload.reply_to_message_id ?? null,
+        attachments: (payload.attachments ?? []).map((a) => ({
+          filename: a.filename,
+          mime: a.mime ?? null,
+          data_base64: a.data_base64,
+        })),
+        fromAddress: payload.from_address ?? null,
+        recipientNames: payload.recipient_names ?? {},
+        forwardMessageId: payload.forward_message_id ?? null,
+        forwardSkipAttachments: payload.forward_skip_attachments ?? [],
+        clientMessageId: payload.client_message_id ?? null,
+      })
+    : mockApi.sendEmailMessage(accountId, conversationId, payload);
+}
+
+/** Apply a provider-backed mailbox action to one or more email messages. */
+export async function applyMailAction(
+  conversationId: string,
+  messageIds: string[],
+  action: MailAction,
+  folderId?: string | null
+): Promise<MessageOpResult[]> {
+  if (!isTauri()) return messageIds.map((message_id) => ({ message_id }));
+  return invoke('apply_mail_action', {
+    conversationId,
+    messageIds,
+    action,
+    folderId: folderId ?? null,
+  });
+}
+
+/** Save the compose draft on the email provider; returns the provider draft id. */
+export async function saveEmailDraft(
+  accountId: string,
+  conversationId: string,
+  payload: EmailSendPayload
+): Promise<string | null> {
+  if (!isTauri()) return mockApi.saveEmailDraft(accountId, conversationId, payload);
+  return invoke('save_email_draft', {
+    accountId,
+    conversationId,
+    draftId: null,
+    to: payload.to ?? [],
+    cc: payload.cc ?? [],
+    bcc: payload.bcc ?? [],
+    subject: payload.subject ?? null,
+    text: payload.text,
+    html: payload.html ?? null,
+    replyToMessageId: payload.reply_to_message_id ?? null,
+    attachments:
+      payload.attachments?.map((a) => ({
+        filename: a.filename,
+        mime: a.mime ?? null,
+        data_base64: a.data_base64,
+      })) ?? null,
+    fromAddress: payload.from_address ?? null,
+    recipientNames: payload.recipient_names ?? {},
+    forwardMessageId: payload.forward_message_id ?? null,
+    forwardSkipAttachments: payload.forward_skip_attachments ?? [],
+  });
+}
+
+/** The row an email send made, wherever it is now; null when the core never took it. */
+export async function findSentMessage(accountId: string, messageId: string): Promise<Message | null> {
+  return isTauri()
+    ? invoke('find_sent_message', { accountId, messageId })
+    : mockApi.findSentMessage(accountId, messageId);
+}
+
+export async function setAsideComposeDrafts(): Promise<string> {
+  return isTauri() ? invoke('set_aside_compose_drafts') : mockApi.setAsideComposeDrafts();
+}
+
+export async function getEmailSharedMailbox(accountId: string): Promise<string | null> {
+  return isTauri() ? invoke('get_email_shared_mailbox', { accountId }) : mockApi.getEmailSharedMailbox(accountId);
+}
+
+/** The unsent drafts of every chat, as last saved. */
+export async function loadComposeDrafts(): Promise<string | null> {
+  return isTauri() ? invoke('load_compose_drafts') : mockApi.loadComposeDrafts();
+}
+
+export async function saveComposeDrafts(json: string): Promise<void> {
+  return isTauri() ? invoke('save_compose_drafts', { json }) : mockApi.saveComposeDrafts(json);
+}
+
+export async function getEmailAccountSettings(accountId: string): Promise<EmailAccountSettings> {
+  return isTauri()
+    ? invoke('get_email_account_settings', { accountId })
+    : mockApi.getEmailAccountSettings(accountId);
+}
+
+export async function setEmailAccountSettings(
+  accountId: string,
+  settings: EmailAccountSettings
+): Promise<void> {
+  if (!isTauri()) return mockApi.setEmailAccountSettings(accountId, settings);
+  await invoke('set_email_account_settings', { accountId, settings });
+}
+
+export async function respondEmailInvite(
+  conversationId: string,
+  messageId: string,
+  response: 'accepted' | 'tentative' | 'declined'
+): Promise<void> {
+  if (!isTauri()) return mockApi.respondEmailInvite(conversationId, messageId, response);
+  await invoke('respond_email_invite', { conversationId, messageId, response });
+}
+
+export async function unsubscribeEmail(
+  conversationId: string,
+  messageId: string
+): Promise<{ done: boolean; open_url?: string | null }> {
+  return isTauri()
+    ? invoke('unsubscribe_email', { conversationId, messageId })
+    : mockApi.unsubscribeEmail(conversationId, messageId);
+}
+
+/** Save base64 data to a file through the core, which cleans the name. Null when cancelled. */
+export async function saveAttachmentData(dataBase64: string, filename: string): Promise<string | null> {
+  if (!isTauri()) return null;
+  return invoke('save_attachment_data', { dataBase64, filename });
+}
+
+/** Remove the provider draft saved for an email conversation. */
+export async function deleteEmailDraft(
+  accountId: string,
+  conversationId: string
+): Promise<void> {
+  if (!isTauri()) return mockApi.deleteEmailDraft(accountId, conversationId);
+  await invoke('delete_email_draft', { accountId, conversationId });
+}
+
+/** Email recipient suggestions from saved contacts and mail history. */
+export async function listEmailContacts(
+  accountId: string,
+  query: string
+): Promise<EmailContact[]> {
+  if (!isTauri()) return [];
+  return invoke('email_contacts', { accountId, query });
+}
+
+/** Discard the compose draft and delete an empty new-message conversation. */
+export async function discardEmailCompose(
+  accountId: string,
+  conversationId: string
+): Promise<boolean> {
+  if (!isTauri()) return mockApi.discardEmailCompose(accountId, conversationId);
+  return invoke('discard_email_compose', { accountId, conversationId });
+}
+
 /** Send a message that failed again, as the same bubble. */
 export async function retryMessage(
   accountId: string,
   conversationId: string,
-  messageId: string
+  messageId: string,
+  resendUncertain = false
 ): Promise<Message> {
   if (!isTauri()) throw new Error('Retrying needs the Shuttle desktop app');
-  return invoke('retry_message', { accountId, conversationId, messageId });
+  return invoke('retry_message', { accountId, conversationId, messageId, resendUncertain });
 }
 
 export async function sendAttachment(
@@ -667,20 +894,28 @@ export async function searchConversations(query: string): Promise<Conversation[]
     : mockApi.searchConversations(query);
 }
 
-export async function searchMessages(
-  query: string,
-  scope: SearchScope,
-  accountId?: string,
-  conversationId?: string
-): Promise<SearchResults> {
+/** Find messages inside one chat. */
+export async function searchMessages(query: string, conversationId: string): Promise<SearchMessageHit[]> {
   return isTauri()
-    ? invoke('search_messages', {
-        query,
-        scope,
-        accountId: accountId ?? null,
-        conversationId: conversationId ?? null,
-      })
-    : mockApi.searchMessages(query, scope, accountId, conversationId);
+    ? invoke('search_messages', { query, conversationId })
+    : mockApi.searchMessages(query, conversationId);
+}
+
+/**
+ * Search the inboxes of these accounts (all when null). Results go to `onEvent` as they are
+ * found; the promise settles when nothing more will come. Starting another search ends this one.
+ */
+export async function searchInbox(
+  query: string,
+  accountIds: string[] | null,
+  onEvent: (event: SearchEvent) => void
+): Promise<void> {
+  if (!isTauri()) return mockApi.searchInbox(query, accountIds, onEvent);
+  return invoke('search_inbox', { query, accountIds, onEvent: new Channel<SearchEvent>(onEvent) });
+}
+
+export async function stopInboxSearch(): Promise<void> {
+  if (isTauri()) await invoke('stop_inbox_search');
 }
 
 /** React to, edit or delete messages of one chat. The stored result arrives as events. */
@@ -766,6 +1001,25 @@ export async function rejectCall(accountId: string, callId: string): Promise<voi
 
 export async function hangupCall(accountId: string, callId: string): Promise<void> {
   if (isTauri()) await invoke('hangup_call', { accountId, callId });
+}
+
+/** Mute or unmute the microphone of a call the connector is carrying. */
+export async function setCallMuted(accountId: string, callId: string, muted: boolean): Promise<void> {
+  if (isTauri()) await invoke('set_call_muted', { accountId, callId, muted });
+}
+
+/** Change a native call's video state (audio→video upgrade, accept/reject/cancel, camera on/off). */
+export async function setCallVideo(
+  accountId: string,
+  callId: string,
+  action: 'start' | 'accept' | 'reject' | 'cancel' | 'stop' | 'enable' | 'disable'
+): Promise<void> {
+  if (isTauri()) await invoke('set_call_video', { accountId, callId, action });
+}
+
+/** Tell the connector a call started or stopped sharing the screen. */
+export async function setCallScreenShare(accountId: string, callId: string, active: boolean): Promise<void> {
+  if (isTauri()) await invoke('set_call_screen_share', { accountId, callId, active });
 }
 
 /**

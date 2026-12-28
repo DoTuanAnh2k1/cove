@@ -21,23 +21,30 @@
   import { formatPhone } from '$lib/senderIdentity';
   import { previewSenderPrefix } from '$lib/senderIdentity';
   import PreviewDirection from '$lib/components/PreviewDirection.svelte';
+  import { matchSnippet } from '$lib/inboxSearch';
   import { compareConversations } from '$lib/conversationOrder';
   import { displayName } from '$lib/displayName';
+  import { legacySubjectFromTitle } from '$lib/email';
   import NetworkIcon from '$lib/components/NetworkIcon.svelte';
   import FolderBar from '$lib/components/FolderBar.svelte';
+  import MailFolderBar from '$lib/components/MailFolderBar.svelte';
+  import { dragScroll } from '$lib/dragScroll';
   import type { Snippet } from 'svelte';
-  import { CONNECTOR_COLORS, type Account, type Contact, type Conversation, type SearchMessageHit, type SearchNameHit, type SearchScope } from '$lib/types';
+  import { CONNECTOR_COLORS, type Account, type Contact, type Conversation, type MailFolder, type SearchMessageHit, type SearchNameHit } from '$lib/types';
 
   interface Props {
     conversations: Conversation[];
     accounts: Account[];
     selectedAccountId: string | null;
     selectedId: string | null;
-    /** Unsent composer text per conversation id; a non-empty one shows as "Draft: ..." in place of the preview. */
+    /** A one-line preview of the unsent text per conversation id; a non-empty one shows as "Draft: ..." in place of the preview. */
     drafts?: Record<string, string>;
     searchQuery: string;
-    searchScope?: SearchScope;
-    searchLoading?: boolean;
+    /** The list is narrowed to some accounts, so search covers only those unless `searchAll`. */
+    searchFiltered?: boolean;
+    searchAll?: boolean;
+    /** `mail`: this device is done and mail servers are still answering. */
+    searchStage?: 'idle' | 'local' | 'mail';
     searchError?: string;
     searchNameHits?: SearchNameHit[];
     onsearchname?: (hit: SearchNameHit) => void;
@@ -45,13 +52,20 @@
     searchMessageHits?: SearchMessageHit[];
     showArchived?: boolean;
     onsearch: (q: string) => void;
-    onsearchscope?: (scope: SearchScope) => void;
+    onsearchall?: () => void;
     onsearchhit?: (hit: SearchMessageHit) => void;
     onselect: (id: string) => void;
     /** A chat was just started from New > Contact; it may have no messages yet. */
     onstartchat?: (conv: Conversation) => void;
     onaccountselect?: (id: string | null) => void;
+    /** Networks ticked in the filter row (connector ids); several can be on at once. */
+    selectedNetworks?: string[];
+    ontogglenetwork?: (connectorId: string) => void;
     oncompose?: () => void;
+    /** Per-network New menu: start an email compose for this email account. */
+    oncomposeemail?: (accountId: string) => void | Promise<void>;
+    /** Per-network New menu: open the calendar's new-event form. */
+    onnewevent?: () => void;
     onarchivedtoggle?: () => void;
     onrefresh?: () => void;
     onloadmore?: () => void;
@@ -66,6 +80,8 @@
     updates?: Snippet;
     /** Telegram folders of the selected account, shown as a row between the search and the pinned chats. */
     folders?: { id: string; title: string }[];
+    /** Structured mail folders/labels of the selected email account. */
+    mailFolders?: MailFolder[];
     selectedFolderId?: string | null;
     onfolderselect?: (id: string | null) => void;
   }
@@ -76,8 +92,9 @@
     selectedAccountId,
     selectedId,
     searchQuery,
-    searchScope = 'global',
-    searchLoading = false,
+    searchFiltered = false,
+    searchAll = false,
+    searchStage = 'idle',
     searchError = '',
     searchNameHits = [],
     onsearchname,
@@ -85,12 +102,16 @@
     searchMessageHits = [],
     showArchived = false,
     onsearch,
-    onsearchscope,
+    onsearchall,
     onsearchhit,
     onselect,
     onstartchat,
     onaccountselect,
+    selectedNetworks = [],
+    ontogglenetwork,
     oncompose,
+    oncomposeemail,
+    onnewevent,
     onarchivedtoggle,
     onrefresh,
     onloadmore,
@@ -104,6 +125,7 @@
     highlightId = null,
     updates,
     folders = [],
+    mailFolders = [],
     selectedFolderId = null,
     onfolderselect,
   }: Props = $props();
@@ -151,6 +173,7 @@
     instagram: 'Instagram',
     slack: 'Slack',
     discord: 'Discord',
+    email: 'Email',
   };
 
   const networkFilters = $derived.by(() => {
@@ -168,11 +191,10 @@
     return filters;
   });
 
-  function isFilterActive(accountId: string): boolean {
-    if (selectedAccountId === accountId) return true;
-    const account = accounts.find((a) => a.id === selectedAccountId);
-    const filterAccount = accounts.find((a) => a.id === accountId);
-    return !!account && !!filterAccount && account.connector_id === filterAccount.connector_id;
+  function isFilterActive(connectorId: string): boolean {
+    if (!selectedAccountId && selectedNetworks.length === 0) return true;
+    if (selectedNetworks.includes(connectorId)) return true;
+    return accounts.find((a) => a.id === selectedAccountId)?.connector_id === connectorId;
   }
 
   function isStatusRemote(remoteId: string | null | undefined): boolean {
@@ -180,9 +202,24 @@
     return id.startsWith('status@');
   }
 
+  const mailView = $derived(accounts.find(a => a.id === selectedAccountId)?.connector_id === 'email');
+  function conversationFolderIds(c: Conversation): string[] {
+    return Array.isArray(c.metadata?.mail_folders) ? c.metadata.mail_folders : [];
+  }
+  const hiddenMailFolderIds = $derived(
+    new Set(
+      mailView && !selectedFolderId
+        ? mailFolders.filter((f) => f.role === 'spam' || f.role === 'trash').map((f) => f.id)
+        : []
+    )
+  );
   const sortedConversations = $derived(
     [...conversations]
       .filter((c) => !isStatusRemote(c.remote_id))
+      .filter((c) =>
+        hiddenMailFolderIds.size === 0 ||
+        !conversationFolderIds(c).some((id) => hiddenMailFolderIds.has(id))
+      )
       .sort(compareConversations)
   );
 
@@ -196,9 +233,14 @@
       ? sortedConversations.filter((c) => !c.pinned && c.conversation_type !== 'channel')
       : sortedConversations
   );
-  // Search mixes accounts. A result only earns an account label while the list is not already
-  // narrowed to one account.
-  const searchAcrossAccounts = $derived(!!searchQuery && !selectedAccountId);
+  // Search can mix accounts. A result only earns an account label when it is not limited to one.
+  const searchAcrossAccounts = $derived(!!searchQuery && (searchAll || !selectedAccountId));
+  const searchPlaceholder = $derived.by(() => {
+    if (!searchFiltered) return 'Search conversations';
+    if (searchAll) return 'Search all networks';
+    const account = accounts.find((a) => a.id === selectedAccountId);
+    return account ? `Search ${account.name}` : 'Search selected networks';
+  });
 
   const headerTitle = $derived(
     showArchived
@@ -215,6 +257,23 @@
   const accountActions = $derived(accounts.some((a) => !a.disabled));
   const composeAccounts = $derived(accounts.filter((a) => !a.disabled));
   const composeAccount = $derived(accounts.find((a) => a.id === composeAccountId));
+  /** New actions follow the selected network: email gets Mail/Event, chat gets Chat/Group. */
+  const newMenuMode = $derived.by<'email' | 'chat' | 'general'>(() => {
+    if (selectedAccountId) {
+      const selected = accounts.find((a) => a.id === selectedAccountId);
+      return selected?.connector_id === 'email' ? 'email' : 'chat';
+    }
+    if (selectedNetworks.length) {
+      const hasEmail = selectedNetworks.includes('email');
+      const hasChat = selectedNetworks.some((id) => id !== 'email');
+      if (hasEmail && !hasChat) return 'email';
+      if (hasChat && !hasEmail) return 'chat';
+      return 'general';
+    }
+    const connectors = [...new Set(composeAccounts.map((a) => a.connector_id))];
+    if (connectors.length && connectors.every((id) => id === 'email')) return 'email';
+    return 'general';
+  });
 
   const matchingContacts = $derived(filterContacts(contacts, contactQuery, includeUnknown));
   const filteredContacts = $derived(matchingContacts.slice(0, CONTACT_ROW_LIMIT));
@@ -223,6 +282,57 @@
 
   function accountFor(accountId: string): Account | undefined {
     return accounts.find((a) => a.id === accountId);
+  }
+
+  function emailAvatarLabel(conv: Conversation): string {
+    const sender = (conv.last_message_sender_name || '').trim();
+    if (sender && !/^you$/i.test(sender)) return sender;
+    return conv.title || 'Email';
+  }
+
+  /** One sender/recipient rendered as `Name (address)` for the conversation list. */
+  function emailListParty(raw: unknown): string {
+    if (!Array.isArray(raw)) return '';
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const name = typeof rec.name === 'string' ? rec.name.trim() : '';
+      const email = typeof rec.email === 'string' ? rec.email.trim() : '';
+      if (!name && !email) continue;
+      if (!email) return name;
+      if (!name || name.toLowerCase() === email.toLowerCase() || /^you$/i.test(name)) {
+        return email;
+      }
+      return `${name} (${email})`;
+    }
+    return '';
+  }
+
+  function emailListTitle(conv: Conversation): string {
+    const meta = conv.metadata ?? {};
+    const from = emailListParty(meta.email_last_from);
+    const to = emailListParty(meta.email_last_to);
+    return (conv.last_message_from_me ? to || from : from || to) || displayTitle(conv);
+  }
+
+  function emailListSubject(conv: Conversation): string {
+    const raw = conv.metadata?.email_last_subject;
+    const subject = typeof raw === 'string' ? raw.trim() : '';
+    if (subject) return subject;
+    return (legacySubjectFromTitle(conv.title) || conv.title || '').trim() || '(no subject)';
+  }
+
+  function listTitle(conv: Conversation): string {
+    return accountFor(conv.account_id)?.connector_id === 'email'
+      ? emailListTitle(conv)
+      : displayTitle(conv);
+  }
+
+  function emailPreviewText(text: string): string {
+    return text
+      .replace(/\[(?:image|cid):[^\]]*\]\s*/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
   }
 
   function showToast(msg: string) {
@@ -234,6 +344,21 @@
 
   function handleComposeClick() {
     newMenuOpen = !newMenuOpen;
+  }
+
+  async function openNewEmail() {
+    newMenuOpen = false;
+    const targetId =
+      selectedAccountId ??
+      composeAccounts.find((a) => a.connector_id === 'email')?.id;
+    if (!targetId) return;
+    if (oncomposeemail) await oncomposeemail(targetId);
+    else oncompose?.();
+  }
+
+  function openNewEvent() {
+    newMenuOpen = false;
+    onnewevent?.();
   }
 
   async function loadContacts(accountId: string | null) {
@@ -309,6 +434,11 @@
 
   async function startChatFromQuery() {
     if (!composeAccountId || composeBusy) return;
+    if (composeAccount?.connector_id === 'email') {
+      const address = contactQuery.trim();
+      if (!/^[^@\s,<>]+@[^@\s,<>]+$/.test(address)) { composeError = 'Enter a single email address.'; return; }
+      return openChat(`compose:${crypto.randomUUID()}:${address}`, address);
+    }
     const digits = typedDigits;
     if (!digits) {
       composeError = 'Enter the full number with country code, e.g. +974 8899 8899';
@@ -332,7 +462,7 @@
   function onSearchKey(e: KeyboardEvent) {
     if (e.key !== 'Enter' || composeModal !== 'contact' || composeBusy) return;
     e.preventDefault();
-    if (queryIsPhone && typedDigits) void startChatFromQuery();
+    if (composeAccount?.connector_id === 'email' || (queryIsPhone && typedDigits)) void startChatFromQuery();
     else if (filteredContacts.length === 1) void startChatWith(filteredContacts[0]);
   }
 
@@ -421,11 +551,7 @@
   }
 
   function matchPreview(hit: SearchMessageHit): string {
-    const text = hit.matched_filename ?? hit.message.body;
-    const match = text.toLowerCase().indexOf(searchQuery.trim().toLowerCase());
-    const start = Math.max(0, match - 28);
-    const end = start + 96;
-    return `${start ? '…' : ''}${text.slice(start, end)}${text.length > end ? '…' : ''}`;
+    return matchSnippet(hit.matched_filename ?? hit.message.body, searchQuery);
   }
 
   function submitSearchKey(event: KeyboardEvent) {
@@ -469,12 +595,50 @@
   });
 </script>
 
+{#snippet searchAllButton()}
+  {#if searchFiltered}
+    <button
+      class="search-all"
+      class:active={searchAll}
+      aria-pressed={searchAll}
+      onclick={onsearchall}
+      title={searchAll ? 'Searching all networks. Click to search only this view.' : 'Search all networks'}
+      aria-label="Search all networks"
+      type="button"
+    >
+      All
+    </button>
+  {/if}
+{/snippet}
+
+{#snippet newMenuContent()}
+  {#if newMenuMode === 'email'}
+    <button type="button" role="menuitem" onclick={() => void openNewEmail()}>Mail</button>
+    <button type="button" role="menuitem" onclick={openNewEvent}>Event</button>
+  {:else if newMenuMode === 'chat'}
+    <button type="button" role="menuitem" onclick={() => openCompose('contact')}>Chat</button>
+    <button type="button" role="menuitem" onclick={() => openCompose('group')}>Group</button>
+  {:else}
+    <button type="button" role="menuitem" onclick={() => openCompose('group')}>Group</button>
+    <button type="button" role="menuitem" onclick={() => openCompose('contact')}>Contact</button>
+  {/if}
+{/snippet}
+
 {#snippet convRow(conv: Conversation, open = () => onselect(conv.id))}
   {@const account = accountFor(conv.account_id)}
+  {@const isEmail = account?.connector_id === 'email'}
   {@const accountLabel = searchAcrossAccounts ? account?.name : undefined}
-  {@const previewText = listPreview(conv.last_message_preview)}
-  {@const draftText = (drafts[conv.id] ?? '').trim()}
-  {@const previewLine = previewText ? previewSenderPrefix(conv) + previewText : ''}
+  {@const rawPreviewText = listPreview(conv.last_message_preview)}
+  {@const previewText = isEmail ? emailPreviewText(rawPreviewText) || rawPreviewText : rawPreviewText}
+  {@const titleText = isEmail ? emailListTitle(conv) : displayTitle(conv)}
+  {@const emailSubject = isEmail ? emailListSubject(conv) : ''}
+  {@const draftDisplay = drafts[conv.id] ?? ''}
+  {@const previewLine = isEmail
+    ? emailSubject
+    : previewText
+      ? previewSenderPrefix(conv) + previewText
+      : ''}
+  {@const avatarLabel = isEmail ? emailAvatarLabel(conv) : titleText}
   <button
     class="conv-item"
     class:selected={selectedId === conv.id}
@@ -491,11 +655,11 @@
     }}
   >
     <div class="avatar-wrap">
-      <div class="avatar" style="background: {avatarColor(displayTitle(conv))}">
+      <div class="avatar" style="background: {avatarColor(avatarLabel)}">
         {#if conversationAvatar(conv)}
           <img class="avatar-img" src={conversationAvatar(conv) ?? ''} alt="" />
         {:else}
-          {getInitials(displayTitle(conv))}
+          {getInitials(avatarLabel)}
         {/if}
       </div>
       {#if conv.pinned}
@@ -514,7 +678,7 @@
     <div class="content">
       <div class="row">
         <span class="title-row">
-          <span class="title">{displayTitle(conv)}</span>
+          <span class="title" use:marquee title={titleText}><span>{titleText}</span></span>
           {#if conv.conversation_type === 'direct' && (conv.metadata?.names as Record<string, string> | undefined)?.verified}
             <span class="business-icon" title="WhatsApp business account" aria-label="WhatsApp business account">▣</span>
           {/if}
@@ -527,8 +691,8 @@
         {/if}
       </div>
       <div class="row preview-row">
-        {#if draftText}
-          <span class="preview" use:marquee title={draftText}><span><span class="draft-label">Draft:</span> {draftText.replace(/\s+/g, ' ')}</span></span>
+        {#if drafts[conv.id] !== undefined}
+          <span class="preview" use:marquee title={draftDisplay}><span><span class="draft-label">Draft:</span> {draftDisplay || (isEmail ? 'Email draft' : '…')}</span></span>
         {:else}
           {#if previewText && conv.last_message_from_me != null}
             <PreviewDirection fromMe={conv.last_message_from_me} />
@@ -543,29 +707,20 @@
 
 {#snippet filterChips(extraClass: string)}
   {#if onaccountselect && networkFilters.length > 0}
-    <div class="filters {extraClass}" role="tablist" aria-label="Filter by network">
-      <button
-        class="filter-chip"
-        class:active={selectedAccountId === null}
-        role="tab"
-        aria-selected={selectedAccountId === null}
-        onclick={() => onaccountselect(null)}
-        type="button"
-      >
-        All
-      </button>
+    <div class="filters {extraClass}" role="group" aria-label="Filter by network">
       {#each networkFilters as filter (filter.connectorId)}
         <button
-          class="filter-chip"
-          class:active={isFilterActive(filter.accountId)}
-          role="tab"
-          aria-selected={isFilterActive(filter.accountId)}
+          class="filter-chip icon-only"
+          class:active={isFilterActive(filter.connectorId)}
+          role="checkbox"
+          aria-checked={isFilterActive(filter.connectorId)}
+          aria-label={filter.label}
+          title={filter.label}
           style="--chip-color: {CONNECTOR_COLORS[filter.connectorId] ?? '#888'}"
-          onclick={() => onaccountselect(filter.accountId)}
+          onclick={() => (ontogglenetwork ? ontogglenetwork(filter.connectorId) : onaccountselect(filter.accountId))}
           type="button"
         >
-          <NetworkIcon connectorId={filter.connectorId} size={14} />
-          {filter.label}
+          <NetworkIcon connectorId={filter.connectorId} size={18} />
         </button>
       {/each}
     </div>
@@ -602,8 +757,7 @@
             </button>
             {#if newMenuOpen}
               <div class="new-menu" role="menu">
-                <button type="button" role="menuitem" onclick={() => openCompose('group')}>Group</button>
-                <button type="button" role="menuitem" onclick={() => openCompose('contact')}>Contact</button>
+                {@render newMenuContent()}
               </div>
             {/if}
           </div>
@@ -625,13 +779,14 @@
         <input
           bind:this={searchInputEl}
           type="text"
-          placeholder="Search conversations"
+          placeholder={searchPlaceholder}
           value={searchQuery}
           oninput={(e) => onsearch(e.currentTarget.value)}
           onkeydown={submitSearchKey}
           aria-label="Search conversations"
           data-inbox-search
         />
+        {@render searchAllButton()}
         <button class="search-close" onclick={closeSearch} aria-label="Close search" type="button">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
@@ -669,8 +824,7 @@
               </button>
               {#if newMenuOpen}
                 <div class="new-menu" role="menu">
-                  <button type="button" role="menuitem" onclick={() => openCompose('group')}>Group</button>
-                  <button type="button" role="menuitem" onclick={() => openCompose('contact')}>Contact</button>
+                  {@render newMenuContent()}
                 </div>
               {/if}
             </div>
@@ -685,7 +839,7 @@
         <input
           bind:this={desktopSearchInputEl}
           type="text"
-          placeholder="Search conversations"
+          placeholder={searchPlaceholder}
           value={searchQuery}
           oninput={(e) => onsearch(e.currentTarget.value)}
           onkeydown={submitSearchKey}
@@ -704,13 +858,8 @@
             </svg>
           </button>
         {/if}
+        {@render searchAllButton()}
       </label>
-      {#if searchQuery}
-        <div class="search-scope">
-          <button type="button" class:active={searchScope === 'global'} onclick={() => onsearchscope?.('global')}>All</button>
-          <button type="button" class:active={searchScope === 'account'} disabled={!selectedAccountId} onclick={() => onsearchscope?.('account')}>This network</button>
-        </div>
-      {/if}
     </div>
   </header>
 
@@ -767,7 +916,7 @@
           <input
             class="compose-input compose-search"
             type="text"
-            placeholder={composeModal === 'group' ? 'Search contacts' : 'Search contacts or enter a number'}
+            placeholder={composeModal === 'group' ? 'Search contacts' : composeAccount?.connector_id === 'email' ? 'Recipient email address' : 'Search contacts or enter a number'}
             aria-label="Search contacts"
             bind:value={contactQuery}
             oninput={() => (composeError = null)}
@@ -775,7 +924,8 @@
             disabled={composeBusy}
             use:focusOnMount={composeModal === 'contact'}
           />
-          <label class="compose-toggle" title="Also list people you only share a group with">
+          {#if composeAccount?.connector_id !== 'email'}
+          <label class="compose-toggle"  title="Also list people you only share a group with">
             <input
               type="checkbox"
               checked={includeUnknown}
@@ -783,7 +933,11 @@
             />
             <span>Include unknown group members</span>
           </label>
+          {/if}
         </div>
+        {#if composeAccount?.connector_id === 'email'}
+          <p class="compose-hint">Write the subject on the first line and the message below it.</p>
+        {:else}
         <div class="compose-list">
           {#each filteredContacts as contact (contact.id)}
             {@const title = contactTitle(contact)}
@@ -825,6 +979,7 @@
             <p class="compose-empty">Showing {filteredContacts.length} of {matchingContacts.length}. Keep typing to narrow the list.</p>
           {/if}
         </div>
+        {/if}
         {#if composeError}
           <p class="compose-error" role="alert">{composeError}</p>
         {/if}
@@ -833,6 +988,8 @@
             <button type="button" class="compose-submit" onclick={submitGroup} disabled={composeBusy}>
               Create group
             </button>
+          {:else if composeAccount?.connector_id === 'email'}
+            <button type="button" class="compose-submit" onclick={startChatFromQuery} disabled={composeBusy}>Write email</button>
           {:else if queryIsPhone}
             <button
               type="button"
@@ -848,6 +1005,13 @@
     </div>
   {/if}
 
+  {#if mailView && mailFolders.length > 0}
+    <MailFolderBar
+      folders={mailFolders}
+      selectedId={selectedFolderId}
+      onselect={(id) => onfolderselect?.(id)}
+    />
+  {/if}
   {#if folders.length > 0}
     <FolderBar {folders} selectedId={selectedFolderId} onselect={(id) => onfolderselect?.(id)} />
   {/if}
@@ -859,16 +1023,19 @@
       role="group"
       aria-label="Pinned conversations"
       onwheel={onPinnedWheel}
+      use:dragScroll
     >
       {#each pinnedConversations as conv (conv.id)}
         {@const account = accountFor(conv.account_id)}
+        {@const pinTitle = listTitle(conv)}
+        {@const pinAvatarLabel = account?.connector_id === 'email' ? emailAvatarLabel(conv) : pinTitle}
         <button
           type="button"
           class="pin-item"
           class:selected={selectedId === conv.id}
           class:unread={conv.unread_count > 0}
           class:muted={conv.muted}
-          title={displayTitle(conv)}
+          title={pinTitle}
           onclick={() => onselect(conv.id)}
           oncontextmenu={(e) => {
             e.preventDefault();
@@ -876,11 +1043,11 @@
           }}
         >
           <span class="avatar-wrap">
-            <span class="pin-avatar" style="background: {avatarColor(displayTitle(conv))}">
+            <span class="pin-avatar" style="background: {avatarColor(pinAvatarLabel)}">
               {#if conversationAvatar(conv)}
                 <img class="avatar-img" src={conversationAvatar(conv) ?? ''} alt="" loading="lazy" />
               {:else}
-                {getInitials(displayTitle(conv))}
+                {getInitials(pinAvatarLabel)}
               {/if}
             </span>
             {#if account && !selectedAccountId}
@@ -896,7 +1063,7 @@
               <span class="unread-badge pin-badge">{conv.unread_count > 99 ? '99+' : conv.unread_count}</span>
             {/if}
           </span>
-          <span class="pin-name" use:marquee><span>{displayTitle(conv)}</span></span>
+          <span class="pin-name" use:marquee><span>{pinTitle}</span></span>
           {#if account && !selectedAccountId}
             <span class="pin-accent" style="--account-color: {accountColor(account)}" aria-hidden="true"></span>
           {/if}
@@ -911,6 +1078,9 @@
     {/if}
 
     {#if searchQuery}
+      {#if searchNameHits.length > 0}
+        <div class="section-label section-label-desktop">Contacts and chats</div>
+      {/if}
       {#each searchNameHits as hit ('conversation' in hit ? hit.conversation.id : hit.contact.id)}
         {#if 'conversation' in hit}
           {@render convRow(hit.conversation, () => onsearchname?.(hit))}
@@ -942,11 +1112,8 @@
 
     {#if searchMessageHits.length > 0}
       {#each searchMessageHits as hit, index (hit.message.id)}
-        {#if index === 0 && !hit.matched_filename}
-          <div class="section-label section-label-desktop">Messages</div>
-        {/if}
-        {#if hit.matched_filename && !searchMessageHits[index - 1]?.matched_filename}
-          <div class="section-label section-label-desktop">Files and media</div>
+        {#if index === 0 || hit.typo !== searchMessageHits[index - 1].typo}
+          <div class="section-label section-label-desktop">{hit.typo ? 'Similar spelling' : 'Messages'}</div>
         {/if}
         {@const account = accountFor(hit.conversation.account_id)}
         {@const accountLabel = searchAcrossAccounts ? account?.name : undefined}
@@ -958,20 +1125,21 @@
           onclick={() => onsearchhit?.(hit)}
         >
           <span class="search-hit-head">
-            <span class="search-hit-title">{displayTitle(hit.conversation)}</span>
+            <span class="search-hit-title">{listTitle(hit.conversation)}</span>
             {#if accountLabel}
               <span class="account-chip" title={accountLabel}>{accountLabel}</span>
             {/if}
+            <span class="search-hit-time">{formatTime(hit.message.timestamp, datetimeFormat)}</span>
           </span>
-          <span class="search-hit-body">{matchPreview(hit)}</span>
+          <span class="search-hit-body">{hit.matched_filename ? '📎 ' : ''}{matchPreview(hit)}</span>
         </button>
       {/each}
     {/if}
 
     {#if searchError}
       <div class="list-loading" role="alert">{searchError}</div>
-    {:else if searchLoading}
-      <div class="list-loading" role="status">Searching…</div>
+    {:else if searchStage !== 'idle'}
+      <div class="list-loading" role="status">{searchStage === 'mail' ? 'Searching the mail server…' : 'Searching…'}</div>
     {:else if searchQuery.trim() ? searchNameHits.length === 0 && searchMessageHits.length === 0 : !searchQuery && conversations.length === 0}
       <div class="empty">
         <div class="empty-icon">
@@ -1005,26 +1173,39 @@
     overflow: hidden;
   }
 
-  .search-scope {
-    display: flex;
-    gap: 6px;
-    padding: 0 4px 4px;
-  }
-
-  .search-scope button {
+  .search-all {
+    flex-shrink: 0;
     border: 1px solid var(--border-subtle);
-    background: var(--bg-hover);
+    background: transparent;
     border-radius: 999px;
-    padding: 4px 10px;
+    padding: 3px 10px;
     font-size: 11px;
+    font-weight: 600;
     cursor: pointer;
     color: var(--text-muted);
+    touch-action: manipulation;
   }
 
-  .search-scope button.active {
+  .search-all:hover {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+
+  .search-all.active {
     background: var(--accent);
     color: var(--text-on-accent, var(--primary-foreground, #ffffff));
     border-color: transparent;
+  }
+
+  .search-hit-time {
+    flex-shrink: 0;
+    margin-left: auto;
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .search-hit-head .account-chip + .search-hit-time {
+    margin-left: 0;
   }
 
   .search-hit-row {
@@ -1453,6 +1634,12 @@
 
   .filter-chip:active {
     background: var(--bg-hover);
+  }
+
+  .filter-chip.icon-only {
+    padding: 0;
+    width: 36px;
+    justify-content: center;
   }
 
   .filter-chip.active {
@@ -1925,8 +2112,13 @@
     color: var(--text);
     white-space: nowrap;
     overflow: hidden;
-    text-overflow: ellipsis;
     letter-spacing: -0.01em;
+    min-width: 0;
+  }
+
+  .title > span {
+    display: inline-block;
+    min-width: max-content;
   }
 
   .conv-item.unread .title {
@@ -1968,15 +2160,19 @@
   .preview > span { display: inline-block; min-width: max-content; }
   .draft-label { color: var(--danger, #e5484d); font-weight: 600; }
 
-  /* The preview scrolls only while its row is hovered or focused, so no marquee runs at rest. */
+  /* The title and preview scroll only while their row is hovered or focused, so no marquee
+     runs at rest. */
   .conv-item:hover .preview:global(.overflowing) > span,
-  .conv-item:focus-visible .preview:global(.overflowing) > span {
+  .conv-item:focus-visible .preview:global(.overflowing) > span,
+  .conv-item:hover .title:global(.overflowing) > span,
+  .conv-item:focus-visible .title:global(.overflowing) > span {
     animation: marquee var(--marquee-duration) linear infinite;
   }
 
-  /* No hover on touch screens: let the selected chat's long preview scroll instead. */
+  /* No hover on touch screens: let the selected chat's long title and preview scroll instead. */
   @media (hover: none) {
-    .conv-item.selected .preview:global(.overflowing) > span {
+    .conv-item.selected .preview:global(.overflowing) > span,
+    .conv-item.selected .title:global(.overflowing) > span {
       animation: marquee var(--marquee-duration) linear infinite;
     }
   }
@@ -2095,6 +2291,10 @@
       min-height: 44px;
     }
 
+    .filter-chip.icon-only {
+      width: 44px;
+    }
+
     .list {
       padding: 2px 0 8px;
     }
@@ -2140,6 +2340,7 @@
 
   @media (prefers-reduced-motion: reduce) {
     .preview:global(.overflowing) > span { animation: none; }
+    .title:global(.overflowing) > span { animation: none; }
     .pin-item:hover .pin-name:global(.overflowing) > span,
     .pin-item:focus-visible .pin-name:global(.overflowing) > span,
     .pin-item.selected .pin-name:global(.overflowing) > span {

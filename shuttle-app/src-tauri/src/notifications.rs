@@ -125,13 +125,7 @@ fn platform_name(connector_id: &str) -> String {
 }
 
 fn show(title: &str, context: Option<&str>, body: &str) {
-    tracing::info!(
-        target: "shuttle::notification",
-        title = %title,
-        context = context.unwrap_or_default(),
-        body = %body,
-        "desktop notification"
-    );
+    tracing::debug!(target: "shuttle::notification", "desktop notification shown");
     let preview: String = body.chars().take(180).collect();
     // The Linux notification spec has no subtitle line, so there the context leads the body.
     #[cfg(not(any(windows, target_os = "macos")))]

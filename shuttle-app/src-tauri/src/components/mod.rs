@@ -8,16 +8,22 @@ pub use registry::InstalledComponent;
 
 use crate::connectors::AppEvent;
 use install::{
-    download_file, extract_archive, finalize_native_layout, install_path_for_component,
-    normalize_python_runtime, verify_sha256,
+    download_file, extract_archive, finalize_native_layout, find_installed_native,
+    install_path_for_component, normalize_python_runtime, remove_path, sha256_file, swap_in_dir,
+    verify_sha256,
 };
-use manifest::{manifest_cache_path, manifest_url};
+use manifest::{manifest_cache_path, manifest_url, ManifestArtifact};
 use parking_lot::Mutex;
-use python::{detect_system_python, find_managed_python, python_deps_dir, python_version};
+use python::{
+    detect_system_python, fbchat_pin_satisfied, fbchat_version_in, find_managed_python,
+    python_deps_dir, python_version,
+};
 use registry::Registry as ComponentRegistry;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -63,6 +69,7 @@ const CONNECTORS: &[ConnectorComponents] = &[
             "script:shuttle_ipc",
             "python-runtime",
             "native:tdlib",
+            "python:deps:telegram-calls",
         ],
     },
     ConnectorComponents {
@@ -98,9 +105,21 @@ const CONNECTORS: &[ConnectorComponents] = &[
     ConnectorComponents {
         id: "email",
         label: "Email",
-        components: &["script:email", "script:shuttle_ipc", "python-runtime"],
+        components: &["native:email"],
     },
 ];
+
+/// Components a network can run without. A platform with no build leaves them out of the
+/// manifest (ntgcalls has no wheel for macOS Intel or Windows arm64), and the connector installs
+/// and starts anyway: only the feature that needs the pack reports itself unavailable. A
+/// download that fails here is logged and skipped, never allowed to stop the network.
+const BEST_EFFORT_COMPONENTS: &[&str] = &["python:deps:telegram-calls"];
+
+/// How long connector start waits before it tries a failed manifest fetch again.
+const MANIFEST_RETRY: Duration = Duration::from_secs(300);
+
+/// A manifest is a small JSON file; a stalled request must not hold up a connector start.
+const MANIFEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One component row of the About page. `size` stays `None` when the manifest is out of reach,
 /// so an offline machine still gets a full list instead of an error page.
@@ -122,6 +141,18 @@ pub struct ConnectorComponentStatus {
     pub components: Vec<ComponentStatus>,
 }
 
+/// What is on disk for a native component, judged against the manifest for this app version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComponentPresence {
+    /// Nothing at the install location.
+    Missing,
+    /// A file is here, but it is not the build this version publishes.
+    Stale,
+    /// The published build, or nothing to compare against (offline, or not published for this
+    /// platform), so the connector can use it.
+    Ready,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ComponentsOverview {
     pub platform: String,
@@ -136,8 +167,18 @@ pub struct ComponentManager {
     components_root: PathBuf,
     registry_path: PathBuf,
     registry: Mutex<ComponentRegistry>,
+    /// Last hash computed for an installed file, keyed by path and the stamp it was read at, so
+    /// a component that stays stale (a download that keeps failing) is not re-hashed on every
+    /// connector start.
+    file_hashes: Mutex<HashMap<String, (u128, u64, String)>>,
     http: reqwest::Client,
     cancel_flag: Arc<AtomicBool>,
+    /// When a manifest fetch failed, connector start keeps using the files on disk and waits
+    /// before trying again instead of stalling every account.
+    manifest_retry_at: Mutex<Option<Instant>>,
+    /// This version's manifest is fetched once per run: the URL carries the app version, so a
+    /// later fetch returns the same file.
+    manifest_fresh: AtomicBool,
     event_tx: broadcast::Sender<AppEvent>,
 }
 
@@ -153,8 +194,11 @@ impl ComponentManager {
             components_root,
             registry_path,
             registry: Mutex::new(registry),
+            file_hashes: Mutex::new(HashMap::new()),
             http: reqwest::Client::new(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            manifest_retry_at: Mutex::new(None),
+            manifest_fresh: AtomicBool::new(false),
             event_tx,
         }
     }
@@ -189,20 +233,177 @@ impl ComponentManager {
         CONNECTORS.iter().find(|row| row.id == connector_id)
     }
 
+    fn is_best_effort(id: &str) -> bool {
+        BEST_EFFORT_COMPONENTS.contains(&id)
+    }
+
     fn component_label(id: &str) -> String {
         match id {
             "python-runtime" => "Python runtime".into(),
+            "native:email" => "Email (Pimalaya)".into(),
             "native:gowa" => "WhatsApp helper (GOWA)".into(),
             "native:tdlib" => "Telegram library (TDLib)".into(),
             "native:signal-cli" => "Signal CLI".into(),
             "python:deps:messenger" => "Messenger libraries".into(),
             "python:deps:instagram" => "Instagram libraries".into(),
+            "python:deps:telegram-calls" => "Telegram call libraries".into(),
             id if id.starts_with("script:") => {
                 let name = id.strip_prefix("script:").unwrap_or(id);
                 format!("{} connector", capitalize(name))
             }
             other => other.to_string(),
         }
+    }
+
+    /// The manifest cached for this exact app version. An update leaves the old one behind until
+    /// something fetches the new one.
+    fn cached_manifest(&self) -> Option<Manifest> {
+        let manifest = Manifest::load(&manifest_cache_path(&self.components_root)).ok()?;
+        (manifest.shuttle_version == env!("CARGO_PKG_VERSION")).then_some(manifest)
+    }
+
+    /// Connector start is where an update has to catch a native binary the connector needs
+    /// (GOWA must encrypt), so the cached manifest is refreshed before the fast path runs.
+    /// Offline, the files on disk keep starting connectors and the next try waits.
+    fn refresh_manifest_sync(&self) {
+        if !self.should_refresh_manifest() {
+            return;
+        }
+        match self.load_manifest_sync() {
+            Ok(_) => self.manifest_fetched(),
+            Err(_) => self.manifest_fetch_failed(),
+        }
+    }
+
+    async fn refresh_manifest_async(&self) {
+        if !self.should_refresh_manifest() {
+            return;
+        }
+        match self.fetch_manifest().await {
+            Ok(_) => self.manifest_fetched(),
+            Err(_) => self.manifest_fetch_failed(),
+        }
+    }
+
+    fn should_refresh_manifest(&self) -> bool {
+        !self.manifest_fresh.load(Ordering::SeqCst)
+            && !self
+                .manifest_retry_at
+                .lock()
+                .is_some_and(|at| at > Instant::now())
+    }
+
+    fn manifest_fetched(&self) {
+        self.manifest_fresh.store(true, Ordering::SeqCst);
+        *self.manifest_retry_at.lock() = None;
+    }
+
+    fn manifest_fetch_failed(&self) {
+        *self.manifest_retry_at.lock() = Some(Instant::now() + MANIFEST_RETRY);
+    }
+
+    fn connector_has_native_component(&self, connector_id: &str) -> bool {
+        Self::connector_component_ids(connector_id)
+            .iter()
+            .any(|id| id.starts_with("native:") && !dev_component_exists(id))
+    }
+
+    /// A native component matches when the record says its bytes are the ones this version
+    /// publishes. The archive hash catches a different build; the payload hash catches a
+    /// binary that a new release only repacked. An install from before either was recorded is
+    /// hashed once and adopted when it matches, so only a build that actually changed, such as
+    /// a stock GOWA that cannot encrypt, downloads again.
+    fn native_presence(&self, id: &str, manifest: Option<&Manifest>) -> ComponentPresence {
+        let entry = self.registry.lock().components.get(id).cloned();
+        let Some(path) = entry
+            .as_ref()
+            .map(|c| PathBuf::from(&c.path))
+            .filter(|p| p.exists())
+            .or_else(|| find_installed_native(&self.components_root, id))
+        else {
+            return ComponentPresence::Missing;
+        };
+        let Some(manifest) = manifest else {
+            return ComponentPresence::Ready;
+        };
+        let Some(artifact) = manifest.artifact(platform_key(), id) else {
+            return ComponentPresence::Ready;
+        };
+        if let (Some(recorded), Some(published)) = (
+            entry.as_ref().and_then(|c| c.payload_sha256.as_deref()),
+            artifact.payload_sha256.as_deref(),
+        ) {
+            return if hashes_match(recorded, published) {
+                ComponentPresence::Ready
+            } else {
+                ComponentPresence::Stale
+            };
+        }
+        let archive_matches = entry
+            .as_ref()
+            .and_then(|c| c.sha256.as_deref())
+            .is_some_and(|recorded| hashes_match(recorded, &artifact.sha256));
+        if archive_matches {
+            if artifact.payload_sha256.is_some() {
+                self.adopt_native(id, &path, artifact, manifest);
+            }
+            return ComponentPresence::Ready;
+        }
+        let Ok(actual) = self.hash_installed(&path) else {
+            return ComponentPresence::Stale;
+        };
+        let expected = artifact
+            .payload_sha256
+            .as_deref()
+            .unwrap_or(&artifact.sha256);
+        if hashes_match(&actual, expected) {
+            self.adopt_native(id, &path, artifact, manifest);
+            ComponentPresence::Ready
+        } else {
+            ComponentPresence::Stale
+        }
+    }
+
+    /// A native binary is tens of megabytes, so its hash is remembered until the file changes.
+    fn hash_installed(&self, path: &Path) -> Result<String, String> {
+        let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
+        let stamp = metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        let key = path.to_string_lossy().into_owned();
+        if let Some((cached_stamp, cached_len, hash)) = self.file_hashes.lock().get(&key) {
+            if *cached_stamp == stamp && *cached_len == metadata.len() {
+                return Ok(hash.clone());
+            }
+        }
+        let hash = sha256_file(path)?;
+        self.file_hashes
+            .lock()
+            .insert(key, (stamp, metadata.len(), hash.clone()));
+        Ok(hash)
+    }
+
+    /// Records an install the manifest just confirmed, so the next check compares strings.
+    fn adopt_native(
+        &self,
+        id: &str,
+        path: &Path,
+        artifact: &ManifestArtifact,
+        manifest: &Manifest,
+    ) {
+        let mut registry = self.registry.lock();
+        registry.mark(
+            id,
+            path.to_path_buf(),
+            Some(artifact.sha256.clone()),
+            artifact.payload_sha256.clone(),
+            "managed",
+            managed_version(artifact, &manifest.shuttle_version),
+        );
+        // A check that cannot write the record only repeats the hash next time.
+        let _ = registry.save(&self.registry_path);
     }
 
     fn resolve_requirements(&self, connector_id: &str) -> Result<ConnectorRequirements, String> {
@@ -230,8 +431,10 @@ impl ComponentManager {
             let optional = id == "python-runtime" && detect_system_python().is_some();
             let installed = if id == "python-runtime" {
                 self.python_runtime_ready()
+            } else if id.starts_with("native:") {
+                self.native_presence(id, Some(&manifest)) == ComponentPresence::Ready
             } else {
-                self.registry.lock().is_installed(id)
+                self.registry.lock().is_installed(id) && self.deps_pin_ok(id)
             };
             let (size, label) = if installed {
                 (0, Self::component_label(id))
@@ -242,17 +445,23 @@ impl ComponentManager {
                 (artifact.size, Self::component_label(id))
             } else if dev_component_exists(id) {
                 (0, Self::component_label(id))
+            } else if Self::is_best_effort(id) {
+                (0, Self::component_label(id))
             } else {
                 return Err(format!(
                     "Component {id} not available for platform {platform}"
                 ));
             };
+            let missing_here = manifest.artifact(platform, id).is_none();
             components.push(ComponentRequirement {
                 id: id.to_string(),
                 label,
                 size,
-                installed: installed || optional || dev_component_exists(id),
-                optional,
+                installed: installed
+                    || optional
+                    || dev_component_exists(id)
+                    || (missing_here && Self::is_best_effort(id)),
+                optional: optional || (missing_here && Self::is_best_effort(id)),
             });
         }
         Ok(ConnectorRequirements {
@@ -288,12 +497,18 @@ impl ComponentManager {
                     .iter()
                     .map(|id| {
                         let artifact = manifest.as_ref().and_then(|m| m.artifact(platform, id));
-                        let optional = *id == "python-runtime" && !python_ready && !python_system;
+                        let optional = (*id == "python-runtime" && !python_ready && !python_system)
+                            || (artifact.is_none() && Self::is_best_effort(id));
                         let managed = registry.components.get(*id);
                         let installed = if *id == "python-runtime" {
                             python_ready || python_system
+                        } else if id.starts_with("native:") {
+                            dev_component_exists(id)
+                                || self.native_presence(id, manifest.as_ref())
+                                    == ComponentPresence::Ready
                         } else {
-                            registry.is_installed(id) || dev_component_exists(id)
+                            (registry.is_installed(id) && self.deps_pin_ok(id))
+                                || dev_component_exists(id)
                         };
                         ComponentStatus {
                             id: (*id).to_string(),
@@ -323,29 +538,75 @@ impl ComponentManager {
         }
     }
 
-    /// Every component of the network is already here, so it can start without the manifest:
-    /// offline, or when this version's components are not published.
+    /// Every component of the network is already here and matches this version's manifest, so it
+    /// can start without fetching one: offline, or when nothing changed. Reads the cached
+    /// manifest only; connector start refreshes an outdated cache before it lands here.
     fn nothing_to_install(&self, connector_id: &str) -> bool {
         let ids = Self::connector_component_ids(connector_id);
-        !ids.is_empty()
-            && ids.into_iter().all(|id| {
-                if id == "python-runtime" {
-                    self.python_runtime_ready() || detect_system_python().is_some()
-                } else {
-                    self.registry.lock().is_installed(id) || dev_component_exists(id)
-                }
-            })
+        if ids.is_empty() {
+            return false;
+        }
+        let manifest = if ids
+            .iter()
+            .any(|id| id.starts_with("native:") || Self::is_best_effort(id))
+        {
+            self.cached_manifest()
+        } else {
+            None
+        };
+        ids.into_iter().all(|id| {
+            if id == "python-runtime" {
+                self.python_runtime_ready() || detect_system_python().is_some()
+            } else if id.starts_with("native:") {
+                dev_component_exists(id)
+                    || self.native_presence(id, manifest.as_ref()) == ComponentPresence::Ready
+            } else if Self::is_best_effort(id) {
+                // Offline with no cached manifest, a pack this platform may not publish must not
+                // hold the network back; with one, its absence means a download is waiting.
+                (self.registry.lock().is_installed(id) && self.deps_pin_ok(id))
+                    || dev_component_exists(id)
+                    || manifest
+                        .as_ref()
+                        .is_none_or(|m| m.artifact(platform_key(), id).is_none())
+            } else {
+                (self.registry.lock().is_installed(id) && self.deps_pin_ok(id))
+                    || dev_component_exists(id)
+            }
+        })
+    }
+
+    /// A managed dependency pack counts as present only while it holds the version the connector
+    /// is written for. `python:deps:messenger` once shipped fbchat 2.x, which is installed but
+    /// has none of the 1.x API, so presence alone sent that account into a permanent import error.
+    /// Reads the pack on disk and never takes the registry lock.
+    fn deps_pin_ok(&self, id: &str) -> bool {
+        match id {
+            "python:deps:messenger" => python_deps_dir(&self.components_root, "messenger")
+                .is_some_and(|dir| fbchat_pin_satisfied(&dir)),
+            _ => true,
+        }
     }
 
     pub fn ensure_connector_installed(&self, connector_id: &str) -> Result<(), String> {
-        if dev_has_connector(connector_id) || self.nothing_to_install(connector_id) {
+        if dev_has_connector(connector_id) {
+            return Ok(());
+        }
+        if self.connector_has_native_component(connector_id) {
+            self.refresh_manifest_sync();
+        }
+        if self.nothing_to_install(connector_id) {
             return Ok(());
         }
         // Several accounts on one network start together; let one of them download, the rest then
         // find everything installed.
         static INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _installing = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let requirements = self.resolve_requirements(connector_id)?;
+        let requirements = match self.resolve_requirements(connector_id) {
+            Ok(requirements) => requirements,
+            // Offline with everything on disk: start with it rather than refuse to connect.
+            Err(_) if self.nothing_to_install(connector_id) => return Ok(()),
+            Err(e) => return Err(e),
+        };
         for component in requirements.components {
             if component.installed {
                 continue;
@@ -354,16 +615,31 @@ impl ComponentManager {
                 self.ensure_system_python_registered()?;
                 continue;
             }
-            self.install_component(&component.id)?;
+            if let Err(e) = self.install_component(&component.id) {
+                if !Self::is_best_effort(&component.id) {
+                    return Err(e);
+                }
+                tracing::warn!("{} stays unavailable: {e}", component.id);
+            }
         }
         Ok(())
     }
 
     pub async fn ensure_connector_installed_async(&self, connector_id: &str) -> Result<(), String> {
-        if dev_has_connector(connector_id) || self.nothing_to_install(connector_id) {
+        if dev_has_connector(connector_id) {
             return Ok(());
         }
-        let requirements = self.resolve_requirements(connector_id)?;
+        if self.connector_has_native_component(connector_id) {
+            self.refresh_manifest_async().await;
+        }
+        if self.nothing_to_install(connector_id) {
+            return Ok(());
+        }
+        let requirements = match self.resolve_requirements(connector_id) {
+            Ok(requirements) => requirements,
+            Err(_) if self.nothing_to_install(connector_id) => return Ok(()),
+            Err(e) => return Err(e),
+        };
         for component in requirements.components {
             if self.cancel_flag.load(Ordering::SeqCst) {
                 return Err("Component install cancelled".into());
@@ -375,7 +651,12 @@ impl ComponentManager {
                 self.ensure_system_python_registered()?;
                 continue;
             }
-            self.install_component_async(&component.id).await?;
+            if let Err(e) = self.install_component_async(&component.id).await {
+                if !Self::is_best_effort(&component.id) {
+                    return Err(e);
+                }
+                tracing::warn!("{} stays unavailable: {e}", component.id);
+            }
         }
         Ok(())
     }
@@ -397,6 +678,7 @@ impl ComponentManager {
             "python-runtime",
             path,
             None,
+            None,
             "system",
             python_version(&bin, &args),
         );
@@ -412,13 +694,8 @@ impl ComponentManager {
     }
 
     fn load_manifest_sync(&self) -> Result<Manifest, String> {
-        let cache = manifest_cache_path(&self.components_root);
-        if cache.exists() {
-            if let Ok(manifest) = Manifest::load(&cache) {
-                if manifest.shuttle_version == env!("CARGO_PKG_VERSION") {
-                    return Ok(manifest);
-                }
-            }
+        if let Some(manifest) = self.cached_manifest() {
+            return Ok(manifest);
         }
         let url = manifest_url().ok_or_else(|| {
             "Component manifest URL not configured (SHUTTLE_COMPONENTS_BASE_URL)".to_string()
@@ -426,6 +703,7 @@ impl ComponentManager {
         let response = block_on_anywhere(async {
             self.http
                 .get(&url)
+                .timeout(MANIFEST_TIMEOUT)
                 .send()
                 .await
                 .map_err(|e| format!("Failed to fetch manifest: {e}"))
@@ -436,9 +714,7 @@ impl ComponentManager {
                 response.status().as_u16()
             ));
         }
-        let body = block_on_anywhere(async {
-            response.text().await.map_err(|e| e.to_string())
-        })?;
+        let body = block_on_anywhere(async { response.text().await.map_err(|e| e.to_string()) })?;
         let manifest: Manifest =
             serde_json::from_str(&body).map_err(|e| format!("Invalid manifest JSON: {e}"))?;
         if manifest.schema != 1 {
@@ -451,18 +727,13 @@ impl ComponentManager {
                 env!("CARGO_PKG_VERSION")
             ));
         }
-        manifest.save(&cache)?;
+        manifest.save(&manifest_cache_path(&self.components_root))?;
         Ok(manifest)
     }
 
     async fn fetch_manifest(&self) -> Result<Manifest, String> {
-        let cache = manifest_cache_path(&self.components_root);
-        if cache.exists() {
-            if let Ok(manifest) = Manifest::load(&cache) {
-                if manifest.shuttle_version == env!("CARGO_PKG_VERSION") {
-                    return Ok(manifest);
-                }
-            }
+        if let Some(manifest) = self.cached_manifest() {
+            return Ok(manifest);
         }
         let url = manifest_url().ok_or_else(|| {
             "Component manifest URL not configured (SHUTTLE_COMPONENTS_BASE_URL)".to_string()
@@ -470,6 +741,7 @@ impl ComponentManager {
         let response = self
             .http
             .get(&url)
+            .timeout(MANIFEST_TIMEOUT)
             .send()
             .await
             .map_err(|e| format!("Failed to fetch manifest: {e}"))?;
@@ -492,7 +764,7 @@ impl ComponentManager {
                 env!("CARGO_PKG_VERSION")
             ));
         }
-        manifest.save(&cache)?;
+        manifest.save(&manifest_cache_path(&self.components_root))?;
         Ok(manifest)
     }
 
@@ -501,11 +773,13 @@ impl ComponentManager {
     }
 
     async fn install_component_async(&self, component_id: &str) -> Result<(), String> {
-        if component_id == "python-runtime"
-            && detect_system_python().is_some() {
-                return self.ensure_system_python_registered();
-            }
-        if self.registry.lock().is_installed(component_id) {
+        if component_id == "python-runtime" && detect_system_python().is_some() {
+            return self.ensure_system_python_registered();
+        }
+        if !component_id.starts_with("native:")
+            && self.registry.lock().is_installed(component_id)
+            && self.deps_pin_ok(component_id)
+        {
             return Ok(());
         }
         if dev_component_exists(component_id) {
@@ -513,12 +787,40 @@ impl ComponentManager {
         }
 
         let manifest = self.fetch_manifest().await?;
+        if component_id.starts_with("native:")
+            && self.native_presence(component_id, Some(&manifest)) == ComponentPresence::Ready
+        {
+            return Ok(());
+        }
         let platform = platform_key();
         let artifact = manifest
             .artifact(platform, component_id)
             .ok_or_else(|| format!("Component {component_id} missing for {platform}"))?
             .clone();
 
+        self.install_artifact(component_id, &artifact, &manifest.shuttle_version)
+            .await?;
+        if !self.deps_pin_ok(component_id) {
+            let found = python_deps_dir(&self.components_root, "messenger")
+                .and_then(|dir| fbchat_version_in(&dir))
+                .unwrap_or_else(|| "no fbchat".into());
+            return Err(format!(
+                "The downloaded {component_id} pack holds {found}, but Messenger needs fbchat \
+                 >=1.9.7,<2. Update Shuttle or try again later."
+            ));
+        }
+        Ok(())
+    }
+
+    /// Downloads, verifies and installs one artifact. A native component is staged beside its
+    /// install directory and swapped in, so the file that is already running stays put until the
+    /// new one is verified and extracted.
+    async fn install_artifact(
+        &self,
+        component_id: &str,
+        artifact: &ManifestArtifact,
+        manifest_version: &str,
+    ) -> Result<(), String> {
         self.emit_progress(component_id, 0, artifact.size, "starting");
 
         let temp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -533,27 +835,21 @@ impl ComponentManager {
         let cancel = self.cancel_flag.clone();
         let event_tx = self.event_tx.clone();
         let client = self.http.clone();
-        let artifact_for_download = artifact.clone();
 
-        download_file(
-            &client,
-            &artifact_for_download,
-            &archive_path,
-            move |update| {
-                if cancel.load(Ordering::SeqCst) {
-                    return;
-                }
-                let _ = event_tx.send(AppEvent {
-                    kind: "component.install.progress".into(),
-                    payload: serde_json::json!({
-                        "component_id": component_id_owned,
-                        "bytes_done": update.bytes_done,
-                        "bytes_total": update.bytes_total,
-                        "phase": update.phase,
-                    }),
-                });
-            },
-        )
+        download_file(&client, artifact, &archive_path, move |update| {
+            if cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            let _ = event_tx.send(AppEvent {
+                kind: "component.install.progress".into(),
+                payload: serde_json::json!({
+                    "component_id": component_id_owned,
+                    "bytes_done": update.bytes_done,
+                    "bytes_total": update.bytes_total,
+                    "phase": update.phase,
+                }),
+            });
+        })
         .await?;
 
         if self.cancel_flag.load(Ordering::SeqCst) {
@@ -564,46 +860,50 @@ impl ComponentManager {
         self.emit_progress(component_id, artifact.size, artifact.size, "extracting");
 
         let dest = install_path_for_component(&self.components_root, component_id);
-        if dest.exists() {
-            if dest.is_dir() {
-                std::fs::remove_dir_all(&dest).ok();
-            } else {
-                std::fs::remove_file(&dest).ok();
+        if component_id.starts_with("native:") {
+            let parent = dest
+                .parent()
+                .ok_or_else(|| format!("No install directory for {component_id}"))?;
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            let staging = tempfile::Builder::new()
+                .prefix(".component-")
+                .tempdir_in(parent)
+                .map_err(|e| e.to_string())?;
+            extract_archive(&archive_path, staging.path())?;
+            let staged = finalize_native_layout(component_id, staging.path())?;
+            let relative = staged
+                .strip_prefix(staging.path())
+                .map_err(|e| e.to_string())?
+                .to_path_buf();
+            let staging_path = staging.keep();
+            if let Err(e) = swap_in_dir(&staging_path, &dest) {
+                remove_path(&staging_path).ok();
+                return Err(e);
             }
+            let final_path = if relative.as_os_str().is_empty() {
+                dest
+            } else {
+                dest.join(relative)
+            };
+            self.record_install(component_id, final_path, artifact, manifest_version)?;
+            self.emit_progress(component_id, artifact.size, artifact.size, "complete");
+            return Ok(());
+        }
+
+        if dest.exists() {
+            remove_path(&dest).ok();
         }
 
         if component_id.starts_with("script:") {
-            let dest = install_path_for_component(&self.components_root, component_id);
-            if let Some(parent) = dest.parent() {
-                extract_archive(&archive_path, parent)?;
-            } else {
-                extract_archive(&archive_path, &dest)?;
+            match dest.parent() {
+                Some(parent) => extract_archive(&archive_path, parent)?,
+                None => extract_archive(&archive_path, &dest)?,
             }
-        } else if component_id == "python-runtime" {
-            extract_archive(&archive_path, &dest)?;
-            normalize_python_runtime(&dest)?;
-        } else if component_id.starts_with("python:deps:") {
-            extract_archive(&archive_path, &dest)?;
-        } else if component_id.starts_with("native:") {
-            extract_archive(&archive_path, &dest)?;
-            let final_path = finalize_native_layout(component_id, &dest)?;
-            let mut registry = self.registry.lock();
-            let managed_version = artifact
-                .version
-                .clone()
-                .or_else(|| Some(manifest.shuttle_version.clone()));
-            registry.mark(
-                component_id,
-                final_path,
-                Some(artifact.sha256.clone()),
-                "managed",
-                managed_version,
-            );
-            registry.save(&self.registry_path)?;
-            self.emit_progress(component_id, artifact.size, artifact.size, "complete");
-            return Ok(());
         } else {
             extract_archive(&archive_path, &dest)?;
+            if component_id == "python-runtime" {
+                normalize_python_runtime(&dest)?;
+            }
         }
 
         let installed_path = if component_id == "python-runtime" {
@@ -612,21 +912,28 @@ impl ComponentManager {
             dest
         };
 
-        let mut registry = self.registry.lock();
-        let managed_version = artifact
-            .version
-            .clone()
-            .or_else(|| Some(manifest.shuttle_version.clone()));
-        registry.mark(
-            component_id,
-            installed_path,
-            Some(artifact.sha256.clone()),
-            "managed",
-            managed_version,
-        );
-        registry.save(&self.registry_path)?;
+        self.record_install(component_id, installed_path, artifact, manifest_version)?;
         self.emit_progress(component_id, artifact.size, artifact.size, "complete");
         Ok(())
+    }
+
+    fn record_install(
+        &self,
+        component_id: &str,
+        path: PathBuf,
+        artifact: &ManifestArtifact,
+        manifest_version: &str,
+    ) -> Result<(), String> {
+        let mut registry = self.registry.lock();
+        registry.mark(
+            component_id,
+            path,
+            Some(artifact.sha256.clone()),
+            artifact.payload_sha256.clone(),
+            "managed",
+            managed_version(artifact, manifest_version),
+        );
+        registry.save(&self.registry_path)
     }
 
     fn emit_progress(&self, component_id: &str, done: u64, total: u64, phase: &str) {
@@ -644,6 +951,15 @@ impl ComponentManager {
     pub fn gowa_binary(&self) -> PathBuf {
         if let Ok(p) = std::env::var("SHUTTLE_GOWA_BIN") {
             return PathBuf::from(p);
+        }
+        // `tauri dev` runs the repo's patched GOWA, even beside a native:gowa component
+        // an installed build downloaded earlier (like connector_script above). Without
+        // this, a dev build kept starting the old component and new GOWA routes 404'd.
+        if cfg!(all(debug_assertions, not(test))) {
+            let dev = dev_path(&["gowa", "whatsapp"]);
+            if dev.is_file() {
+                return dev;
+            }
         }
         if let Some(path) = self.registry.lock().path_for("native:gowa") {
             return path;
@@ -688,6 +1004,13 @@ impl ComponentManager {
     }
 
     pub fn connector_script(&self, connector_id: &str) -> Result<PathBuf, String> {
+        if connector_id == "email" {
+            if dev_component_exists("native:email") {
+                return Ok(dev_email());
+            }
+            return find_installed_native(&self.components_root, "native:email")
+                .ok_or_else(|| "Install the native email connector first".into());
+        }
         let script_name = format!("{connector_id}-connector.py");
         // `tauri dev` runs the repo's connectors, even beside scripts an installed build downloaded.
         let dev = dev_path(&[&script_name]);
@@ -784,6 +1107,17 @@ impl ComponentManager {
     }
 }
 
+fn hashes_match(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+fn managed_version(artifact: &ManifestArtifact, manifest_version: &str) -> Option<String> {
+    artifact
+        .version
+        .clone()
+        .or_else(|| Some(manifest_version.to_string()))
+}
+
 fn tdlib_names() -> &'static [&'static str] {
     if cfg!(windows) {
         &["tdjson.dll", "libtdjson.dll"]
@@ -821,20 +1155,32 @@ fn dev_path(parts: &[&str]) -> PathBuf {
     path
 }
 
+fn dev_email() -> PathBuf {
+    let name = format!("shuttle-email-connector{}", std::env::consts::EXE_SUFFIX);
+    let root = dev_path(&["email-native", "target"]);
+    let debug = root.join("debug").join(&name);
+    if debug.is_file() {
+        debug
+    } else {
+        root.join("release").join(name)
+    }
+}
+
 fn dev_component_exists(component_id: &str) -> bool {
-    if !cfg!(debug_assertions) {
+    if !cfg!(all(debug_assertions, not(test))) {
         return false;
     }
     match component_id {
         "python-runtime" => {
             detect_system_python().is_some() || dev_path(&["python-runtime/current"]).exists()
         }
+        "native:email" => dev_email().is_file(),
         "native:gowa" => dev_path(&["gowa", "whatsapp"]).exists(),
         "native:tdlib" => tdlib_names()
             .iter()
             .any(|n| dev_path(&["tdlib", n]).exists()),
         "native:signal-cli" => dev_path(&["signal", "signal-cli"]).exists(),
-        "python:deps:messenger" | "python:deps:instagram" => {
+        "python:deps:messenger" | "python:deps:instagram" | "python:deps:telegram-calls" => {
             dev_path(&["python-runtime/current"]).exists()
         }
         id if id.starts_with("script:") => {
@@ -851,7 +1197,7 @@ fn dev_component_exists(component_id: &str) -> bool {
 }
 
 fn dev_has_connector(connector_id: &str) -> bool {
-    if !cfg!(debug_assertions) {
+    if !cfg!(all(debug_assertions, not(test))) {
         return false;
     }
     ComponentManager::connector_component_ids(connector_id)
@@ -903,9 +1249,538 @@ mod tests {
             .expect("connector row")
     }
 
+    /// Adds an installed script or runtime to the registry, leaving native components out.
+    fn write_installed(dir: &Path, id: &str, relative: &str) {
+        let registry_path = dir.join("components/installed.json");
+        let mut registry: serde_json::Value = std::fs::read_to_string(&registry_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_else(|| serde_json::json!({ "components": {} }));
+        let path = dir.join("components").join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"installed").unwrap();
+        registry["components"][id] = serde_json::json!({
+            "id": id,
+            "version": "0.9.0",
+            "sha256": null,
+            "path": path.to_string_lossy(),
+            "source": "managed",
+        });
+        std::fs::create_dir_all(dir.join("components")).unwrap();
+        std::fs::write(registry_path, registry.to_string()).unwrap();
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn native_manifest(id: &str, archive_sha: &str, payload_sha: Option<&str>) -> Manifest {
+        let mut artifacts = std::collections::HashMap::new();
+        artifacts.insert(
+            id.to_string(),
+            ManifestArtifact {
+                url: "https://example.invalid/native.tar.gz".into(),
+                sha256: archive_sha.into(),
+                size: 1,
+                version: None,
+                payload_sha256: payload_sha.map(str::to_string),
+            },
+        );
+        let mut platforms = std::collections::HashMap::new();
+        platforms.insert(platform_key().to_string(), artifacts);
+        Manifest {
+            schema: 1,
+            shuttle_version: env!("CARGO_PKG_VERSION").to_string(),
+            platforms,
+        }
+    }
+
+    fn native_file(dir: &Path, relative: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join("components").join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn write_native_record(
+        dir: &Path,
+        id: &str,
+        path: &Path,
+        sha256: Option<&str>,
+        payload_sha256: Option<&str>,
+    ) {
+        let components = dir.join("components");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"installed").unwrap();
+        let entry = serde_json::json!({
+            "id": id,
+            "version": "0.9.0",
+            "sha256": sha256,
+            "payload_sha256": payload_sha256,
+            "path": path.to_string_lossy(),
+            "source": "managed",
+        });
+        let raw = serde_json::json!({ "components": { id: entry } });
+        std::fs::create_dir_all(&components).unwrap();
+        std::fs::write(
+            components.join("installed.json"),
+            serde_json::to_string(&raw).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn native_archive(path: &str, payload: &[u8]) -> Vec<u8> {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, path, payload)
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    /// Serves one HTTP response so an install test runs the real download path.
+    fn serve_once(body: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        format!("http://{addr}/native-gowa.tar.gz")
+    }
+
     #[test]
-    fn overview_lists_every_network_with_its_components() {
+    fn a_legacy_native_file_the_manifest_does_not_publish_is_reinstalled() {
         let dir = tempfile::tempdir().unwrap();
+        let components = manager(dir.path());
+        native_file(dir.path(), "native/gowa/whatsapp", b"stock gowa");
+        let manifest = native_manifest(
+            "native:gowa",
+            "archive-sha",
+            Some(&sha256_hex(b"patched gowa")),
+        );
+        assert_eq!(
+            components.native_presence("native:gowa", Some(&manifest)),
+            ComponentPresence::Stale
+        );
+        assert!(
+            components.registry.lock().components.is_empty(),
+            "a check does not invent a record for a file it rejected"
+        );
+    }
+
+    #[test]
+    fn a_legacy_native_file_that_matches_the_manifest_is_adopted_without_a_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let components = manager(dir.path());
+        let payload = sha256_hex(b"patched gowa");
+        let file = native_file(dir.path(), "native/gowa/whatsapp", b"patched gowa");
+        let manifest = native_manifest("native:gowa", "archive-sha", Some(&payload));
+        assert_eq!(
+            components.native_presence("native:gowa", Some(&manifest)),
+            ComponentPresence::Ready
+        );
+        let registry = components.registry.lock();
+        let record = registry.components.get("native:gowa").expect("adopted");
+        assert_eq!(record.path, file.to_string_lossy());
+        assert_eq!(record.payload_sha256.as_deref(), Some(payload.as_str()));
+        assert_eq!(record.sha256.as_deref(), Some("archive-sha"));
+    }
+
+    #[test]
+    fn a_recorded_payload_that_differs_from_the_manifest_is_reinstalled() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("components/native/gowa/whatsapp");
+        write_native_record(
+            dir.path(),
+            "native:gowa",
+            &file,
+            Some("old-archive"),
+            Some(&sha256_hex(b"stock gowa")),
+        );
+        let components = manager(dir.path());
+        let manifest = native_manifest(
+            "native:gowa",
+            "new-archive",
+            Some(&sha256_hex(b"patched gowa")),
+        );
+        assert_eq!(
+            components.native_presence("native:gowa", Some(&manifest)),
+            ComponentPresence::Stale
+        );
+    }
+
+    #[test]
+    fn the_same_payload_under_a_new_archive_is_not_downloaded_again() {
+        // A release repacks every native archive, which moves its hash without changing bytes.
+        let dir = tempfile::tempdir().unwrap();
+        let payload = sha256_hex(b"patched gowa");
+        let file = dir.path().join("components/native/gowa/whatsapp");
+        write_native_record(
+            dir.path(),
+            "native:gowa",
+            &file,
+            Some("archive-0.9.0"),
+            Some(&payload),
+        );
+        let components = manager(dir.path());
+        let manifest = native_manifest("native:gowa", "archive-0.9.1", Some(&payload));
+        assert_eq!(
+            components.native_presence("native:gowa", Some(&manifest)),
+            ComponentPresence::Ready
+        );
+    }
+
+    #[test]
+    fn an_unchanged_archive_keeps_a_record_that_predates_payload_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = sha256_hex(b"patched gowa");
+        let file = dir.path().join("components/native/gowa/whatsapp");
+        write_native_record(dir.path(), "native:gowa", &file, Some("archive-sha"), None);
+        let components = manager(dir.path());
+        let manifest = native_manifest("native:gowa", "archive-sha", Some(&payload));
+        assert_eq!(
+            components.native_presence("native:gowa", Some(&manifest)),
+            ComponentPresence::Ready
+        );
+        let registry = components.registry.lock();
+        let record = registry.components.get("native:gowa").expect("record");
+        assert_eq!(record.payload_sha256.as_deref(), Some(payload.as_str()));
+    }
+
+    #[test]
+    fn a_missing_native_file_reads_as_missing_and_an_unreachable_manifest_keeps_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let components = manager(dir.path());
+        assert_eq!(
+            components.native_presence("native:gowa", None),
+            ComponentPresence::Missing
+        );
+        native_file(dir.path(), "native/gowa/whatsapp", b"stock gowa");
+        assert_eq!(
+            components.native_presence("native:gowa", None),
+            ComponentPresence::Ready
+        );
+    }
+
+    #[test]
+    fn email_download_installs_a_verified_standalone_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let components = manager(dir.path());
+        let payload = b"email executable";
+        let name = format!("email/shuttle-email-connector{}", std::env::consts::EXE_SUFFIX);
+        let archive = native_archive(&name, payload);
+        let artifact = ManifestArtifact {
+            url: serve_once(archive.clone()),
+            sha256: sha256_hex(&archive),
+            size: archive.len() as u64,
+            version: Some("0.1.0".into()),
+            payload_sha256: Some(sha256_hex(payload)),
+        };
+        tauri::async_runtime::block_on(components.install_artifact(
+            "native:email",
+            &artifact,
+            env!("CARGO_PKG_VERSION"),
+        ))
+        .unwrap();
+        let path = find_installed_native(&components.components_root, "native:email").unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), payload);
+    }
+
+    #[test]
+    fn installing_a_stale_native_replaces_it_and_records_both_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let components = manager(dir.path());
+        let legacy = native_file(dir.path(), "native/gowa/whatsapp", b"stock gowa");
+        let payload = b"patched gowa";
+        let archive = native_archive("gowa/whatsapp", payload);
+        let artifact = ManifestArtifact {
+            url: serve_once(archive.clone()),
+            sha256: sha256_hex(&archive),
+            size: archive.len() as u64,
+            version: Some("v9.12.0".into()),
+            payload_sha256: Some(sha256_hex(payload)),
+        };
+        tauri::async_runtime::block_on(components.install_artifact(
+            "native:gowa",
+            &artifact,
+            env!("CARGO_PKG_VERSION"),
+        ))
+        .unwrap();
+
+        let record = components
+            .registry
+            .lock()
+            .components
+            .get("native:gowa")
+            .cloned()
+            .expect("record");
+        assert_eq!(record.sha256.as_deref(), Some(artifact.sha256.as_str()));
+        assert_eq!(
+            record.payload_sha256.as_deref(),
+            Some(sha256_hex(payload).as_str())
+        );
+        assert_eq!(record.version.as_deref(), Some("v9.12.0"));
+        assert_eq!(std::fs::read(&record.path).unwrap(), payload);
+        assert!(!legacy.exists(), "the stock binary is replaced, not merged");
+        assert_eq!(
+            components.native_presence(
+                "native:gowa",
+                Some(&native_manifest(
+                    "native:gowa",
+                    &artifact.sha256,
+                    artifact.payload_sha256.as_deref(),
+                ))
+            ),
+            ComponentPresence::Ready
+        );
+    }
+
+    #[test]
+    fn a_failed_download_leaves_the_installed_native_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("components/native/gowa/whatsapp");
+        write_native_record(
+            dir.path(),
+            "native:gowa",
+            &file,
+            Some("stock-archive"),
+            Some("stock-payload"),
+        );
+        let components = manager(dir.path());
+        let artifact = ManifestArtifact {
+            url: "http://127.0.0.1:1/native-gowa.tar.gz".into(),
+            sha256: "00".into(),
+            size: 4,
+            version: None,
+            payload_sha256: None,
+        };
+        let result = tauri::async_runtime::block_on(components.install_artifact(
+            "native:gowa",
+            &artifact,
+            env!("CARGO_PKG_VERSION"),
+        ));
+        assert!(result.is_err(), "the download had to fail");
+        assert_eq!(std::fs::read(&file).unwrap(), b"installed");
+        let registry = components.registry.lock();
+        let record = registry.components.get("native:gowa").expect("record");
+        assert_eq!(record.sha256.as_deref(), Some("stock-archive"));
+    }
+
+    #[test]
+    fn a_stock_gowa_shows_as_missing_on_the_about_page_and_starts_a_download() {
+        let dir = tempfile::tempdir().unwrap();
+        native_file(dir.path(), "native/gowa/whatsapp", b"stock gowa");
+        write_installed(dir.path(), "script:whatsapp", "whatsapp-connector.py");
+        write_installed(dir.path(), "script:shuttle_ipc", "shuttle_ipc.py");
+        write_installed(dir.path(), "python-runtime", "python/bin/python3");
+        let manifest = native_manifest(
+            "native:gowa",
+            "archive-sha",
+            Some(&sha256_hex(b"patched gowa")),
+        );
+        manifest
+            .save(&dir.path().join("components/manifest.json"))
+            .unwrap();
+
+        let components = manager(dir.path());
+        let overview = tauri::async_runtime::block_on(components.components_overview());
+        let gowa = row(&overview, "whatsapp")
+            .components
+            .iter()
+            .find(|c| c.id == "native:gowa")
+            .expect("gowa row");
+        assert!(
+            !gowa.installed,
+            "the stock binary must not count as installed"
+        );
+        let requirements = components.resolve_requirements("whatsapp").unwrap();
+        let gowa = requirements
+            .components
+            .iter()
+            .find(|c| c.id == "native:gowa")
+            .expect("gowa requirement");
+        assert!(!gowa.installed);
+        assert_eq!(gowa.size, 1, "the download size comes from the manifest");
+        assert_eq!(requirements.total_download_bytes, 1);
+    }
+
+    #[test]
+    fn a_stale_native_is_not_rehashed_until_its_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = native_file(dir.path(), "native/gowa/whatsapp", b"stock gowa");
+        let components = manager(dir.path());
+        let stale = native_manifest("native:gowa", "archive-sha", Some(&sha256_hex(b"patched")));
+        assert_eq!(
+            components.native_presence("native:gowa", Some(&stale)),
+            ComponentPresence::Stale
+        );
+        assert_eq!(components.file_hashes.lock().len(), 1);
+        components.native_presence("native:gowa", Some(&stale));
+        assert_eq!(
+            components.file_hashes.lock().len(),
+            1,
+            "the second check reads the remembered hash"
+        );
+
+        // A file that changes is hashed again, so a swapped-in build is picked up.
+        std::fs::write(&file, b"patched gowa").unwrap();
+        let ready = native_manifest(
+            "native:gowa",
+            "archive-sha",
+            Some(&sha256_hex(b"patched gowa")),
+        );
+        assert_eq!(
+            components.native_presence("native:gowa", Some(&ready)),
+            ComponentPresence::Ready
+        );
+    }
+
+    #[test]
+    fn a_build_swap_never_loses_the_previous_install_on_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("native/gowa");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("whatsapp"), b"stock").unwrap();
+        let staging = dir.path().join(".component-staged");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("whatsapp"), b"patched").unwrap();
+
+        swap_in_dir(&staging, &dest).unwrap();
+        assert_eq!(std::fs::read(dest.join("whatsapp")).unwrap(), b"patched");
+        assert!(!staging.exists(), "the staged copy is moved into place");
+        assert!(
+            !dir.path().join("native/.gowa.previous").exists(),
+            "the replaced copy is cleaned up"
+        );
+
+        // A destination that cannot be replaced keeps both the old build and the staged one.
+        let missing_parent = dir.path().join("absent/gowa");
+        assert!(swap_in_dir(&staging, &missing_parent).is_err());
+    }
+
+    #[test]
+    fn an_offline_install_keeps_starting_connectors_and_retries_later() {
+        // A failed manifest fetch used to make every account start fail, so WhatsApp never came
+        // up offline even with all of its files on disk.
+        let dir = tempfile::tempdir().unwrap();
+        write_installed(dir.path(), "script:whatsapp", "whatsapp-connector.py");
+        write_installed(dir.path(), "script:shuttle_ipc", "shuttle_ipc.py");
+        write_installed(dir.path(), "python-runtime", "python/bin/python3");
+        native_file(dir.path(), "native/gowa/whatsapp", b"patched gowa");
+        let components = manager(dir.path());
+        components.manifest_fetch_failed();
+
+        assert!(!components.should_refresh_manifest(), "the retry waits");
+        components.ensure_connector_installed("whatsapp").unwrap();
+        assert!(dir.path().join("components/native/gowa/whatsapp").exists());
+    }
+
+    /// Everything Telegram needs except the call library, so each test only has to decide whether
+    /// the manifest carries `python:deps:telegram-calls` for this platform.
+    fn telegram_fixture(dir: &Path) {
+        write_installed(dir, "script:telegram", "telegram-connector.py");
+        write_installed(dir, "script:shuttle_ipc", "shuttle_ipc.py");
+        write_installed(dir, "python-runtime", "python/bin/python3");
+        native_file(dir, &format!("native/tdlib/{}", tdlib_names()[0]), b"tdjson");
+    }
+
+    fn telegram_manifest(call_pack: Option<u64>) -> Manifest {
+        let mut artifacts = std::collections::HashMap::new();
+        if let Some(size) = call_pack {
+            artifacts.insert(
+                "python:deps:telegram-calls".to_string(),
+                ManifestArtifact {
+                    url: "https://example.invalid/telegram-calls.tar.gz".into(),
+                    sha256: "11".into(),
+                    size,
+                    version: None,
+                    payload_sha256: None,
+                },
+            );
+        }
+        let mut platforms = std::collections::HashMap::new();
+        platforms.insert(platform_key().to_string(), artifacts);
+        Manifest {
+            schema: 1,
+            shuttle_version: env!("CARGO_PKG_VERSION").to_string(),
+            platforms,
+        }
+    }
+
+    #[test]
+    fn a_platform_without_the_call_pack_still_installs_telegram() {
+        // ntgcalls has no wheel for macOS Intel or Windows arm64, so those manifests carry no
+        // pack. Telegram must install and start there; only calls report themselves unavailable.
+        let dir = tempfile::tempdir().unwrap();
+        telegram_fixture(dir.path());
+        telegram_manifest(None)
+            .save(&dir.path().join("components/manifest.json"))
+            .unwrap();
+
+        let components = manager(dir.path());
+        let requirements = components.resolve_requirements("telegram").unwrap();
+        let calls = requirements
+            .components
+            .iter()
+            .find(|c| c.id == "python:deps:telegram-calls")
+            .expect("call pack row");
+        assert!(calls.installed, "nothing to install, so the network starts");
+        assert!(calls.optional, "the About page shows it as optional");
+        assert_eq!(calls.size, 0);
+        assert_eq!(requirements.total_download_bytes, 0);
+        components.ensure_connector_installed("telegram").unwrap();
+    }
+
+    #[test]
+    fn the_call_pack_downloads_with_telegram_when_the_manifest_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        telegram_fixture(dir.path());
+        telegram_manifest(Some(4096))
+            .save(&dir.path().join("components/manifest.json"))
+            .unwrap();
+
+        let components = manager(dir.path());
+        let requirements = components.resolve_requirements("telegram").unwrap();
+        let calls = requirements
+            .components
+            .iter()
+            .find(|c| c.id == "python:deps:telegram-calls")
+            .expect("call pack row");
+        assert!(!calls.installed);
+        assert!(!calls.optional);
+        assert_eq!(calls.size, 4096, "the size comes from the manifest");
+        assert_eq!(requirements.total_download_bytes, 4096);
+    }
+
+    #[test]
+    fn an_offline_telegram_start_does_not_wait_for_the_call_pack() {
+        // The pack may not exist for this platform at all, so an unreachable manifest must not
+        // stop Telegram from starting when everything else is on disk.
+        let dir = tempfile::tempdir().unwrap();
+        telegram_fixture(dir.path());
+        let components = manager(dir.path());
+        components.manifest_fetch_failed();
+
+        components.ensure_connector_installed("telegram").unwrap();
+    }
+
+    #[test]
+    fn overview_lists_every_network_with_its_components() {        let dir = tempfile::tempdir().unwrap();
         let overview = tauri::async_runtime::block_on(manager(dir.path()).components_overview());
         let ids: Vec<&str> = overview
             .connectors
@@ -914,7 +1789,14 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            vec!["whatsapp", "telegram", "signal", "messenger", "instagram", "email"]
+            vec![
+                "whatsapp",
+                "telegram",
+                "signal",
+                "messenger",
+                "instagram",
+                "email"
+            ]
         );
         let telegram: Vec<&str> = row(&overview, "telegram")
             .components
@@ -923,7 +1805,13 @@ mod tests {
             .collect();
         assert_eq!(
             telegram,
-            vec!["script:telegram", "script:shuttle_ipc", "python-runtime", "native:tdlib"]
+            vec![
+                "script:telegram",
+                "script:shuttle_ipc",
+                "python-runtime",
+                "native:tdlib",
+                "python:deps:telegram-calls"
+            ]
         );
         assert_eq!(row(&overview, "telegram").connector_label, "Telegram");
     }
@@ -979,7 +1867,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ids = ComponentManager::connector_component_ids("whatsapp");
         for (n, id) in ids.iter().enumerate() {
-            write_registry(dir.path(), id, Some("0.1.0"), &dir.path().join(format!("part{n}")));
+            write_registry(
+                dir.path(),
+                id,
+                Some("0.1.0"),
+                &dir.path().join(format!("part{n}")),
+            );
             // `write_registry` replaces the file, so collect the entries as they are written.
             let registry = dir.path().join("components").join("installed.json");
             std::fs::copy(&registry, dir.path().join(format!("entry{n}.json"))).unwrap();
@@ -1001,6 +1894,37 @@ mod tests {
     }
 
     #[test]
+    fn a_managed_fbchat_2x_pack_is_not_a_satisfied_messenger_install() {
+        let dir = tempfile::tempdir().unwrap();
+        for id in ComponentManager::connector_component_ids("messenger") {
+            write_installed(dir.path(), id, &format!("{}/marker", id.replace(':', "-")));
+        }
+        let deps = dir.path().join("components/python-deps/messenger");
+        let pack = |version: &str| {
+            std::fs::remove_dir_all(&deps).ok();
+            std::fs::create_dir_all(deps.join("fbchat")).unwrap();
+            std::fs::create_dir_all(deps.join(format!("fbchat-{version}.dist-info"))).unwrap();
+        };
+        let components = manager(dir.path());
+
+        pack("2.0.0a5");
+        assert!(
+            !components.nothing_to_install("messenger"),
+            "fbchat 2.x is present but unusable, so it must be reinstalled before launch"
+        );
+        let overview = tauri::async_runtime::block_on(components.components_overview());
+        let libs = row(&overview, "messenger")
+            .components
+            .iter()
+            .find(|c| c.id == "python:deps:messenger")
+            .unwrap();
+        assert!(!libs.installed);
+
+        pack("1.9.7");
+        assert!(components.nothing_to_install("messenger"));
+    }
+
+    #[test]
     fn block_on_anywhere_works_inside_the_async_runtime() {
         // Connector start-up calls the sync download helpers from a tokio task; a plain
         // `block_on` there panics and left every account stuck on "connecting".
@@ -1013,12 +1937,35 @@ mod tests {
     }
 
     #[test]
+    fn email_requires_the_native_payload_even_with_an_old_script() {
+        let dir = tempfile::tempdir().unwrap();
+        write_installed(dir.path(), "script:email", "email-connector.py");
+        let components = manager(dir.path());
+        assert!(components.connector_script("email").is_err());
+        let rel = format!("native/email/email/shuttle-email-connector{}", std::env::consts::EXE_SUFFIX);
+        let path = native_file(dir.path(), &rel, b"mail");
+        assert_eq!(components.connector_script("email").unwrap(), path);
+    }
+
+    #[test]
     fn every_connector_script_ships_with_its_ipc_helper_and_python() {
         // Each *-connector.py imports shuttle_ipc and runs under Python; a list missing either
         // crashed the connector on a clean install ("No module named 'shuttle_ipc'").
         for row in CONNECTORS {
-            assert!(row.components.contains(&"script:shuttle_ipc"), "{} lacks shuttle_ipc", row.id);
-            assert!(row.components.contains(&"python-runtime"), "{} lacks python-runtime", row.id);
+            if row.id == "email" {
+                assert_eq!(row.components, &["native:email"]);
+                continue;
+            }
+            assert!(
+                row.components.contains(&"script:shuttle_ipc"),
+                "{} lacks shuttle_ipc",
+                row.id
+            );
+            assert!(
+                row.components.contains(&"python-runtime"),
+                "{} lacks python-runtime",
+                row.id
+            );
         }
     }
 }

@@ -4,26 +4,31 @@
 from __future__ import annotations
 
 import os
-import pickle
 import sys
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from shuttle_ipc import (
-    account_dir,
+    SESSION_FAILED,
+    SESSION_REQUESTED,
     creds,
     emit_auth,
     emit_error,
     emit_event,
+    emit_session_revoked,
     emit_status,
     log,
     now_iso,
     read_line,
     req_account_id,
+    save_session,
     send,
+    session_credentials,
+    session_from,
     to_rfc3339,
 )
 
@@ -31,24 +36,55 @@ CONNECTOR_ID = "messenger"
 VERSION = "1.0.0"
 CAPABILITIES = ["text", "media", "groups"]
 
+# Facebook answers a logout, but a replay of stolen cookies cannot be verified from here.
+SESSION_REQUESTED_MESSAGE = (
+    "Facebook accepted the sign-out request, but it cannot confirm that another copy of this "
+    "login stops working. Check Meta Accounts Center > Password and security > Where you're "
+    "logged in."
+)
+SESSION_FAILED_HINT = (
+    "Check Meta Accounts Center > Password and security > Where you're logged in and end the "
+    "session there."
+)
+
+
+def session_cookies(client: Any) -> Optional[dict[str, str]]:
+    """Cookie dict from either fbchat API: 1.x `getSession()` returns one, 2.x `Session` has one."""
+    getter = getattr(client, "getSession", None)
+    raw: Any = getter() if callable(getter) else None
+    if raw is None:
+        session = getattr(client, "session", None)
+        raw = session.get_cookies() if hasattr(session, "get_cookies") else None
+    if hasattr(raw, "get_cookies"):
+        raw = raw.get_cookies()
+    if not isinstance(raw, Mapping):
+        return None
+    return {str(k): str(v) for k, v in raw.items()}
+
 
 def _load_fbchat():
     try:
         import fbchat
-        from fbchat import Client, ThreadType, Message
-
-        return fbchat, Client, ThreadType, Message
     except ImportError as e:
         raise ImportError(
             "fbchat is not installed. Run ./scripts/fetch-python-runtime.sh or install connectors/requirements.txt"
         ) from e
+    Client = getattr(fbchat, "Client", None)
+    ThreadType = getattr(fbchat, "ThreadType", None)
+    Message = getattr(fbchat, "Message", None)
+    if Client is None or ThreadType is None or Message is None:
+        # fbchat 2.x replaced this API; saying "not installed" would send the user to reinstall a
+        # package that is already there.
+        raise ImportError(
+            "this Messenger connector needs fbchat 1.9, but a different fbchat API is installed"
+        )
+    return fbchat, Client, ThreadType, Message
 
 
 class MessengerSession:
     def __init__(self, account_id: str, credentials: dict[str, Any]):
         self.account_id = account_id
         self.credentials = dict(credentials)
-        self.dir = account_dir(CONNECTOR_ID, account_id)
         self.client = None
         self._fbchat = None
         self._history_done = False
@@ -59,13 +95,7 @@ class MessengerSession:
         self._fbchat = (Client, ThreadType, Message)
         email = self.credentials.get("email") or self.credentials.get("username")
         password = self.credentials.get("password")
-        session_file = self.dir / "session.pkl"
-        cookies = None
-        if session_file.exists():
-            try:
-                cookies = pickle.loads(session_file.read_bytes())
-            except Exception:
-                cookies = None
+        cookies = session_from(self.credentials)
         if not email or (not password and not cookies):
             emit_auth("password", message="Enter your Facebook email and password")
             emit_status(self.account_id, "awaiting_auth")
@@ -105,8 +135,7 @@ class MessengerSession:
             raise
         self.client = client
         try:
-            session_file.write_bytes(pickle.dumps(client.getSession()))
-            session_file.chmod(0o600)
+            save_session(self.account_id, session_cookies(client) or {})
         except Exception as e:
             log(CONNECTOR_ID, f"session save: {e}")
         uid = getattr(client, "uid", None)
@@ -220,6 +249,44 @@ class MessengerSession:
         self.client.send(Message(text=text), thread_id=remote_id, thread_type=ThreadType.USER)
         send({"type": "ok", "request_id": None})
 
+    # ------------------------------------------------------ sign out everywhere
+
+    def revoke(self) -> None:
+        """Ask Facebook to end this login; a logout only reaches its server call."""
+        if not self.client:
+            emit_session_revoked(
+                self.account_id,
+                SESSION_FAILED,
+                f"Messenger is not logged in here, so there is no session to end. {SESSION_FAILED_HINT}",
+            )
+            return
+        logout = getattr(self.client, "logout", None)
+        if not callable(logout):
+            emit_session_revoked(
+                self.account_id,
+                SESSION_FAILED,
+                f"This Messenger client cannot sign out. {SESSION_FAILED_HINT}",
+            )
+            return
+        try:
+            ended = bool(logout())
+        except Exception as e:
+            emit_session_revoked(
+                self.account_id,
+                SESSION_FAILED,
+                f"Facebook could not be asked to end this session ({e}). {SESSION_FAILED_HINT}",
+            )
+            return
+        if ended:
+            # fbchat clears the in-memory session; the listener has nothing left to read.
+            emit_session_revoked(self.account_id, SESSION_REQUESTED, SESSION_REQUESTED_MESSAGE)
+        else:
+            emit_session_revoked(
+                self.account_id,
+                SESSION_FAILED,
+                f"Facebook refused the sign-out request. {SESSION_FAILED_HINT}",
+            )
+
     def shutdown(self) -> None:
         try:
             if self.client:
@@ -255,7 +322,7 @@ def main() -> None:
                 old = sessions.pop(account_id, None)
                 if old:
                     old.shutdown()
-                session = MessengerSession(account_id, creds(req))
+                session = MessengerSession(account_id, session_credentials(req))
                 sessions[account_id] = session
                 session.start()
             except Exception as e:
@@ -264,6 +331,15 @@ def main() -> None:
         elif rtype == "submit_auth":
             if session:
                 session.submit(creds(req))
+        elif rtype == "revoke_session":
+            if session:
+                session.revoke()
+            else:
+                emit_session_revoked(
+                    account_id,
+                    SESSION_FAILED,
+                    "This Messenger account is not logged in here, so there is no session to end.",
+                )
         elif rtype == "sync_history":
             if session:
                 session._sync_threads()

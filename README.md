@@ -7,7 +7,7 @@ Shuttle aims to be the **no-thought answer** for low resource use: fast and resp
 ## Features
 
 - **Unified inbox** across networks and accounts, with search, unread badges, pin / mute / archive
-- **Sign-in that matches the network** — QR, phone + code, password, or IMAP/SMTP
+- **Sign-in that matches the network** — QR, phone + code, browser sign-in, password, or IMAP/SMTP
 - **Data stays local** — per-account SQLite inboxes, appearance in `config.json`, credentials in the OS keyring
 - **Native notifications** with quiet hours and per-account / per-chat mute; read receipts off until you opt in
 - **Organization** — workspaces, priority groups, per-chat notes (optionally with a timer or alarm), and todos that can quote a message
@@ -18,7 +18,7 @@ Shuttle aims to be the **no-thought answer** for low resource use: fast and resp
 - **Account sleep** — idle connectors hibernate after a few minutes; wake when you open that account (distinct from disable)
 - **Shared sidecars** — one Python process per network, not per account
 - **Media** — in-thread players, lightbox, canvas image editor on attach; downloads go to a private cache with per-account/per-chat auto-download rules and timed cleanup, and only files you save land in your save folder (never overwritten)
-- **Calls** — WhatsApp audio and video calls run in a small embedded WhatsApp Web window that exists only while the call window is open. Each account links it once (scan the QR code), then the call buttons open the contact's chat and press call. Incoming calls ring in Shuttle with Reject and Answer
+- **Calls** — Telegram direct chats have audio calls that run in Shuttle itself: the connector carries the call and a floating call panel offers mute and hang up, with incoming rings answering through Reject and Answer. Video is not carried yet. WhatsApp direct chats place audio and video calls natively through the patched GOWA sidecar (`meowcaller` on the account's existing linked device, so there is no separate WhatsApp Web sign-in): the same floating panel offers mute, hang up, camera video, audio→video switching, screen sharing and a live call duration that stays for 10 seconds after hang-up, and incoming calls ring in Shuttle with Reject and Answer. Group calls are not carried yet for either network
 - **Backup / restore** — password-protected export/import with optional media; restart after restore
 - **Optional telemetry** (PostHog) — off by default, with Settings → Privacy toggles
 
@@ -37,7 +37,7 @@ Sidecars are Python processes over a newline-delimited JSON protocol — **one p
 | Signal | [signal-cli](https://github.com/AsamK/signal-cli) JSON-RPC | Phone | Unofficial. **GPL-3.0**; downloaded on demand (~350 MB) |
 | Messenger | [fbchat](https://github.com/fbchat-dev/fbchat) | Email + password | Unofficial private API (BSD-3-Clause) |
 | Instagram | [instagrapi](https://github.com/subzeroid/instagrapi) | Username + password | Unofficial private API (MIT) |
-| Email | IMAP + SMTP (Python stdlib, TLS) | Address + password | Common-host presets |
+| [Email](docs/email.md) | Pimalaya native sidecar | Google or Microsoft OAuth, or IMAP/SMTP over TLS | Downloads on selection |
 
 Messenger and Instagram are unofficial and may conflict with those networks’ terms of service. Shuttle is not affiliated with Meta, WhatsApp, Telegram, or Signal.
 
@@ -84,7 +84,7 @@ Download the installer for your system from the [latest release](https://github.
 - **macOS.** Gatekeeper says the app is damaged or from an unidentified developer. Drag Shuttle to Applications, then run `xattr -dr com.apple.quarantine /Applications/Shuttle.app` once, or right-click the app and choose *Open*.
 - **Linux.** No warning. Check `SHA256SUMS` against the download.
 
-**Before you add WhatsApp.** Shuttle talks to WhatsApp through GOWA, an unofficial client. WhatsApp may restrict numbers that use unofficial clients, so use a spare number if the account matters to you. GOWA has no outbound call route: calls run in a small WhatsApp Web window that Shuttle opens for the call and closes with it, so each account links WhatsApp Web once by scanning a QR code the first time you call.
+**Before you add WhatsApp.** Shuttle talks to WhatsApp through GOWA, an unofficial client. WhatsApp may restrict numbers that use unofficial clients, so use a spare number if the account matters to you. Calls run natively on the same linked device: the patched GOWA sidecar carries WhatsApp audio and video calls through meowcaller, with no second WhatsApp Web login. WhatsApp video calls use WebCodecs in Shuttle's webview (Linux WebKitGTK, Windows WebView2, macOS WKWebView); without WebCodecs or camera access, the call still runs with audio only.
 
 **Bring your own keys.** GIF and sticker search needs your own free Giphy key, and Translate needs your OpenRouter key and model id. Both go in Settings. Shuttle ships with none.
 

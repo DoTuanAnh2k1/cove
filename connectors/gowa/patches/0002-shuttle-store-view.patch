@@ -1,0 +1,550 @@
+diff --git a/src/cmd/rest.go b/src/cmd/rest.go
+index e4f5570..b080674 100644
+--- a/src/cmd/rest.go
++++ b/src/cmd/rest.go
+@@ -178,11 +178,14 @@ func restServer(_ *cobra.Command, _ []string) {
+ 		rest.InitRestMessage(r, messageUsecase, sendUsecase)
+ 		rest.InitRestGroup(r, groupUsecase)
+ 		rest.InitRestNewsletter(r, newsletterUsecase)
++		rest.InitRestShuttleStore(r)
+ 		websocket.RegisterRoutes(r, appUsecase)
+ 	}
+ 
+ 	// Device management routes (no device_id required)
+ 	rest.InitRestDevice(apiGroup, deviceUsecase)
++	// Store-wide first device for Shuttle; also no device_id required.
++	rest.InitRestShuttleFirstDevice(apiGroup)
+ 
+ 	// App info (version, limits) for standalone UIs; no device required
+ 	rest.InitRestAppInfo(apiGroup)
+diff --git a/src/infrastructure/whatsapp/store_view.go b/src/infrastructure/whatsapp/store_view.go
+new file mode 100644
+index 0000000..afb2bc8
+--- /dev/null
++++ b/src/infrastructure/whatsapp/store_view.go
+@@ -0,0 +1,273 @@
++package whatsapp
++
++import (
++	"context"
++	"database/sql"
++	"fmt"
++	"sort"
++	"strings"
++	"sync"
++
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/sqlite"
++	"github.com/sirupsen/logrus"
++	"go.mau.fi/whatsmeow"
++	"go.mau.fi/whatsmeow/types"
++)
++
++// ShuttleStoreView is the part of the whatsmeow session store the Shuttle desktop app
++// reads. GOWA serves it over HTTP so the app's WhatsApp connector never opens
++// whatsapp.db itself: the session file belongs to this process, and when it is
++// encrypted (SQLCipher) this process is the one holding the key.
++//
++// The rows are filtered to one account's own number. whatsmeow keeps a row per
++// companion session, so a number that was paired again over time still has rows from
++// the earlier session; those count for the same account.
++type ShuttleStoreView struct {
++	DeviceJID    string               `json:"device_jid"`
++	DeviceLID    string               `json:"device_lid"`
++	LIDMap       []ShuttleLIDPair     `json:"lid_map"`
++	Contacts     []ShuttleContact     `json:"contacts"`
++	ChatSettings []ShuttleChatSetting `json:"chat_settings"`
++}
++
++type ShuttleLIDPair struct {
++	LID string `json:"lid"`
++	PN  string `json:"pn"`
++}
++
++type ShuttleContact struct {
++	OurJID       string `json:"our_jid"`
++	JID          string `json:"jid"`
++	PushName     string `json:"push_name"`
++	FullName     string `json:"full_name"`
++	FirstName    string `json:"first_name"`
++	BusinessName string `json:"business_name"`
++}
++
++type ShuttleChatSetting struct {
++	OurJID   string `json:"our_jid"`
++	ChatJID  string `json:"chat_jid"`
++	Pinned   bool   `json:"pinned"`
++	Archived bool   `json:"archived"`
++}
++
++// FirstStoreDeviceJID returns the number of the store row whatsmeow loads first at
++// start-up, the client GOWA logs without a device id (see InitWaCLI).
++func (m *DeviceManager) FirstStoreDeviceJID(ctx context.Context) (string, error) {
++	if m == nil || m.store == nil {
++		return "", nil
++	}
++	device, err := m.store.GetFirstDevice(ctx)
++	if err != nil {
++		return "", err
++	}
++	if device == nil || device.ID == nil {
++		return "", nil
++	}
++	return device.ID.ToNonAD().String(), nil
++}
++
++// BuildShuttleStoreView reads one device's view of the store. A slot that is
++// registered but has no client yet (or is not paired) still reports its number; its
++// tables are read whenever the number is known.
++func BuildShuttleStoreView(ctx context.Context, client *whatsmeow.Client, deviceJID string) (ShuttleStoreView, error) {
++	view := ShuttleStoreView{
++		LIDMap:       []ShuttleLIDPair{},
++		Contacts:     []ShuttleContact{},
++		ChatSettings: []ShuttleChatSetting{},
++	}
++	ownUser := ""
++	if client != nil && client.Store != nil {
++		own := client.Store.GetJID()
++		if !own.IsEmpty() {
++			view.DeviceJID = own.ToNonAD().String()
++			ownUser = own.User
++		}
++		if lid := client.Store.GetLID(); !lid.IsEmpty() {
++			if lid.User == "" {
++				// Older rows store the bare number, which parses as a server-only JID.
++				lid = types.JID{User: lid.Server, Server: types.HiddenUserServer}
++			}
++			view.DeviceLID = lid.ToNonAD().String()
++		}
++	}
++	if ownUser == "" && deviceJID != "" {
++		if parsed, err := types.ParseJID(deviceJID); err == nil {
++			view.DeviceJID = parsed.ToNonAD().String()
++			ownUser = parsed.User
++		}
++	}
++	if ownUser == "" {
++		return view, nil
++	}
++
++	db, err := storeViewDatabase()
++	if err != nil {
++		return view, err
++	}
++	if err := fillLIDMap(ctx, db, &view); err != nil {
++		logrus.WithError(err).Warn("[STORE VIEW] lid map unavailable")
++	}
++	if err := fillContacts(ctx, db, ownUser, &view); err != nil {
++		logrus.WithError(err).Warn("[STORE VIEW] contacts unavailable")
++	}
++	if err := fillChatSettings(ctx, db, ownUser, &view); err != nil {
++		logrus.WithError(err).Warn("[STORE VIEW] chat settings unavailable")
++	}
++	return view, nil
++}
++
++const (
++	lidMapQuery       = `SELECT lid, pn FROM whatsmeow_lid_map`
++	contactsQuery     = `SELECT our_jid, their_jid, push_name, full_name, first_name, business_name FROM whatsmeow_contacts`
++	chatSettingsQuery = `SELECT our_jid, chat_jid, pinned, archived FROM whatsmeow_chat_settings`
++)
++
++// The LID map and the per-chat flags have no listing method in whatsmeow's store API,
++// so they are read from the session database. The mapping table has no account column:
++// a LID is one identity on WhatsApp, and the connector only uses it to resolve JIDs it
++// already knows belong to the account. Contacts and chat flags are filtered by the
++// account's own number below.
++func fillLIDMap(ctx context.Context, db *sql.DB, view *ShuttleStoreView) error {
++	rows, err := db.QueryContext(ctx, lidMapQuery)
++	if err != nil {
++		return err
++	}
++	defer rows.Close()
++	for rows.Next() {
++		var lid, pn sql.NullString
++		if err := rows.Scan(&lid, &pn); err != nil {
++			return err
++		}
++		if !lid.Valid || !pn.Valid || lid.String == "" || pn.String == "" {
++			continue
++		}
++		view.LIDMap = append(view.LIDMap, ShuttleLIDPair{
++			LID: lid.String + "@" + types.HiddenUserServer,
++			PN:  pn.String + "@" + types.DefaultUserServer,
++		})
++	}
++	sort.Slice(view.LIDMap, func(i, j int) bool { return view.LIDMap[i].LID < view.LIDMap[j].LID })
++	return rows.Err()
++}
++
++func fillContacts(ctx context.Context, db *sql.DB, ownUser string, view *ShuttleStoreView) error {
++	rows, err := db.QueryContext(ctx, contactsQuery)
++	if err != nil {
++		return err
++	}
++	defer rows.Close()
++	for rows.Next() {
++		var ourJID, theirJID, pushName, fullName, firstName, businessName sql.NullString
++		if err := rows.Scan(&ourJID, &theirJID, &pushName, &fullName, &firstName, &businessName); err != nil {
++			return err
++		}
++		if !theirJID.Valid || theirJID.String == "" || storeViewUser(ourJID.String) != ownUser {
++			continue
++		}
++		view.Contacts = append(view.Contacts, ShuttleContact{
++			OurJID:       ourJID.String,
++			JID:          theirJID.String,
++			PushName:     pushName.String,
++			FullName:     fullName.String,
++			FirstName:    firstName.String,
++			BusinessName: businessName.String,
++		})
++	}
++	sort.Slice(view.Contacts, func(i, j int) bool { return view.Contacts[i].JID < view.Contacts[j].JID })
++	return rows.Err()
++}
++
++func fillChatSettings(ctx context.Context, db *sql.DB, ownUser string, view *ShuttleStoreView) error {
++	rows, err := db.QueryContext(ctx, chatSettingsQuery)
++	if err != nil {
++		return err
++	}
++	defer rows.Close()
++	for rows.Next() {
++		var ourJID, chatJID sql.NullString
++		var pinned, archived sql.NullBool
++		if err := rows.Scan(&ourJID, &chatJID, &pinned, &archived); err != nil {
++			return err
++		}
++		if !chatJID.Valid || chatJID.String == "" || storeViewUser(ourJID.String) != ownUser {
++			continue
++		}
++		view.ChatSettings = append(view.ChatSettings, ShuttleChatSetting{
++			OurJID:   ourJID.String,
++			ChatJID:  chatJID.String,
++			Pinned:   pinned.Valid && pinned.Bool,
++			Archived: archived.Valid && archived.Bool,
++		})
++	}
++	sort.Slice(view.ChatSettings, func(i, j int) bool {
++		return view.ChatSettings[i].ChatJID < view.ChatSettings[j].ChatJID
++	})
++	return rows.Err()
++}
++
++// storeViewUser is the number part of a JID, without its `:device` or `.agent` suffix.
++func storeViewUser(jid string) string {
++	local := strings.TrimSpace(jid)
++	if i := strings.Index(local, "@"); i >= 0 {
++		local = local[:i]
++	}
++	if i := strings.Index(local, ":"); i >= 0 {
++		local = local[:i]
++	}
++	if i := strings.Index(local, "."); i >= 0 {
++		local = local[:i]
++	}
++	return strings.TrimPrefix(local, "+")
++}
++
++var (
++	storeViewDBMu sync.Mutex
++	storeViewDB   *sql.DB
++)
++
++// storeViewDatabase opens the session database once, read-only. It reuses the URI the
++// store itself was opened with, so any driver option on that URI (a SQLCipher key
++// included) applies here too.
++func storeViewDatabase() (*sql.DB, error) {
++	storeViewDBMu.Lock()
++	defer storeViewDBMu.Unlock()
++	if storeViewDB != nil {
++		return storeViewDB, nil
++	}
++	db, err := openStoreViewDatabase(config.DBURI)
++	if err != nil {
++		return nil, err
++	}
++	storeViewDB = db
++	return db, nil
++}
++
++func openStoreViewDatabase(rawURI string) (*sql.DB, error) {
++	uri := strings.Trim(rawURI, `"'`)
++	driver := sqlite.DriverName
++	switch {
++	case strings.HasPrefix(uri, "file:"):
++		uri = sqlite.FileURI(uri)
++		separator := "?"
++		if strings.Contains(uri, "?") {
++			separator = "&"
++		}
++		uri += separator + "mode=ro"
++	case strings.HasPrefix(uri, "postgres:"):
++		driver = "postgres"
++	default:
++		return nil, fmt.Errorf("unsupported store uri")
++	}
++	if strings.Contains(uri, "mode=memory") {
++		return nil, fmt.Errorf("in-memory store has no second reader")
++	}
++	db, err := sql.Open(driver, uri)
++	if err != nil {
++		return nil, err
++	}
++	// One connection is enough for a few small reads, and keeps the file handles down.
++	db.SetMaxOpenConns(1)
++	return db, nil
++}
+diff --git a/src/infrastructure/whatsapp/store_view_test.go b/src/infrastructure/whatsapp/store_view_test.go
+new file mode 100644
+index 0000000..ff013cc
+--- /dev/null
++++ b/src/infrastructure/whatsapp/store_view_test.go
+@@ -0,0 +1,184 @@
++package whatsapp
++
++import (
++	"context"
++	"database/sql"
++	"path/filepath"
++	"testing"
++
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/sqlite"
++)
++
++const (
++	storeViewA = "628100000001"
++	storeViewB = "628100000002"
++)
++
++func seedStoreViewDB(t *testing.T) string {
++	t.Helper()
++	path := filepath.Join(t.TempDir(), "whatsapp.db")
++	db, err := sql.Open(sqlite.DriverName, "file:"+path)
++	if err != nil {
++		t.Fatalf("open fixture: %v", err)
++	}
++	defer db.Close()
++	statements := []string{
++		`CREATE TABLE whatsmeow_lid_map (lid TEXT PRIMARY KEY, pn TEXT UNIQUE)`,
++		`CREATE TABLE whatsmeow_contacts (our_jid TEXT, their_jid TEXT, first_name TEXT, full_name TEXT, push_name TEXT, business_name TEXT)`,
++		`CREATE TABLE whatsmeow_chat_settings (our_jid TEXT, chat_jid TEXT, muted_until INTEGER, pinned INTEGER, archived INTEGER)`,
++		`INSERT INTO whatsmeow_lid_map VALUES ('999000111', '628111111111')`,
++		`INSERT INTO whatsmeow_lid_map VALUES ('999000222', '628222222222')`,
++		`INSERT INTO whatsmeow_contacts VALUES ('628100000001:7@s.whatsapp.net', '628111111111@s.whatsapp.net', 'Ann', 'Ann Lee', 'annie', 'Ann Sdn Bhd')`,
++		`INSERT INTO whatsmeow_contacts VALUES ('628100000001:7@s.whatsapp.net', '628333333333@s.whatsapp.net', '', '', 'Group Only', '')`,
++		`INSERT INTO whatsmeow_contacts VALUES ('628100000002:3@s.whatsapp.net', '628444444444@s.whatsapp.net', 'Other', 'Other Account', '', '')`,
++		`INSERT INTO whatsmeow_chat_settings VALUES ('628100000001:7@s.whatsapp.net', '628111111111@s.whatsapp.net', 0, 1, 0)`,
++		`INSERT INTO whatsmeow_chat_settings VALUES ('628100000002:3@s.whatsapp.net', '628222222222@s.whatsapp.net', 0, 1, 1)`,
++	}
++	for _, statement := range statements {
++		if _, err := db.Exec(statement); err != nil {
++			t.Fatalf("%s: %v", statement, err)
++		}
++	}
++	return path
++}
++
++func readStoreViewFor(t *testing.T, path, ownUser string) ShuttleStoreView {
++	t.Helper()
++	db, err := openStoreViewDatabase("file:" + path)
++	if err != nil {
++		t.Fatalf("open read-only: %v", err)
++	}
++	defer db.Close()
++	ctx := context.Background()
++	view := ShuttleStoreView{
++		LIDMap:       []ShuttleLIDPair{},
++		Contacts:     []ShuttleContact{},
++		ChatSettings: []ShuttleChatSetting{},
++	}
++	if err := fillLIDMap(ctx, db, &view); err != nil {
++		t.Fatalf("lid map: %v", err)
++	}
++	if err := fillContacts(ctx, db, ownUser, &view); err != nil {
++		t.Fatalf("contacts: %v", err)
++	}
++	if err := fillChatSettings(ctx, db, ownUser, &view); err != nil {
++		t.Fatalf("chat settings: %v", err)
++	}
++	return view
++}
++
++func TestShuttleStoreViewIsFilteredToItsOwnNumber(t *testing.T) {
++	path := seedStoreViewDB(t)
++	view := readStoreViewFor(t, path, storeViewA)
++
++	if len(view.LIDMap) != 2 {
++		t.Fatalf("lid map: got %d pairs, want 2", len(view.LIDMap))
++	}
++	if view.LIDMap[0] != (ShuttleLIDPair{LID: "999000111@lid", PN: "628111111111@s.whatsapp.net"}) {
++		t.Errorf("lid map[0] = %+v", view.LIDMap[0])
++	}
++
++	if len(view.Contacts) != 2 {
++		t.Fatalf("contacts: got %d rows, want this account's 2", len(view.Contacts))
++	}
++	for _, contact := range view.Contacts {
++		if contact.JID == "628444444444@s.whatsapp.net" {
++			t.Errorf("other account's contact leaked into the view")
++		}
++	}
++	ann := view.Contacts[0]
++	if ann.JID != "628111111111@s.whatsapp.net" || ann.FullName != "Ann Lee" || ann.FirstName != "Ann" ||
++		ann.PushName != "annie" || ann.BusinessName != "Ann Sdn Bhd" {
++		t.Errorf("contact names not preserved: %+v", ann)
++	}
++
++	if len(view.ChatSettings) != 1 {
++		t.Fatalf("chat settings: got %d rows, want 1", len(view.ChatSettings))
++	}
++	if got := view.ChatSettings[0]; got.ChatJID != "628111111111@s.whatsapp.net" || !got.Pinned || got.Archived {
++		t.Errorf("chat settings = %+v", got)
++	}
++}
++
++func TestShuttleStoreViewRowsFollowTheNumberNotTheCompanionSession(t *testing.T) {
++	path := seedStoreViewDB(t)
++	// Rows written by an earlier pairing of the same number still belong to it.
++	db, err := sql.Open(sqlite.DriverName, "file:"+path)
++	if err != nil {
++		t.Fatalf("open fixture: %v", err)
++	}
++	if _, err := db.Exec(
++		`INSERT INTO whatsmeow_chat_settings VALUES ('628100000001:9@s.whatsapp.net', '628555555555@s.whatsapp.net', 0, 1, 0)`,
++	); err != nil {
++		t.Fatalf("insert older session: %v", err)
++	}
++	if err := db.Close(); err != nil {
++		t.Fatalf("close fixture: %v", err)
++	}
++
++	view := readStoreViewFor(t, path, storeViewA)
++	if len(view.ChatSettings) != 2 {
++		t.Fatalf("chat settings: got %d rows, want both sessions of this number", len(view.ChatSettings))
++	}
++	other := readStoreViewFor(t, path, storeViewB)
++	if len(other.ChatSettings) != 1 || other.ChatSettings[0].ChatJID != "628222222222@s.whatsapp.net" {
++		t.Errorf("second account's view = %+v", other.ChatSettings)
++	}
++}
++
++func TestStoreViewDatabaseRejectsWrites(t *testing.T) {
++	path := seedStoreViewDB(t)
++	db, err := openStoreViewDatabase("file:" + path)
++	if err != nil {
++		t.Fatalf("open read-only: %v", err)
++	}
++	defer db.Close()
++	if _, err := db.Exec(`DELETE FROM whatsmeow_lid_map`); err == nil {
++		t.Fatal("write through the store view connection succeeded, want read-only")
++	}
++}
++
++func TestStoreViewUserDropsDeviceAndAgentSuffixes(t *testing.T) {
++	cases := map[string]string{
++		"628100000001:7@s.whatsapp.net":   storeViewA,
++		"628100000001@s.whatsapp.net":     storeViewA,
++		"628100000001:7.3@s.whatsapp.net": storeViewA,
++		"+628100000001@s.whatsapp.net":    storeViewA,
++		"628100000001:7@lid":              storeViewA,
++		"628100000001":                    storeViewA,
++		"":                                "",
++		"not a jid":                       "not a jid",
++	}
++	for input, want := range cases {
++		if got := storeViewUser(input); got != want {
++			t.Errorf("storeViewUser(%q) = %q, want %q", input, got, want)
++		}
++	}
++}
++
++func TestShuttleStoreViewReadsBeforeTheClientExists(t *testing.T) {
++	path := seedStoreViewDB(t)
++	previous := config.DBURI
++	config.DBURI = "file:" + path
++	t.Cleanup(func() {
++		config.DBURI = previous
++		storeViewDBMu.Lock()
++		if storeViewDB != nil {
++			_ = storeViewDB.Close()
++			storeViewDB = nil
++		}
++		storeViewDBMu.Unlock()
++	})
++
++	view, err := BuildShuttleStoreView(context.Background(), nil, storeViewA+"@s.whatsapp.net")
++	if err != nil {
++		t.Fatalf("store view: %v", err)
++	}
++	if view.DeviceJID != storeViewA+"@s.whatsapp.net" {
++		t.Errorf("device jid = %q", view.DeviceJID)
++	}
++	if len(view.ChatSettings) != 1 || len(view.Contacts) != 2 {
++		t.Errorf("unpaired slot view: %d chats, %d contacts", len(view.ChatSettings), len(view.Contacts))
++	}
++}
+diff --git a/src/ui/rest/shuttle.go b/src/ui/rest/shuttle.go
+new file mode 100644
+index 0000000..f859ed3
+--- /dev/null
++++ b/src/ui/rest/shuttle.go
+@@ -0,0 +1,56 @@
++package rest
++
++import (
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
++	"github.com/gofiber/fiber/v3"
++)
++
++// InitRestShuttleStore registers the read-only store view the Shuttle connector asks
++// for instead of opening whatsapp.db itself. It lives in the device-scoped group, so
++// the account is the X-Device-Id header and the rows are that account's only.
++func InitRestShuttleStore(app fiber.Router) {
++	app.Get("/shuttle/store", ShuttleStoreView)
++}
++
++// InitRestShuttleFirstDevice registers the store-wide first device, outside the
++// device-scoped group: the connector asks which device GOWA logs without an id before
++// it has a device id to send.
++func InitRestShuttleFirstDevice(app fiber.Router) {
++	app.Get("/shuttle/first-device", ShuttleFirstDevice)
++}
++
++func ShuttleStoreView(c fiber.Ctx) error {
++	device := getDeviceFromCtx(c)
++	if device == nil {
++		return c.Status(fiber.StatusBadRequest).JSON(utils.ResponseData{
++			Status:  fiber.StatusBadRequest,
++			Code:    "DEVICE_ID_REQUIRED",
++			Message: "device_id is required via X-Device-Id header or device_id query",
++			Results: nil,
++		})
++	}
++	view, err := whatsapp.BuildShuttleStoreView(c.Context(), device.GetClient(), device.JID())
++	utils.PanicIfNeeded(err)
++	return c.JSON(utils.ResponseData{
++		Status:  200,
++		Code:    "SUCCESS",
++		Message: "Shuttle store view",
++		Results: view,
++	})
++}
++
++func ShuttleFirstDevice(c fiber.Ctx) error {
++	jid := ""
++	if dm := whatsapp.GetDeviceManager(); dm != nil {
++		first, err := dm.FirstStoreDeviceJID(c.Context())
++		utils.PanicIfNeeded(err)
++		jid = first
++	}
++	return c.JSON(utils.ResponseData{
++		Status:  200,
++		Code:    "SUCCESS",
++		Message: "First store device",
++		Results: map[string]string{"jid": jid},
++	})
++}

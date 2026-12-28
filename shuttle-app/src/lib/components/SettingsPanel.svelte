@@ -1,7 +1,9 @@
 <script lang="ts">
+  import AnchoredPopover from '$lib/components/AnchoredPopover.svelte';
+  import EmailAccountForm from '$lib/components/EmailAccountForm.svelte';
   import { tick } from 'svelte';
   import NetworkIcon from '$lib/components/NetworkIcon.svelte';
-  import { appInfo, checkForUpdate, clearMediaCache, componentsOverview, DATETIME_FORMATS, downloadUpdate, fetchTweakcnTheme, formatBytes, formatTime, mediaCacheInfo, onUpdateDownloadProgress, openExternal, restartApp, runUpdateInstaller, saveAppConfig, telemetryInstallationId } from '$lib/api';
+  import { appInfo, checkForUpdate, clearMediaCache, componentsOverview, DATETIME_FORMATS, diagnosticsLogs as fetchDiagnosticsLogs, diagnosticsReport as fetchDiagnosticsReport, diagnosticsReportText as fetchDiagnosticsReportText, downloadUpdate, fetchTweakcnTheme, formatBytes, formatTime, mediaCacheInfo, onUpdateDownloadProgress, openExternal, restartApp, runUpdateInstaller, saveAppConfig, telemetryInstallationId } from '$lib/api';
   import { AUTO_DOWNLOAD_DEFAULTS } from '$lib/mediaSave';
   import { formatFileSize } from '$lib/messageMedia';
   import { isTauri } from '$lib/mock';
@@ -27,6 +29,9 @@
     type AutoDownloadGroup,
     type AppInfo,
     type ComponentsOverview,
+    type DiagnosticsLogs,
+    type DiagnosticsNetworkAccounts,
+    type DiagnosticsReport,
     type UpdateCheck,
     type UpdateDownloadProgress,
     type MediaCacheInfo,
@@ -50,6 +55,7 @@
     | 'backup'
     | 'keyboard'
     | 'performance'
+    | 'diagnostics'
     | 'about';
 
   interface Props {
@@ -66,6 +72,7 @@
     onapikey: (kind: 'openrouter' | 'giphy', value: string) => void;
     onaccount: (id: string, action: 'mute' | 'disable' | 'enable' | 'remove' | 'receipts' | 'workspace', extra?: string) => void;
     onaccountpatch?: (id: string, patch: AccountPatch) => void;
+    onaccountmove?: (id: string, direction: -1 | 1) => void;
     onworkspace: (name: string) => void;
     ondeleteworkspace: (id: string) => void;
     oncreatepriority: (name: string) => void;
@@ -91,6 +98,8 @@
     ) => Promise<void>;
     onrestorebackup: (path: string, password: string) => Promise<void>;
     onaccountmenu?: (account: Account, x: number, y: number) => void;
+    /** Open "sign out everywhere" beside the button that asked for it. */
+    onsignout?: (account: Account, anchor: HTMLElement) => void;
     /** Open the tab that holds `field` and focus it (a new `at` asks again). */
     focus?: { field: 'openrouter-key'; at: number } | null;
   }
@@ -109,6 +118,7 @@
     onapikey,
     onaccount,
     onaccountpatch,
+    onaccountmove,
     onworkspace,
     ondeleteworkspace,
     oncreatepriority,
@@ -120,10 +130,13 @@
     onexportbackup,
     onrestorebackup,
     onaccountmenu,
+    onsignout,
     focus = null,
   }: Props = $props();
 
   let activeTab = $state<SettingsTab>('appearance');
+  /** The account whose mail settings are open beside its button. */
+  let mailSettings = $state<{ account: Account; anchor: HTMLElement } | null>(null);
   let newWs = $state('');
   let newPriority = $state('');
   let tweakcnInput = $state('');
@@ -192,6 +205,7 @@
     { id: 'backup', label: 'Backup' },
     { id: 'keyboard', label: 'Keyboard' },
     { id: 'performance', label: 'Performance' },
+    { id: 'diagnostics', label: 'Diagnostics' },
     { id: 'about', label: 'About' },
   ];
 
@@ -206,7 +220,129 @@
   let updateBusy = $state(false);
   let updateDownloadPath = $state<string | null>(null);
   let updateProgress = $state<UpdateDownloadProgress | null>(null);
-  let diagnosticsCopied = $state(false);
+  let aboutDiagnosticsCopied = $state(false);
+
+  // ---- Diagnostics ---------------------------------------------------------------------
+  let diagnosticsReport = $state<DiagnosticsReport | null>(null);
+  let diagnosticsPreview = $state<DiagnosticsLogs | null>(null);
+  let diagnosticsLoading = $state(false);
+  let diagnosticsLogsLoading = $state(false);
+  let diagnosticsError = $state<string | null>(null);
+  let diagnosticsStatus = $state('');
+  let diagnosticsCopyState = $state<'' | 'system' | 'logs30' | 'logs60'>('');
+  let diagnosticsWindowMinutes = $state<30 | 60>(30);
+  let diagnosticsLoaded = false;
+  let diagnosticsStatusTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function setDiagnosticsStatus(message: string) {
+    diagnosticsStatus = message;
+    if (diagnosticsStatusTimer) clearTimeout(diagnosticsStatusTimer);
+    diagnosticsStatusTimer = setTimeout(() => (diagnosticsStatus = ''), 4000);
+  }
+
+  async function loadDiagnostics() {
+    diagnosticsLoading = true;
+    diagnosticsError = null;
+    try {
+      const [report, logs] = await Promise.all([
+        fetchDiagnosticsReport(),
+        fetchDiagnosticsLogs(diagnosticsWindowMinutes, 400),
+      ]);
+      diagnosticsReport = report;
+      diagnosticsPreview = logs;
+    } catch (e) {
+      diagnosticsError = e instanceof Error ? e.message : String(e);
+    } finally {
+      diagnosticsLoading = false;
+    }
+  }
+
+  async function loadDiagnosticsLogs() {
+    diagnosticsLogsLoading = true;
+    diagnosticsError = null;
+    try {
+      diagnosticsPreview = await fetchDiagnosticsLogs(diagnosticsWindowMinutes, 400);
+    } catch (e) {
+      diagnosticsError = e instanceof Error ? e.message : String(e);
+    } finally {
+      diagnosticsLogsLoading = false;
+    }
+  }
+
+  async function setDiagnosticsWindow(minutes: 30 | 60) {
+    if (diagnosticsWindowMinutes === minutes) return;
+    diagnosticsWindowMinutes = minutes;
+    await loadDiagnosticsLogs();
+  }
+
+  $effect(() => {
+    if (activeTab !== 'diagnostics') {
+      diagnosticsLoaded = false;
+      return;
+    }
+    if (diagnosticsLoaded) return;
+    diagnosticsLoaded = true;
+    void loadDiagnostics();
+  });
+
+  async function copyDiagnosticsReport(kind: 'system' | 'logs30' | 'logs60') {
+    const minutes = kind === 'logs30' ? 30 : kind === 'logs60' ? 60 : 0;
+    diagnosticsError = null;
+    try {
+      const text = await fetchDiagnosticsReportText(minutes);
+      await navigator.clipboard.writeText(text);
+      diagnosticsCopyState = kind;
+      setDiagnosticsStatus(
+        kind === 'system'
+          ? 'System details copied.'
+          : `Report with ${kind === 'logs30' ? '30 min' : '1 hour'} logs copied.`
+      );
+      setTimeout(() => (diagnosticsCopyState = ''), 2500);
+    } catch (e) {
+      diagnosticsError = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  function formatUptime(totalSeconds: number): string {
+    const seconds = Math.max(0, Math.floor(totalSeconds));
+    const days = Math.floor(seconds / 86400);
+    const hours = Math.floor((seconds % 86400) / 3600);
+    const minutes = Math.floor((seconds % 3600) / 60);
+    const secs = seconds % 60;
+    const parts: string[] = [];
+    if (days) parts.push(`${days}d`);
+    if (hours || days) parts.push(`${hours}h`);
+    if (minutes || hours || days) parts.push(`${minutes}m`);
+    parts.push(`${secs}s`);
+    return parts.join(' ');
+  }
+
+  function usedPercent(used: number, total: number): number {
+    if (!Number.isFinite(used) || !Number.isFinite(total) || total <= 0) return 0;
+    return Math.max(0, Math.min(100, (used / total) * 100));
+  }
+
+  function networkStatusText(network: DiagnosticsNetworkAccounts): string {
+    if (network.total === 0) return 'No accounts';
+    const parts: string[] = [];
+    if (network.connected) parts.push(`${network.connected} connected`);
+    if (network.awaiting_auth) parts.push(`${network.awaiting_auth} awaiting auth`);
+    if (network.error) parts.push(`${network.error} error`);
+    if (network.sleeping) parts.push(`${network.sleeping} sleeping`);
+    if (network.disconnected) parts.push(`${network.disconnected} disconnected`);
+    if (network.connecting) parts.push(`${network.connecting} connecting`);
+    if (network.disabled) parts.push(`${network.disabled} disabled`);
+    return parts.join(' · ') || `${network.total} total`;
+  }
+
+  const diagnosticsLogPreview = $derived(
+    diagnosticsPreview
+      ? diagnosticsPreview.entries
+          .slice(-300)
+          .map((entry) => `${entry.at}  ${entry.level.padEnd(5)}  ${entry.target}: ${entry.message}`)
+          .join('\n')
+      : ''
+  );
 
   let aboutLoaded = false;
   $effect(() => {
@@ -277,28 +413,13 @@
     }
   }
 
-  const installedComponentIds = $derived(
-    overview
-      ? [...new Set(overview.connectors.flatMap((connector) => connector.components.filter((component) => component.installed).map((component) => component.id)))]
-      : []
-  );
-
-  const diagnosticsLine = $derived(
-    [
-      `Shuttle ${appFacts?.version ?? 'unknown version'}`,
-      appFacts?.os ?? 'unknown OS',
-      appFacts?.platform ?? 'unknown platform',
-      `components: ${installedComponentIds.length ? installedComponentIds.join(', ') : 'none installed'}`,
-    ].join(' | ')
-  );
-
   async function copyDiagnostics() {
     try {
-      await navigator.clipboard.writeText(diagnosticsLine);
-      diagnosticsCopied = true;
-      setTimeout(() => (diagnosticsCopied = false), 2000);
+      await navigator.clipboard.writeText(await fetchDiagnosticsReportText(0));
+      aboutDiagnosticsCopied = true;
+      setTimeout(() => (aboutDiagnosticsCopied = false), 2000);
     } catch {
-      diagnosticsCopied = false;
+      aboutDiagnosticsCopied = false;
     }
   }
 
@@ -798,6 +919,50 @@
             />
             Show a small map for shared locations
           </label>
+          <h3 class="privacy-subhead">Email privacy</h3>
+          <p class="hint">
+            Remote images in HTML email can tell the sender when a message was opened and show
+            this device's IP address. They are blocked unless you turn this on; each message
+            offers a Show images button.
+          </p>
+          <label class="check">
+            <input
+              type="checkbox"
+              checked={config.privacy?.email_remote_images ?? false}
+              onchange={(e) => patchPrivacy({ email_remote_images: e.currentTarget.checked })}
+            />
+            Load remote images in emails
+          </label>
+          {#if config.privacy?.email_image_senders?.length}
+            <p class="hint">Images always load from:</p>
+            <ul class="image-senders">
+              {#each config.privacy.email_image_senders as sender (sender)}
+                <li>
+                  <span>{sender}</span>
+                  <button
+                    type="button"
+                    class="tiny"
+                    onclick={() =>
+                      patchPrivacy({
+                        email_image_senders: config.privacy.email_image_senders?.filter((s) => s !== sender),
+                      })}>Remove</button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          <label>
+            Undo send
+            <select
+              value={String(config.email_undo_send_seconds ?? 5)}
+              onchange={(e) => onconfig({ ...config, email_undo_send_seconds: Number(e.currentTarget.value) })}
+            >
+              <option value="0">Off</option>
+              <option value="5">5 seconds</option>
+              <option value="10">10 seconds</option>
+              <option value="20">20 seconds</option>
+              <option value="30">30 seconds</option>
+            </select>
+          </label>
           <h3 class="privacy-subhead">AI and translation (OpenRouter)</h3>
           <p class="hint">
             Off until you add your own OpenRouter key. Translate sends only the message you pick to
@@ -923,27 +1088,75 @@
         <section>
           <h2>Accounts</h2>
           <p class="hint">Hibernation is off by default (Notifications). Enable globally or set a custom schedule per account below.</p>
-          <ul class="account-list">
-            {#each accounts as account (account.id)}
-              <li
-                class="account-item"
-                class:disabled={account.disabled}
-                oncontextmenu={(e) => {
-                  e.preventDefault();
-                  onaccountmenu?.(account, e.clientX, e.clientY);
-                }}
-              >
-                <span class="account-icon" style="background: {config.channel_styles[account.connector_id]?.tag ?? CONNECTOR_COLORS[account.connector_id] ?? '#888'}">
-                  <NetworkIcon connectorId={account.connector_id} size={18} />
-                </span>
-                <div class="account-info">
-                  <span class="account-name">{account.name}{account.muted ? ' (muted)' : ''}{account.disabled ? ' (disabled)' : ''}{account.status === 'sleeping' ? ' (asleep)' : ''}</span>
-                  {#if account.identity}
-                    <span class="account-identity">{account.identity}</span>
-                  {/if}
-                  <label class="sleep-mode">
-                    Hibernate
+          <div class="account-table-wrap">
+            <ul class="account-list">
+              <li class="account-row account-head" aria-hidden="true">
+                <span>Order</span>
+                <span>Account</span>
+                <span>Username</span>
+                <span>Hibernate</span>
+                <span>Workspace</span>
+                <span>Mute</span>
+                <span>Disable</span>
+                <span>Receipts</span>
+                <span>Sign out everywhere</span>
+                <span></span>
+              </li>
+              {#each accounts as account, index (account.id)}
+                <li
+                  class="account-row"
+                  class:disabled={account.disabled}
+                  oncontextmenu={(e) => {
+                    e.preventDefault();
+                    onaccountmenu?.(account, e.clientX, e.clientY);
+                  }}
+                >
+                  <div class="acct-order">
+                    <button
+                      type="button"
+                      title="Move up"
+                      aria-label="Move {account.name} up"
+                      disabled={index === 0}
+                      onclick={() => onaccountmove?.(account.id, -1)}>▲</button
+                    >
+                    <button
+                      type="button"
+                      title="Move down"
+                      aria-label="Move {account.name} down"
+                      disabled={index === accounts.length - 1}
+                      onclick={() => onaccountmove?.(account.id, 1)}>▼</button
+                    >
+                  </div>
+                  <div class="account-name-cell">
+                    <span class="account-icon" style="background: {config.channel_styles[account.connector_id]?.tag ?? CONNECTOR_COLORS[account.connector_id] ?? '#888'}">
+                      <NetworkIcon connectorId={account.connector_id} size={16} />
+                    </span>
+                    <span class="account-name" title={account.name}>{account.name}{account.muted ? ' (muted)' : ''}{account.disabled ? ' (disabled)' : ''}{account.status === 'sleeping' ? ' (asleep)' : ''}</span>
+                  </div>
+                  <span class="account-identity" title={account.identity ?? ''}>{account.identity ?? '—'}</span>
+                  <div class="hibernate-cell">
+                    {#if account.connector_id === 'email'}
+                      <label title="Leave blank for all mail. Older local mail is kept.">
+                        Sync (months)
+                        <input type="number" min="1" max="1200" step="1" placeholder="All"
+                          aria-label="Months of email to sync for {account.name}"
+                          value={account.metadata?.mail_sync_months || ''}
+                          onchange={(event) => {
+                            const input = event.currentTarget;
+                            if (!input.reportValidity()) return;
+                            onaccountpatch?.(account.id, { mail_sync_months: Number(input.value) });
+                          }} />
+                      </label>
+                      <button
+                        type="button"
+                        class="tiny"
+                        aria-haspopup="dialog"
+                        onclick={(e) =>
+                          (mailSettings = mailSettings?.account.id === account.id ? null : { account, anchor: e.currentTarget })}
+                      >Mail settings</button>
+                    {/if}
                     <select
+                      aria-label="Hibernate {account.name}"
                       value={accountSleepMode(account)}
                       onchange={(e) => setAccountSleepMode(account, e.currentTarget.value)}
                     >
@@ -951,11 +1164,9 @@
                       <option value="always">Always on</option>
                       <option value="custom">Custom</option>
                     </select>
-                  </label>
-                  {#if accountSleepMode(account) === 'custom'}
-                    <div class="row">
+                    {#if accountSleepMode(account) === 'custom'}
                       <label>
-                        After
+                        After (min)
                         <input
                           type="number"
                           min="1"
@@ -967,7 +1178,7 @@
                         />
                       </label>
                       <label>
-                        Check
+                        Check (min)
                         <input
                           type="number"
                           min="0"
@@ -978,12 +1189,11 @@
                             })}
                         />
                       </label>
-                    </div>
-                  {/if}
-                </div>
-                <div class="acct-actions">
+                    {/if}
+                  </div>
                   <select
                     class="workspace-select"
+                    aria-label="Workspace for {account.name}"
                     value={account.workspace_id ?? 'default'}
                     onchange={(e) => onaccount(account.id, 'workspace', e.currentTarget.value)}
                   >
@@ -991,18 +1201,21 @@
                       <option value={ws.id}>{ws.name}</option>
                     {/each}
                   </select>
-                  <button type="button" onclick={() => onaccount(account.id, 'mute')}>{account.muted ? 'Unmute' : 'Mute'}</button>
-                  <button type="button" onclick={() => onaccount(account.id, account.disabled ? 'enable' : 'disable')}>
+                  <button type="button" class="cell-btn" onclick={() => onaccount(account.id, 'mute')}>{account.muted ? 'Unmute' : 'Mute'}</button>
+                  <button type="button" class="cell-btn" onclick={() => onaccount(account.id, account.disabled ? 'enable' : 'disable')}>
                     {account.disabled ? 'Enable' : 'Disable'}
                   </button>
-                  <button type="button" onclick={() => onaccount(account.id, 'receipts')}>
-                    Receipts {account.send_receipts ? 'on' : 'off'}
+                  <button type="button" class="cell-btn" onclick={() => onaccount(account.id, 'receipts')}>
+                    {account.send_receipts ? 'On' : 'Off'}
                   </button>
-                  <button type="button" class="danger" onclick={() => onaccount(account.id, 'remove')}>Remove</button>
-                </div>
-              </li>
-            {/each}
-          </ul>
+                  <button type="button" class="cell-btn" onclick={(e) => onsignout?.(account, e.currentTarget)}>
+                    Sign out everywhere
+                  </button>
+                  <button type="button" class="cell-btn danger" onclick={() => onaccount(account.id, 'remove')}>Remove</button>
+                </li>
+              {/each}
+            </ul>
+          </div>
           <button class="add-account-btn" onclick={onadd} type="button">Add account</button>
         </section>
       {:else if activeTab === 'media'}
@@ -1264,7 +1477,7 @@
               restoreNeedsRestart = false;
               try {
                 await onrestorebackup(restorePath, restorePassword);
-                backupStatus = 'Backup restored. Databases and files were merged into place.';
+                backupStatus = 'Backup unpacked. Restart Shuttle to finish applying it.';
                 restoreNeedsRestart = true;
               } catch (e) {
                 backupStatus = e instanceof Error ? e.message : String(e);
@@ -1345,6 +1558,317 @@
             <p class="hint">Takes effect the next time the window is built. Turn it off if something needs WebGL.</p>
           {/if}
         </section>
+      {:else if activeTab === 'diagnostics'}
+        <section>
+          <h2>Diagnostics</h2>
+          <p class="about-lead">
+            A local snapshot of Shuttle and this computer for bug reports. Nothing is uploaded. Use the copy buttons,
+            then paste the report into the feedback form so we can see what Shuttle is running on.
+          </p>
+          <div class="diag-actions">
+            <button
+              type="button"
+              class="apply-theme-btn"
+              onclick={() => void loadDiagnostics()}
+              disabled={diagnosticsLoading}
+            >
+              {diagnosticsLoading ? 'Reading…' : 'Refresh'}
+            </button>
+            <button
+              type="button"
+              class="tiny"
+              onclick={() => void copyDiagnosticsReport('system')}
+              disabled={diagnosticsLoading}
+            >
+              {diagnosticsCopyState === 'system' ? 'Copied' : 'Copy system details'}
+            </button>
+            <button
+              type="button"
+              class="tiny"
+              onclick={() => void copyDiagnosticsReport('logs30')}
+              disabled={diagnosticsLoading}
+            >
+              {diagnosticsCopyState === 'logs30' ? 'Copied' : 'Copy report + 30 min logs'}
+            </button>
+            <button
+              type="button"
+              class="tiny"
+              onclick={() => void copyDiagnosticsReport('logs60')}
+              disabled={diagnosticsLoading}
+            >
+              {diagnosticsCopyState === 'logs60' ? 'Copied' : 'Copy report + 1 h logs'}
+            </button>
+            <button type="button" class="linkish" onclick={() => void openLink(FEEDBACK_FORM_URL)}>
+              Open feedback form
+            </button>
+          </div>
+          <p class="hint diag-privacy">
+            The report covers the app version and build, OS, CPU, memory, disk space, account counts per network,
+            installed components and recent logs. Message content, contacts, account names, phone numbers, email
+            addresses, JIDs, URLs, tokens and usernames are removed before copying. Logs cover this run.
+          </p>
+          {#if diagnosticsStatus}
+            <p class="hint diag-status" role="status" aria-live="polite">{diagnosticsStatus}</p>
+          {/if}
+          {#if diagnosticsError}
+            <p class="update-error">{diagnosticsError}</p>
+          {/if}
+          {#if diagnosticsReport}
+            {@const report = diagnosticsReport}
+            <p class="hint">Snapshot generated {formatTime(report.generated_at, '12h_full')}.</p>
+            <div class="diag-grid">
+              <div class="diag-card">
+                <h3>Application</h3>
+                <dl>
+                  <dt>Version</dt>
+                  <dd>v{report.app.version}</dd>
+                  <dt>Build</dt>
+                  <dd>
+                    {report.app.build_channel}{#if report.app.git_commit} · {report.app.git_commit}{/if}
+                  </dd>
+                  <dt>Platform</dt>
+                  <dd>{report.app.platform}</dd>
+                  <dt>Uptime</dt>
+                  <dd>{formatUptime(report.app.uptime_seconds)}</dd>
+                  <dt>Shuttle process</dt>
+                  <dd>
+                    {report.app.process_cpu_percent.toFixed(1)}% CPU · {formatBytes(report.app.process_memory_bytes)}
+                  </dd>
+                  <dt>Sidecars</dt>
+                  <dd>
+                    {report.app.sidecar_count} · {report.app.sidecar_cpu_percent.toFixed(1)}% CPU · {formatBytes(report.app.sidecar_memory_bytes)}
+                  </dd>
+                </dl>
+              </div>
+
+              <div class="diag-card">
+                <h3>Operating system</h3>
+                <dl>
+                  <dt>OS</dt>
+                  <dd>{report.os.name}</dd>
+                  {#if report.os.version}
+                    <dt>Version</dt>
+                    <dd>{report.os.version}</dd>
+                  {/if}
+                  {#if report.os.kernel}
+                    <dt>Kernel</dt>
+                    <dd>{report.os.kernel}</dd>
+                  {/if}
+                  <dt>Architecture</dt>
+                  <dd>{report.os.architecture}</dd>
+                  {#if report.os.distribution}
+                    <dt>Distribution</dt>
+                    <dd>{report.os.distribution}</dd>
+                  {/if}
+                  {#if report.os.session_type}
+                    <dt>Session</dt>
+                    <dd>{report.os.session_type}</dd>
+                  {/if}
+                </dl>
+              </div>
+
+              <div class="diag-card">
+                <h3>Processor</h3>
+                <dl>
+                  <dt>Model</dt>
+                  <dd>{report.cpu.brand}</dd>
+                  {#if report.cpu.vendor}
+                    <dt>Vendor</dt>
+                    <dd>{report.cpu.vendor}</dd>
+                  {/if}
+                  <dt>Cores</dt>
+                  <dd>
+                    {report.cpu.physical_cores ?? '?'} physical · {report.cpu.logical_cores} logical
+                  </dd>
+                  {#if report.cpu.frequency_mhz}
+                    <dt>Frequency</dt>
+                    <dd>{report.cpu.frequency_mhz} MHz</dd>
+                  {/if}
+                  <dt>Usage</dt>
+                  <dd>{report.cpu.usage_percent.toFixed(1)}%</dd>
+                </dl>
+                <div
+                  class="diag-meter"
+                  role="img"
+                  aria-label={`CPU usage ${report.cpu.usage_percent.toFixed(1)}%`}
+                >
+                  <span style={`width: ${usedPercent(report.cpu.usage_percent, 100)}%`}></span>
+                </div>
+                {#if report.cpu.per_core_percent.length}
+                  <p class="diag-note">
+                    Per core: {report.cpu.per_core_percent.map((value) => `${value.toFixed(0)}%`).join(' · ')}
+                  </p>
+                {/if}
+              </div>
+
+              <div class="diag-card">
+                <h3>Memory</h3>
+                <dl>
+                  <dt>RAM used</dt>
+                  <dd>{formatBytes(report.memory.used_bytes)} / {formatBytes(report.memory.total_bytes)}</dd>
+                  <dt>Available</dt>
+                  <dd>{formatBytes(report.memory.available_bytes)}</dd>
+                  <dt>Free</dt>
+                  <dd>{formatBytes(report.memory.free_bytes)}</dd>
+                  <dt>Swap</dt>
+                  <dd>
+                    {#if report.memory.swap_total_bytes > 0}
+                      {formatBytes(report.memory.swap_used_bytes)} / {formatBytes(report.memory.swap_total_bytes)}
+                    {:else}
+                      None
+                    {/if}
+                  </dd>
+                </dl>
+                <div
+                  class="diag-meter"
+                  role="img"
+                  aria-label={`RAM usage ${usedPercent(report.memory.used_bytes, report.memory.total_bytes).toFixed(0)}%`}
+                >
+                  <span
+                    style={`width: ${usedPercent(report.memory.used_bytes, report.memory.total_bytes)}%`}
+                  ></span>
+                </div>
+                {#if report.memory.swap_total_bytes > 0}
+                  <div
+                    class="diag-meter"
+                    role="img"
+                    aria-label={`Swap usage ${usedPercent(report.memory.swap_used_bytes, report.memory.swap_total_bytes).toFixed(0)}%`}
+                  >
+                    <span
+                      style={`width: ${usedPercent(report.memory.swap_used_bytes, report.memory.swap_total_bytes)}%`}
+                    ></span>
+                  </div>
+                {/if}
+              </div>
+
+              <div class="diag-card">
+                <h3>Storage</h3>
+                <p class="diag-note">
+                  Shuttle data: {formatBytes(report.storage.app_data_bytes)} · Media cache:
+                  {formatBytes(report.storage.media_cache_bytes)} ({report.storage.media_cache_files} files)
+                </p>
+                {#each report.storage.disks as disk (disk.mount + disk.name)}
+                  <div class="diag-disk">
+                    <div class="diag-disk-head">
+                      <span class="diag-disk-name">{disk.mount || disk.name}</span>
+                      <span class="diag-disk-meta">{disk.file_system}</span>
+                    </div>
+                    <div class="diag-meter" role="img" aria-label={`Disk usage at ${disk.mount}`}>
+                      <span style={`width: ${usedPercent(disk.used_bytes, disk.total_bytes)}%`}></span>
+                    </div>
+                    <div class="diag-disk-meta">
+                      {formatBytes(disk.available_bytes)} free of {formatBytes(disk.total_bytes)} ·
+                      {formatBytes(disk.used_bytes)} used{#if disk.removable} · removable{/if}
+                    </div>
+                  </div>
+                {:else}
+                  <p class="diag-note">No local disks reported.</p>
+                {/each}
+              </div>
+
+              <div class="diag-card">
+                <h3>Accounts</h3>
+                <p class="diag-note">
+                  {report.accounts.total} total · {report.accounts.connected} connected ·
+                  {report.accounts.awaiting_auth} awaiting auth · {report.accounts.error} errors ·
+                  {report.accounts.sleeping} sleeping · {report.accounts.connecting} connecting ·
+                  {report.accounts.disconnected} disconnected{#if report.accounts.disabled} ·
+                  {report.accounts.disabled} disabled{/if}
+                </p>
+                <div class="diag-networks">
+                  {#each report.accounts.networks as network (network.connector_id)}
+                    <div class="diag-network">
+                      <span class="diag-network-name">
+                        <NetworkIcon connectorId={network.connector_id} size={15} />
+                        {network.label}
+                      </span>
+                      <strong>{network.total}</strong>
+                      <span class="diag-network-count">{networkStatusText(network)}</span>
+                    </div>
+                  {/each}
+                </div>
+              </div>
+
+              <div class="diag-card">
+                <h3>Data</h3>
+                <dl>
+                  <dt>Conversations</dt>
+                  <dd>{report.data.conversations}</dd>
+                  <dt>Messages</dt>
+                  <dd>{report.data.messages}</dd>
+                </dl>
+              </div>
+
+              <div class="diag-card">
+                <h3>Installed components</h3>
+                {#if report.components.length === 0}
+                  <p class="diag-note">No components installed yet.</p>
+                {:else}
+                  <ul class="diag-component-list">
+                    {#each report.components as component (component.id)}
+                      <li>
+                        <span>{component.id}</span>
+                        <span class="diag-disk-meta">
+                          {component.version ?? 'unknown'}{component.source ? ` · ${component.source}` : ''}
+                        </span>
+                      </li>
+                    {/each}
+                  </ul>
+                {/if}
+              </div>
+            </div>
+          {:else if diagnosticsLoading}
+            <p class="hint">Reading system details…</p>
+          {/if}
+        </section>
+
+        <section>
+          <h2>Recent logs</h2>
+          <p class="hint">
+            App and connector logs from this run. Diagnostics keeps only the last hour and redacts private values as
+            it records them.
+          </p>
+          <div class="diag-actions">
+            <div class="diag-window-toggle" role="group" aria-label="Log window">
+              <button
+                type="button"
+                class:active={diagnosticsWindowMinutes === 30}
+                onclick={() => void setDiagnosticsWindow(30)}
+                disabled={diagnosticsLogsLoading}
+              >
+                Last 30 min
+              </button>
+              <button
+                type="button"
+                class:active={diagnosticsWindowMinutes === 60}
+                onclick={() => void setDiagnosticsWindow(60)}
+                disabled={diagnosticsLogsLoading}
+              >
+                Last 1 hour
+              </button>
+            </div>
+            {#if diagnosticsPreview}
+              <span class="hint">
+                {diagnosticsPreview.total} log line{diagnosticsPreview.total === 1 ? '' : 's'} in the last
+                {diagnosticsPreview.window_minutes === 30 ? '30 minutes' : 'hour'}{#if diagnosticsPreview.total > diagnosticsPreview.entries.length},
+                  newest {diagnosticsPreview.entries.length} loaded{/if}.
+              </span>
+            {/if}
+            {#if diagnosticsLogsLoading}
+              <span class="hint">Reading logs…</span>
+            {/if}
+          </div>
+          {#if diagnosticsPreview && diagnosticsPreview.entries.length > 0}
+            <p class="hint">
+              Showing up to 300 lines in this preview; copied reports include every line in the selected window.
+            </p>
+            <pre class="diag-logs">{diagnosticsLogPreview}</pre>
+          {:else if diagnosticsPreview && !diagnosticsLogsLoading}
+            <p class="hint">No log lines in this window yet.</p>
+          {:else if !diagnosticsPreview && !diagnosticsLogsLoading}
+            <p class="hint">Open Diagnostics to load recent logs.</p>
+          {/if}
+        </section>
       {:else if activeTab === 'about'}
         <section>
           <h2>About Shuttle</h2>
@@ -1423,16 +1947,17 @@
               Open the feedback form
             </button>
             <button type="button" class="tiny" onclick={() => void copyDiagnostics()}>
-              {diagnosticsCopied ? 'Copied' : 'Copy diagnostics'}
+              {aboutDiagnosticsCopied ? 'Copied' : 'Copy system details'}
+            </button>
+            <button type="button" class="linkish" onclick={() => (activeTab = 'diagnostics')}>
+              Open Diagnostics
             </button>
           </div>
           <p class="hint">
-            The diagnostics line holds the app version, your OS, the platform key and the installed component ids. Paste
-            it into the form so we know what to reproduce.
+            Copies the system report from <strong>Settings → Diagnostics</strong>: app version, OS, hardware, storage,
+            account counts and installed components, without private data. Paste it into the form so we know what to
+            reproduce.
           </p>
-          {#if diagnosticsCopied}
-            <p class="hint"><code>{diagnosticsLine}</code></p>
-          {/if}
         </section>
 
         <section>
@@ -1527,7 +2052,35 @@
   </div>
 </div>
 
+{#if mailSettings}
+  <AnchoredPopover
+    anchor={mailSettings.anchor}
+    title="Mail settings: {mailSettings.account.name}"
+    width={460}
+    onclose={() => (mailSettings = null)}
+  >
+    {#key mailSettings.account.id}
+      <EmailAccountForm account={mailSettings.account} onclose={() => (mailSettings = null)} />
+    {/key}
+  </AnchoredPopover>
+{/if}
+
 <style>
+  .image-senders {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .image-senders li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 2px 0;
+    overflow-wrap: anywhere;
+  }
+
   .settings {
     display: flex;
     flex-direction: column;
@@ -1688,21 +2241,69 @@
     flex-direction: column;
     gap: 8px;
   }
-  /* Accounts and About blocks read as compact cards, two to four per row. */
-  .account-list {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(max(220px, calc((100% - 30px) / 4)), 1fr));
-    gap: 10px;
-    align-items: start;
+  /* Accounts: one row per account, one column per setting. */
+  .account-table-wrap {
+    overflow-x: auto;
   }
-  .account-item {
-    display: flex;
-    flex-wrap: wrap;
+  .account-list {
+    min-width: 1080px;
+    gap: 4px;
+  }
+  .account-row {
+    display: grid;
+    grid-template-columns: 56px minmax(150px, 1.4fr) minmax(130px, 1.2fr) minmax(150px, 1.2fr) 120px 76px 76px 76px 150px 76px;
+    column-gap: 10px;
     align-items: center;
-    gap: 8px;
-    padding: 10px;
+    padding: 8px 10px;
     background: var(--bg-input);
     border-radius: var(--radius-md);
+  }
+  .account-head {
+    background: transparent;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+    padding-top: 0;
+    padding-bottom: 0;
+  }
+  .account-name-cell {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .account-name, .account-identity {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .hibernate-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+  .hibernate-cell label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .hibernate-cell input {
+    width: 56px;
+  }
+  .cell-btn {
+    border: 1px solid var(--border);
+    background: transparent;
+    border-radius: var(--radius-sm);
+    padding: 6px 4px;
+    cursor: pointer;
+    font-size: 12px;
+    color: inherit;
   }
   .rule-item {
     display: flex;
@@ -1719,7 +2320,7 @@
     gap: 2px;
     min-width: 0;
   }
-  .account-item.disabled {
+  .account-row.disabled {
     opacity: 0.65;
   }
   .account-icon {
@@ -1731,10 +2332,6 @@
     justify-content: center;
     color: white;
   }
-  .account-info {
-    flex: 1;
-    min-width: 0;
-  }
   .account-name {
     font-weight: 600;
     font-size: 13px;
@@ -1743,17 +2340,6 @@
     display: block;
     font-size: 12px;
     color: var(--text-muted);
-  }
-  .sleep-mode {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-top: 6px;
-    font-size: 12px;
-    color: var(--text-muted);
-  }
-  .sleep-mode select {
-    flex: 1;
   }
   .acct-actions {
     display: flex;
@@ -1768,6 +2354,26 @@
     padding: 6px 10px;
     font-size: 12px;
     color: var(--text-primary);
+  }
+  .acct-order {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    width: 32px;
+  }
+  .acct-order button {
+    border: 1px solid var(--border);
+    background: transparent;
+    border-radius: var(--radius-sm);
+    padding: 1px 8px;
+    cursor: pointer;
+    font-size: 10px;
+    line-height: 1.4;
+    color: inherit;
+  }
+  .acct-order button:disabled {
+    opacity: 0.3;
+    cursor: default;
   }
   .acct-actions button, .add-account-btn, .tiny, .stack > button {
     border: 1px solid var(--border);
@@ -1935,8 +2541,195 @@
   .feedback-actions {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 12px;
     margin-top: 12px;
+  }
+  .diag-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 10px 0;
+  }
+  .diag-privacy {
+    max-width: 860px;
+  }
+  .diag-status {
+    color: var(--accent);
+  }
+  .diag-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+    gap: 10px;
+    align-items: start;
+    margin-top: 12px;
+  }
+  .diag-card {
+    min-width: 0;
+    padding: 12px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+  }
+  .diag-card h3 {
+    margin: 0 0 8px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .diag-card dl {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 4px 12px;
+    margin: 0;
+    font-size: 12px;
+  }
+  .diag-card dt {
+    color: var(--text-muted);
+  }
+  .diag-card dd {
+    margin: 0;
+    text-align: right;
+    overflow-wrap: anywhere;
+    font-variant-numeric: tabular-nums;
+  }
+  .diag-note {
+    margin: 8px 0 0;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--text-muted);
+  }
+  .diag-meter {
+    height: 6px;
+    margin-top: 8px;
+    overflow: hidden;
+    border-radius: 999px;
+    background: var(--bg-active, rgba(128, 128, 128, 0.18));
+  }
+  .diag-meter > span {
+    display: block;
+    height: 100%;
+    border-radius: inherit;
+    background: var(--accent);
+  }
+  .diag-disk {
+    padding: 8px 0;
+    border-top: 1px solid var(--border-subtle);
+  }
+  .diag-disk:first-of-type {
+    border-top: none;
+    padding-top: 2px;
+  }
+  .diag-disk-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+  }
+  .diag-disk-name {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .diag-disk-meta {
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--text-muted);
+  }
+  .diag-networks {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-top: 4px;
+  }
+  .diag-network {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 1px 8px;
+    align-items: center;
+    padding: 6px 0;
+    border-top: 1px solid var(--border-subtle);
+    font-size: 12px;
+  }
+  .diag-network:first-child {
+    border-top: none;
+  }
+  .diag-network-name {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font-weight: 600;
+  }
+  .diag-network-count {
+    grid-column: 1 / -1;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .diag-component-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: 12px;
+  }
+  .diag-component-list li {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    min-width: 0;
+  }
+  .diag-component-list li > span:first-child {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .diag-component-list .diag-disk-meta {
+    flex-shrink: 0;
+    text-align: right;
+  }
+  .diag-window-toggle {
+    display: inline-flex;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+  }
+  .diag-window-toggle button {
+    border: none;
+    background: transparent;
+    padding: 6px 10px;
+    font-size: 12px;
+    color: inherit;
+    cursor: pointer;
+  }
+  .diag-window-toggle button + button {
+    border-left: 1px solid var(--border);
+  }
+  .diag-window-toggle button.active {
+    background: var(--bg-active);
+    font-weight: 600;
+  }
+  .diag-window-toggle button:disabled {
+    opacity: 0.6;
+    cursor: wait;
+  }
+  .diag-logs {
+    max-height: 360px;
+    margin: 10px 0 0;
+    padding: 10px 12px;
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px;
+    line-height: 1.5;
   }
 
   .privacy-subhead {

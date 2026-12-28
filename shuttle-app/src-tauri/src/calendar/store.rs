@@ -1,12 +1,73 @@
 //! `calendar/calendar.sqlite`: its own file, so a large sync never holds the lock that chat
-//! operations take on `app.sqlite`.
+//! operations take on `app.sqlite`. Sealed with SQLCipher, because a copied cache would name the
+//! people and places in the person's week.
 
 use super::model::*;
+use crate::db::{DbError, CALENDAR_DB_PURPOSE};
 use chrono::Utc;
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::Path;
 use uuid::Uuid;
+
+const SCHEMA: &str = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
+    CREATE TABLE IF NOT EXISTS calendar_accounts (
+        id TEXT PRIMARY KEY,
+        provider TEXT NOT NULL,
+        identity TEXT NOT NULL,
+        name TEXT NOT NULL,
+        group_label TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'ok',
+        read_only INTEGER NOT NULL DEFAULT 0,
+        last_sync_at TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE(provider, identity)
+    );
+    CREATE TABLE IF NOT EXISTS calendars (
+        id TEXT PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES calendar_accounts(id) ON DELETE CASCADE,
+        remote_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        remote_color TEXT,
+        user_color TEXT,
+        access_role TEXT NOT NULL DEFAULT '',
+        is_primary INTEGER NOT NULL DEFAULT 0,
+        timezone TEXT,
+        visible INTEGER NOT NULL DEFAULT 1,
+        sync_cursor TEXT,
+        window_start TEXT,
+        window_end TEXT,
+        last_error TEXT,
+        UNIQUE(account_id, remote_id)
+    );
+    CREATE TABLE IF NOT EXISTS calendar_events (
+        id TEXT PRIMARY KEY,
+        calendar_id TEXT NOT NULL REFERENCES calendars(id) ON DELETE CASCADE,
+        remote_id TEXT NOT NULL,
+        ical_uid TEXT,
+        series_id TEXT,
+        status TEXT NOT NULL DEFAULT '',
+        title TEXT NOT NULL DEFAULT '',
+        location TEXT,
+        description TEXT,
+        start_utc TEXT,
+        end_utc TEXT,
+        start_date TEXT,
+        end_date TEXT,
+        all_day INTEGER NOT NULL DEFAULT 0,
+        tzid TEXT,
+        organizer TEXT,
+        attendees TEXT,
+        self_response TEXT,
+        join_url TEXT,
+        web_url TEXT,
+        busy INTEGER NOT NULL DEFAULT 1,
+        UNIQUE(calendar_id, remote_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_cal_events_time ON calendar_events(start_utc, end_utc);
+    CREATE INDEX IF NOT EXISTS idx_cal_events_date ON calendar_events(start_date, end_date);
+    CREATE INDEX IF NOT EXISTS idx_cal_events_series ON calendar_events(calendar_id, series_id);";
 
 pub type Result<T> = std::result::Result<T, rusqlite::Error>;
 
@@ -72,15 +133,22 @@ fn map_event(row: &Row<'_>) -> Result<StoredEvent> {
 }
 
 impl CalendarStore {
-    pub fn open(data_dir: &Path) -> Result<Self> {
+    pub fn open(data_dir: &Path) -> std::result::Result<Self, DbError> {
         let dir = data_dir.join("calendar");
-        let _ = std::fs::create_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         }
-        Self::with(Connection::open(dir.join("calendar.sqlite"))?)
+        let path = dir.join("calendar.sqlite");
+        // The chat store normally initialises the key first; a calendar opened alone sets it too.
+        crate::crypto::init(data_dir);
+        #[cfg(test)]
+        crate::crypto::use_test_key();
+        let conn = crate::db::open_sealed(&path, CALENDAR_DB_PURPOSE)?;
+        crate::db::restrict_db_files(&path);
+        Self::with(conn).map_err(DbError::from)
     }
 
     pub fn in_memory() -> Result<Self> {
@@ -88,66 +156,7 @@ impl CalendarStore {
     }
 
     fn with(conn: Connection) -> Result<Self> {
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;
-            CREATE TABLE IF NOT EXISTS calendar_accounts (
-                id TEXT PRIMARY KEY,
-                provider TEXT NOT NULL,
-                identity TEXT NOT NULL,
-                name TEXT NOT NULL,
-                group_label TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL DEFAULT 'ok',
-                read_only INTEGER NOT NULL DEFAULT 0,
-                last_sync_at TEXT,
-                last_error TEXT,
-                created_at TEXT NOT NULL,
-                UNIQUE(provider, identity)
-            );
-            CREATE TABLE IF NOT EXISTS calendars (
-                id TEXT PRIMARY KEY,
-                account_id TEXT NOT NULL REFERENCES calendar_accounts(id) ON DELETE CASCADE,
-                remote_id TEXT NOT NULL,
-                name TEXT NOT NULL,
-                remote_color TEXT,
-                user_color TEXT,
-                access_role TEXT NOT NULL DEFAULT '',
-                is_primary INTEGER NOT NULL DEFAULT 0,
-                timezone TEXT,
-                visible INTEGER NOT NULL DEFAULT 1,
-                sync_cursor TEXT,
-                window_start TEXT,
-                window_end TEXT,
-                last_error TEXT,
-                UNIQUE(account_id, remote_id)
-            );
-            CREATE TABLE IF NOT EXISTS calendar_events (
-                id TEXT PRIMARY KEY,
-                calendar_id TEXT NOT NULL REFERENCES calendars(id) ON DELETE CASCADE,
-                remote_id TEXT NOT NULL,
-                ical_uid TEXT,
-                series_id TEXT,
-                status TEXT NOT NULL DEFAULT '',
-                title TEXT NOT NULL DEFAULT '',
-                location TEXT,
-                description TEXT,
-                start_utc TEXT,
-                end_utc TEXT,
-                start_date TEXT,
-                end_date TEXT,
-                all_day INTEGER NOT NULL DEFAULT 0,
-                tzid TEXT,
-                organizer TEXT,
-                attendees TEXT,
-                self_response TEXT,
-                join_url TEXT,
-                web_url TEXT,
-                busy INTEGER NOT NULL DEFAULT 1,
-                UNIQUE(calendar_id, remote_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_cal_events_time ON calendar_events(start_utc, end_utc);
-            CREATE INDEX IF NOT EXISTS idx_cal_events_date ON calendar_events(start_date, end_date);
-            CREATE INDEX IF NOT EXISTS idx_cal_events_series ON calendar_events(calendar_id, series_id);",
-        )?;
+        conn.execute_batch(SCHEMA)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -479,4 +488,188 @@ fn upsert_event(conn: &Connection, calendar_id: &str, e: &EventRecord) -> Result
         ],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::model::*;
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    const TEST_KEY: [u8; 32] = [7u8; 32];
+
+    fn sibling(path: &Path, suffix: &str) -> PathBuf {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn calendar_path(data_dir: &Path) -> PathBuf {
+        data_dir.join("calendar").join("calendar.sqlite")
+    }
+
+    /// A plaintext database as an older build left it.
+    fn seed_plaintext(data_dir: &Path) {
+        let path = calendar_path(data_dir);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "INSERT INTO calendar_accounts (id, provider, identity, name, created_at)
+             VALUES ('a1', 'google', 'me@example.com', 'me@example.com', '2026-12-01T00:00:00.000Z');
+             INSERT INTO calendars (id, account_id, remote_id, name, is_primary)
+             VALUES ('c1', 'a1', 'primary', 'Primary', 1);
+             INSERT INTO calendar_events (id, calendar_id, remote_id, title, start_utc, end_utc)
+             VALUES ('e1', 'c1', 'r1', 'Dentist with Alice', '2026-12-06T09:00:00.000Z', '2026-12-06T09:30:00.000Z'),
+                    ('e2', 'c1', 'r2', 'Lunch with Bob', '2026-12-06T12:00:00.000Z', '2026-12-06T13:00:00.000Z');",
+        )
+        .unwrap();
+    }
+
+    fn titles(store: &CalendarStore) -> Vec<String> {
+        let mut titles: Vec<String> = store
+            .events_between(
+                "2000-01-01T00:00:00.000Z",
+                "2100-01-01T00:00:00.000Z",
+                "2000-01-01",
+                "2100-01-01",
+            )
+            .unwrap()
+            .into_iter()
+            .map(|e| e.event.title)
+            .collect();
+        titles.sort();
+        titles
+    }
+
+    fn writes_nothing_plaintext(data_dir: &Path) {
+        for entry in fs::read_dir(data_dir.join("calendar")).unwrap() {
+            let bytes = fs::read(entry.unwrap().path()).unwrap();
+            assert_ne!(&bytes[..bytes.len().min(16)], b"SQLite format 3\0");
+            assert!(!contains(&bytes, b"Dentist with Alice"));
+            assert!(!contains(&bytes, b"me@example.com"));
+        }
+    }
+
+    #[test]
+    fn a_calendar_database_is_sealed_at_rest_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CalendarStore::open(dir.path()).unwrap();
+        let account = store
+            .save_account(PROVIDER_GOOGLE, "me@example.com", false)
+            .unwrap();
+        store
+            .replace_calendars(
+                &account,
+                &[RemoteCalendar {
+                    remote_id: "primary".into(),
+                    name: "Primary".into(),
+                    access_role: "owner".into(),
+                    is_primary: true,
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+        let calendar = store.account(&account).unwrap().unwrap().calendars[0]
+            .id
+            .clone();
+        let now = Utc::now();
+        store
+            .apply_sync(
+                &calendar,
+                &[Change::Upsert(Box::new(EventRecord {
+                    remote_id: "r1".into(),
+                    title: "Dentist with Alice".into(),
+                    start_utc: Some(fmt_instant(now)),
+                    end_utc: Some(fmt_instant(now + chrono::Duration::hours(1))),
+                    ..Default::default()
+                }))],
+                true,
+                Some("cursor"),
+                Window::around(now),
+            )
+            .unwrap();
+        drop(store);
+
+        writes_nothing_plaintext(dir.path());
+        let reopened = CalendarStore::open(dir.path()).unwrap();
+        assert_eq!(titles(&reopened), ["Dentist with Alice"]);
+    }
+
+    #[test]
+    fn a_plaintext_calendar_database_is_encrypted_once_with_every_row_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = calendar_path(dir.path());
+        seed_plaintext(dir.path());
+        assert_eq!(&fs::read(&path).unwrap()[..16], b"SQLite format 3\0");
+
+        let store = CalendarStore::open(dir.path()).unwrap();
+        assert_eq!(titles(&store), ["Dentist with Alice", "Lunch with Bob"]);
+        drop(store);
+        assert_ne!(&fs::read(&path).unwrap()[..15], b"SQLite format 3");
+        assert!(!sibling(&path, ".enc-migrating").exists());
+        assert!(!sibling(&path, ".plaintext-bak").exists());
+
+        let again = CalendarStore::open(dir.path()).unwrap();
+        assert_eq!(titles(&again), ["Dentist with Alice", "Lunch with Bob"]);
+        assert!(
+            !sibling(&path, ".plaintext-bak").exists(),
+            "a sealed database is not rewritten again"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_encryption_recovers_from_the_original_or_the_verified_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = calendar_path(dir.path());
+        seed_plaintext(dir.path());
+        // A crash during the export leaves a half-written copy beside the intact original.
+        let tmp = sibling(&path, ".enc-migrating");
+        fs::copy(&path, &tmp).unwrap();
+        let mut half = fs::read(&tmp).unwrap();
+        half.truncate(half.len() / 2);
+        fs::write(&tmp, &half).unwrap();
+
+        let store = CalendarStore::open(dir.path()).unwrap();
+        assert_eq!(titles(&store), ["Dentist with Alice", "Lunch with Bob"]);
+        drop(store);
+        assert!(!tmp.exists(), "the untrusted copy is dropped");
+
+        // A crash between the two renames leaves the verified copy and the plaintext aside.
+        let dir = tempfile::tempdir().unwrap();
+        let path = calendar_path(dir.path());
+        seed_plaintext(dir.path());
+        let sealed = dir.path().join("sealed.sqlite");
+        fs::copy(&path, &sealed).unwrap();
+        crate::db::rewrite_database(&sealed, CALENDAR_DB_PURPOSE, None, &TEST_KEY).unwrap();
+        fs::rename(&path, sibling(&path, ".plaintext-bak")).unwrap();
+        let tmp = sibling(&path, ".enc-migrating");
+        fs::copy(&sealed, &tmp).unwrap();
+
+        let store = CalendarStore::open(dir.path()).unwrap();
+        assert_eq!(titles(&store), ["Dentist with Alice", "Lunch with Bob"]);
+        drop(store);
+        assert!(!tmp.exists() && !sibling(&path, ".plaintext-bak").exists());
+    }
+
+    #[test]
+    fn a_calendar_database_from_another_install_fails_clearly_and_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = calendar_path(dir.path());
+        seed_plaintext(dir.path());
+        crate::db::rewrite_database(&path, CALENDAR_DB_PURPOSE, None, &[3u8; 32]).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let err = match CalendarStore::open(dir.path()) {
+            Ok(_) => panic!("a foreign key must not open the calendar database"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("left untouched"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), before, "the file is unchanged");
+    }
 }

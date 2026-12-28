@@ -187,6 +187,8 @@ pub struct ConversationEvent {
     pub self_is_admin: Option<bool>,
     /// Legacy title rule only: bulk-sync titles may replace a stored one.
     pub history: bool,
+    /// Connector owns the chat title (an email subject) and may replace a stored one.
+    pub retitle: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -489,6 +491,34 @@ fn effective_marker(
     }
 }
 
+const INBOUND_AFTER_MARKER: &str = "AND unixepoch(timestamp, 'subsec') >= ?3
+    AND CAST(ROUND(unixepoch(timestamp, 'subsec') * 1000) AS INTEGER) > ?2";
+
+/// Find the oldest unread row in the same order used by message pages.
+pub(super) fn first_unread_message(
+    conn: &Connection,
+    conv_id: &str,
+) -> Result<Option<String>, DbError> {
+    let Some(lite) = lite_by_id(conn, conv_id)? else {
+        return Ok(None);
+    };
+    let marker = effective_marker(lite.read_through, inbox_baseline(conn)?, lite.unread_keep);
+    let predicate = marker.map_or("", |_| INBOUND_AFTER_MARKER);
+    let sql = format!(
+        "SELECT id FROM messages WHERE conversation_id = ?1 AND direction = 'inbound'
+         {predicate} ORDER BY unixepoch(timestamp, 'subsec') ASC, id DESC LIMIT 1"
+    );
+    let id = match marker {
+        Some(m) => conn.query_row(
+            &sql,
+            params![conv_id, millis(m), (millis(m) - 1) as f64 / 1000.0],
+            |r| r.get(0),
+        ),
+        None => conn.query_row(&sql, params![conv_id], |r| r.get(0)),
+    };
+    Ok(id.optional()?)
+}
+
 /// Recompute the cached `unread_count` from the marker. Writes only when the value changes.
 /// Returns the new count when it changed.
 fn recompute_unread(
@@ -511,9 +541,10 @@ fn recompute_unread(
     );
     let mut count: i64 = match marker {
         Some(m) => conn.query_row(
-            "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND direction = 'inbound'
-             AND unixepoch(timestamp, 'subsec') >= ?3
-             AND CAST(ROUND(unixepoch(timestamp, 'subsec') * 1000) AS INTEGER) > ?2",
+            &format!(
+                "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND direction = 'inbound'
+                 {INBOUND_AFTER_MARKER}"
+            ),
             params![conv_id, millis(m), (millis(m) - 1) as f64 / 1000.0],
             |r| r.get(0),
         )?,
@@ -1375,6 +1406,66 @@ impl Database {
         Ok(out)
     }
 
+    /// `message.status`: the other side received or read messages we sent. Names the messages
+    /// by remote id, or "everything up to `through`" for networks that only report a read
+    /// marker. Status only moves forward (sent, delivered, read) and failed rows stay failed.
+    pub fn apply_outbound_receipt(
+        &self,
+        account_id: &str,
+        remote: &str,
+        alts: &[String],
+        ids: &[String],
+        through: Option<DateTime<Utc>>,
+        status: &MessageStatus,
+    ) -> Result<Vec<Message>, DbError> {
+        let (target, below): (&str, &[&str]) = match status {
+            MessageStatus::Delivered => ("delivered", &["pending", "sent"]),
+            MessageStatus::Read => ("read", &["pending", "sent", "delivered"]),
+            _ => return Ok(Vec::new()),
+        };
+        let inbox = self.inbox(account_id)?;
+        let conn = inbox.conn.lock();
+        let Some(conversation_id) = find_conversation_id(&conn, account_id, remote, alts)? else {
+            return Ok(Vec::new());
+        };
+        let tx = conn.unchecked_transaction()?;
+        let marks = below.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(",");
+        let mut hit: Vec<String> = Vec::new();
+        {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id FROM messages WHERE conversation_id = ?1 AND remote_id = ?2
+                 AND direction = 'outbound' AND status IN ({marks})"
+            ))?;
+            for id in ids {
+                let rows = stmt.query_map(params![conversation_id, id], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    hit.push(row?);
+                }
+            }
+        }
+        if let Some(through) = through {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id FROM messages WHERE conversation_id = ?1 AND direction = 'outbound'
+                 AND remote_id IS NOT NULL AND status IN ({marks})
+                 AND unixepoch(timestamp, 'subsec') <= ?2"
+            ))?;
+            let secs = through.timestamp_millis() as f64 / 1000.0;
+            let rows = stmt.query_map(params![conversation_id, secs], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                hit.push(row?);
+            }
+        }
+        hit.sort();
+        hit.dedup();
+        let mut out = Vec::with_capacity(hit.len());
+        for id in &hit {
+            tx.execute("UPDATE messages SET status = ?1 WHERE id = ?2", params![target, id])?;
+            out.push(get_message_locked(&tx, &conversation_id, id)?);
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
     /// Store a message the user sent from this app (status as given, no remote id yet).
     pub fn insert_message(&self, msg: &Message) -> Result<bool, DbError> {
         let account_id = self.conversation_account(&msg.conversation_id)?;
@@ -1403,6 +1494,56 @@ impl Database {
         )?;
         tx.commit()?;
         Ok(out.kind == IngestKind::Inserted)
+    }
+
+    /// Mailboxes can have unread holes, so a timestamp alone cannot represent their flags.
+    pub fn apply_mail_state(
+        &self,
+        account_id: &str,
+        remote: &str,
+        folders: &Value,
+        unread: u64,
+    ) -> Result<Option<Conversation>, DbError> {
+        let inbox = self.inbox(account_id)?;
+        let conn = inbox.conn.lock();
+        let Some(mut conv) = super::get_conversation_by_remote_locked(&conn, account_id, remote)?
+        else {
+            return Ok(None);
+        };
+        if conv.metadata.get("mail_folders") == Some(folders) && conv.unread_count as u64 == unread
+        {
+            return Ok(None);
+        }
+        conv.metadata =
+            merge_json_objects(conv.metadata, serde_json::json!({"mail_folders":folders}));
+        conn.execute(
+            "UPDATE conversations SET metadata=?1, unread_count=?2 WHERE id=?3",
+            params![
+                conv.metadata.to_string(),
+                unread.min(u32::MAX as u64) as u32,
+                conv.id
+            ],
+        )?;
+        Ok(Some(get_conversation_locked(&conn, &conv.id)?))
+    }
+
+    /// Set the chat title a connector owns (an email subject). Returns the updated row when it changed.
+    pub fn set_conversation_title(
+        &self,
+        conversation_id: &str,
+        title: &str,
+    ) -> Result<Option<Conversation>, DbError> {
+        let account_id = self.conversation_account(conversation_id)?;
+        let inbox = self.inbox(&account_id)?;
+        let conn = inbox.conn.lock();
+        let changed = conn.execute(
+            "UPDATE conversations SET title = ?1, updated_at = ?2 WHERE id = ?3 AND title != ?1",
+            params![title, ts_string(Utc::now()), conversation_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(Some(get_conversation_locked(&conn, conversation_id)?))
     }
 
     /// `chat.read`: the account read this chat elsewhere up to `read_through` (W6).
@@ -1517,7 +1658,8 @@ impl Database {
             Some(r) if r == remote_message_id => {
                 if status == "pending" || status == "failed" {
                     tx.execute(
-                        "UPDATE messages SET status = 'sent' WHERE id = ?1",
+                        "UPDATE messages SET status = 'sent',
+                            metadata = json_remove(metadata, '$.email_send_uncertain') WHERE id = ?1",
                         params![request_id],
                     )?;
                     SendReconcile::Updated {
@@ -1567,6 +1709,13 @@ impl Database {
                             )?;
                         }
                     }
+                    // The composer knows the send by the local row's id, so the echo keeps it.
+                    tx.execute(
+                        "UPDATE messages SET metadata = json_set(metadata, '$.client_message_id', ?1)
+                         WHERE id = ?2 AND (SELECT json_extract(metadata, '$.email') FROM messages
+                                            WHERE id = ?1) = 1",
+                        params![request_id, echo_id],
+                    )?;
                     tx.execute("DELETE FROM messages WHERE id = ?1", params![request_id])?;
                     SendReconcile::Removed {
                         conversation_id,
@@ -1575,7 +1724,8 @@ impl Database {
                 } else {
                     tx.execute(
                         "UPDATE messages SET remote_id = ?1,
-                            status = CASE WHEN status IN ('pending', 'failed') THEN 'sent' ELSE status END
+                            status = CASE WHEN status IN ('pending', 'failed') THEN 'sent' ELSE status END,
+                            metadata = json_remove(metadata, '$.email_send_uncertain')
                          WHERE id = ?2",
                         params![remote_message_id, request_id],
                     )?;
@@ -1604,7 +1754,8 @@ impl Database {
         let conn = inbox.conn.lock();
         let conversation_id: Option<String> = conn
             .query_row(
-                "SELECT conversation_id FROM messages WHERE id = ?1 AND status = 'pending'",
+                "SELECT conversation_id FROM messages WHERE id = ?1 AND (status = 'pending'
+                    OR (status = 'failed' AND json_extract(metadata, '$.email_send_uncertain') = 1))",
                 params![request_id],
                 |r| r.get(0),
             )
@@ -1613,7 +1764,8 @@ impl Database {
             return Ok(SendReconcile::Nothing);
         };
         conn.execute(
-            "UPDATE messages SET status = 'sent' WHERE id = ?1",
+            "UPDATE messages SET status = 'sent',
+                metadata = json_remove(metadata, '$.email_send_uncertain') WHERE id = ?1",
             params![request_id],
         )?;
         Ok(SendReconcile::Updated {
@@ -1622,35 +1774,66 @@ impl Database {
         })
     }
 
-    /// R8: the connector answered a send with an error. Only a still-pending row fails.
+    /// R8: the connector answered a send with an error (or never answered). Only a still-pending
+    /// row fails. `uncertain` marks a mail that may have gone out; a later definite error for
+    /// such a row clears the mark.
     pub fn reconcile_send_error(
         &self,
         account_hint: Option<&str>,
         request_id: &str,
+        uncertain: bool,
     ) -> Result<SendReconcile, DbError> {
         let Some(account_id) = self.account_of_message(account_hint, request_id)? else {
             return Ok(SendReconcile::Nothing);
         };
         let inbox = self.inbox(&account_id)?;
         let conn = inbox.conn.lock();
-        let conversation_id: Option<String> = conn
+        let row: Option<(String, String)> = conn
             .query_row(
-                "SELECT conversation_id FROM messages WHERE id = ?1 AND status = 'pending'",
+                "SELECT conversation_id, status FROM messages WHERE id = ?1 AND (status = 'pending'
+                    OR (status = 'failed' AND json_extract(metadata, '$.email_send_uncertain') = 1))",
                 params![request_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some(conversation_id) = conversation_id else {
+        let Some((conversation_id, status)) = row else {
             return Ok(SendReconcile::Nothing);
         };
+        if uncertain && status == "failed" {
+            return Ok(SendReconcile::Nothing);
+        }
+        let metadata = if uncertain {
+            "json_set(metadata, '$.email_send_uncertain', json('true'))"
+        } else {
+            "json_remove(metadata, '$.email_send_uncertain')"
+        };
         conn.execute(
-            "UPDATE messages SET status = 'failed' WHERE id = ?1",
+            &format!("UPDATE messages SET status = 'failed', metadata = {metadata} WHERE id = ?1"),
             params![request_id],
         )?;
         Ok(SendReconcile::Updated {
             message: get_message_locked(&conn, &conversation_id, request_id)?,
             conversation_id,
         })
+    }
+
+    /// Mail sends still pending from before `started` belong to a run that ended before the
+    /// answer arrived: nobody will settle them, and the mail may or may not have gone out.
+    pub fn settle_interrupted_email_sends(
+        &self,
+        account_id: &str,
+        started: DateTime<Utc>,
+    ) -> Result<usize, DbError> {
+        let inbox = self.inbox(account_id)?;
+        let conn = inbox.conn.lock();
+        Ok(conn.execute(
+            "UPDATE messages SET status = 'failed',
+                metadata = json_set(metadata, '$.email_send_uncertain', json('true'))
+             WHERE status = 'pending' AND direction = 'outbound'
+               AND unixepoch(timestamp, 'subsec') < ?1
+               AND json_extract(metadata, '$.email') = 1",
+            params![started.timestamp_millis() as f64 / 1000.0],
+        )?)
     }
 
     fn account_of_message(
@@ -1781,11 +1964,13 @@ impl Database {
             String,
             PreviewSource,
             Option<PreviewSource>,
+            Option<String>,
         )> = {
             let mut stmt = tx.prepare(
                 "SELECT c.id, c.last_message_at, c.last_message_preview, m.body, m.timestamp, m.metadata,
                         m.direction, m.sender_id, m.sender_name,
-                        c.last_message_from_me, c.last_message_sender_id, c.last_message_sender_name
+                        c.last_message_from_me, c.last_message_sender_id, c.last_message_sender_name,
+                        c.metadata
                  FROM conversations c
                  JOIN messages m ON m.id = (
                     SELECT m2.id FROM messages m2 WHERE m2.conversation_id = c.id
@@ -1814,17 +1999,43 @@ impl Database {
                     r.get(5)?,
                     fresh,
                     stored,
+                    r.get::<_, Option<String>>(12)?,
                 ))
             })?;
             mapped.collect::<Result<Vec<_>, _>>()?
         };
-        for (id, last, stored_preview, body, ts, meta_raw, fresh_src, stored_src) in rows {
+        for (id, last, stored_preview, body, ts, meta_raw, fresh_src, stored_src, conv_meta_raw) in rows {
             let Some(msg_at) = parse_stored_datetime(&ts) else {
                 continue;
             };
             let stored_at = last.as_deref().and_then(parse_stored_datetime);
             let meta: Value =
                 serde_json::from_str(&meta_raw).unwrap_or_else(|_| serde_json::json!({}));
+            if meta.get("email").and_then(Value::as_bool) == Some(true) {
+                let conv_meta: Value = conv_meta_raw
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok())
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let mut patch = serde_json::Map::new();
+                if let Some(value) = meta.get("email_from") {
+                    patch.insert("email_last_from".into(), value.clone());
+                }
+                if let Some(value) = meta.get("email_to") {
+                    patch.insert("email_last_to".into(), value.clone());
+                }
+                if let Some(value) = meta.get("email_subject") {
+                    patch.insert("email_last_subject".into(), value.clone());
+                }
+                if !patch.is_empty() {
+                    let merged = merge_json_objects(conv_meta.clone(), Value::Object(patch));
+                    if merged != conv_meta {
+                        tx.execute(
+                            "UPDATE conversations SET metadata = ?1 WHERE id = ?2",
+                            params![merged.to_string(), id],
+                        )?;
+                    }
+                }
+            }
             let preview = preview_with_mention_names(&conn, &message_preview(&body, &meta), &meta);
             let advance = stored_at.is_none_or(|s| msg_at >= s);
             let new_at = later(stored_at, Some(msg_at));
@@ -2047,7 +2258,7 @@ fn apply_conversation_locked(
         }
         _ => {
             let incoming = legacy_event_title(conn, account_id, ev, identity);
-            pick_conversation_title(&l.title, &incoming, remote, ev.history)
+            pick_conversation_title(&l.title, &incoming, remote, ev.history || ev.retitle)
         }
     };
     let pinned_new = ev.pinned.unwrap_or(l.pinned);
@@ -2475,14 +2686,16 @@ fn ingest_locked(
             return duplicate(touched, conn, &lite, merged);
         }
         // Known row: only merge genuinely new metadata (no UPDATE otherwise).
-        let existing: Option<(String, String, Option<String>, String)> = conn
+        let existing: Option<(String, String, Option<String>, String, String, String)> = conn
             .query_row(
-                "SELECT id, metadata, sender_id, body FROM messages WHERE conversation_id = ?1 AND remote_id = ?2",
+                "SELECT id, metadata, sender_id, body, direction, timestamp FROM messages
+                 WHERE conversation_id = ?1 AND remote_id = ?2",
                 params![lite.id, rid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .optional()?;
-        if let Some((existing_id, raw, stored_sender, stored_body)) = existing {
+        if let Some((existing_id, raw, stored_sender, stored_body, direction, stored_at)) = existing
+        {
             // Older builds stored a group message under the group's own JID, so its author
             // was lost. A later report that names a real person corrects that (and only that).
             if msg.direction == MessageDirection::Inbound
@@ -2498,9 +2711,57 @@ fn ingest_locked(
                 )?;
             }
             let base: Value = serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
+            // A Message-ID is chosen by whoever wrote the mail: another mail that reuses one
+            // must not replace what is stored.
+            let mail_row = base.get("email").and_then(|v| v.as_bool()) == Some(true)
+                || base.get("email_attachment_of").is_some();
+            if mail_row
+                && !same_mail(&base, stored_sender.as_deref(), &direction, &stored_at, &msg)
+            {
+                tracing::warn!("ignored a different mail reusing the id of a stored one");
+                return duplicate(touched, conn, &lite, merged);
+            }
             let merged_meta = merge_json_objects(base.clone(), msg.metadata.clone());
+            let incoming_mail = msg.metadata.get("email").and_then(|v| v.as_bool()) == Some(true);
+            let stored_mail = base.get("email").and_then(|v| v.as_bool()) == Some(true);
+            let mail_changed = incoming_mail
+                && !is_revoked(&base)
+                && (!stored_mail
+                    || merged_meta != base
+                    || stored_body != msg.body
+                    || stored_sender.as_deref() != msg.sender_id.as_deref());
             // A tombstone never gets the deleted message's media or text facts back.
-            if merged_meta != base && !is_revoked(&base) {
+            if mail_changed {
+                conn.execute(
+                    "UPDATE messages SET metadata = ?1, body = ?2, sender_id = ?3, sender_name = ?4 WHERE id = ?5",
+                    params![
+                        merged_meta.to_string(),
+                        msg.body,
+                        msg.sender_id,
+                        msg.sender_name,
+                        existing_id
+                    ],
+                )?;
+                let preview_changed =
+                    newest_message_locked(conn, &lite.id)?.is_some_and(|n| n.id == existing_id);
+                if preview_changed {
+                    let _ = rederive_preview(conn, &lite)?;
+                }
+                // Re-emitting updates an open thread in place (older plain-text copies gain HTML).
+                let updated = get_message_locked(conn, &lite.id, &existing_id)?;
+                return Ok(IngestOutcome {
+                    kind: IngestKind::Adopted,
+                    conversation: if preview_changed {
+                        Some(get_conversation_locked(conn, &lite.id)?)
+                    } else {
+                        None
+                    },
+                    message: Some(updated),
+                    merged,
+                    notify_eligible: false,
+                    emit_new: false,
+                });
+            } else if merged_meta != base && !is_revoked(&base) {
                 conn.execute(
                     "UPDATE messages SET metadata = ?1 WHERE id = ?2",
                     params![merged_meta.to_string(), existing_id],
@@ -2547,12 +2808,39 @@ fn ingest_locked(
             }
             drop(stmt);
             if let Some((_, local_id)) = best {
-                conn.execute(
-                    "UPDATE messages SET remote_id = ?1,
-                        status = CASE WHEN status = 'pending' THEN 'sent' ELSE status END
-                     WHERE id = ?2",
-                    params![rid, local_id],
-                )?;
+                if msg.metadata.get("email").and_then(|v| v.as_bool()) == Some(true) {
+                    let local = get_message_locked(conn, &lite.id, &local_id)?;
+                    let mut merged_meta =
+                        merge_json_objects(local.metadata.clone(), msg.metadata.clone());
+                    // The provider has the mail, so a send of unknown outcome did go out.
+                    let uncertain = merged_meta
+                        .as_object_mut()
+                        .and_then(|m| m.remove("email_send_uncertain"))
+                        .is_some();
+                    conn.execute(
+                        "UPDATE messages SET remote_id = ?1, metadata = ?2, body = ?3,
+                            sender_id = ?4, sender_name = ?5,
+                            status = CASE WHEN status = 'pending' OR (status = 'failed' AND ?7)
+                                THEN 'sent' ELSE status END
+                         WHERE id = ?6",
+                        params![
+                            rid,
+                            merged_meta.to_string(),
+                            msg.body,
+                            msg.sender_id,
+                            msg.sender_name,
+                            local_id,
+                            uncertain
+                        ],
+                    )?;
+                } else {
+                    conn.execute(
+                        "UPDATE messages SET remote_id = ?1,
+                            status = CASE WHEN status = 'pending' THEN 'sent' ELSE status END
+                         WHERE id = ?2",
+                        params![rid, local_id],
+                    )?;
+                }
                 let adopted = get_message_locked(conn, &lite.id, &local_id)?;
                 return Ok(IngestOutcome {
                     kind: IngestKind::Adopted,
@@ -2566,6 +2854,13 @@ fn ingest_locked(
         }
     }
 
+    let inline_media = msg.metadata.as_object_mut().and_then(|metadata| {
+        let Some(Value::String(data)) = metadata.remove("media_data") else {
+            return None;
+        };
+        metadata.insert("media_inline".into(), Value::Bool(true));
+        Some(data)
+    });
     conn.execute(
         "INSERT OR IGNORE INTO messages (id, conversation_id, remote_id, sender_id, sender_name, direction, body, timestamp, status, metadata)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -2584,6 +2879,12 @@ fn ingest_locked(
     )?;
     if conn.changes() == 0 {
         return duplicate(touched, conn, &lite, merged);
+    }
+    if let Some(data) = inline_media {
+        conn.execute(
+            "INSERT INTO message_inline_media (message_id, data) VALUES (?1, ?2)",
+            params![msg.id, data],
+        )?;
     }
 
     let baseline = inbox_baseline(conn)?;
@@ -2622,6 +2923,45 @@ fn ingest_locked(
     })
 }
 
+/// Whether `incoming`, which carries the id of a stored mail row, reports that same mail. A
+/// refresh may add HTML, rewrite our own sent copy or change flags, but never turns around,
+/// and an inbound one never comes from another sender or changes its subject or its date.
+fn same_mail(
+    stored: &Value,
+    stored_sender: Option<&str>,
+    stored_direction: &str,
+    stored_at: &str,
+    incoming: &Message,
+) -> bool {
+    if stored_direction != direction_str(&incoming.direction) {
+        return false;
+    }
+    // Our own draft or sent copy: the subject can be edited elsewhere, the provider can rewrite
+    // the From alias, and a retry can be days later than the local time.
+    if incoming.direction == MessageDirection::Outbound {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (stored_sender, incoming.sender_id.as_deref()) {
+        if !a.is_empty() && !b.is_empty() && !a.eq_ignore_ascii_case(b) {
+            return false;
+        }
+    }
+    let subject = |meta: &Value| {
+        meta.get("email_subject")
+            .and_then(Value::as_str)
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase())
+            // What the connector reports for a mail sent with an empty subject.
+            .map(|s| if s == "(no subject)" { String::new() } else { s })
+    };
+    if let (Some(a), Some(b)) = (subject(stored), subject(&incoming.metadata)) {
+        if a != b {
+            return false;
+        }
+    }
+    crate::db::parse_stored_datetime(stored_at)
+        .is_none_or(|at| (at - incoming.timestamp).num_hours().abs() < 24)
+}
+
 /// A stored sender that is not a person: missing, a group JID, or the chat's own JID.
 fn sender_is_placeholder(stored: Option<&str>, chat_remote: &str) -> bool {
     match stored {
@@ -2636,12 +2976,39 @@ fn sender_is_placeholder(stored: Option<&str>, chat_remote: &str) -> bool {
 
 const LAST_KEY: &str = "unixepoch(CASE WHEN substr(c.last_message_at, 1, 5) IN ('0001-', '0000-') THEN NULL ELSE c.last_message_at END)";
 
+/// The provider folder id that represents the account's Inbox, when known.
+fn account_mail_inbox_id(account: &Account) -> Option<String> {
+    if account.connector_id != "email" {
+        return None;
+    }
+    let folders = account.metadata.get("mail_folders").and_then(Value::as_array);
+    let from_role = folders.and_then(|list| {
+        list.iter().find_map(|f| {
+            (f.get("role").and_then(Value::as_str) == Some("inbox"))
+                .then(|| f.get("id").and_then(Value::as_str))
+                .flatten()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        })
+    });
+    from_role.or_else(|| {
+        let provider = account.metadata.get("mail_provider").and_then(Value::as_str);
+        let has_inbox = folders.is_some_and(|list| {
+            list.iter().any(|f| f.get("id").and_then(Value::as_str) == Some("INBOX"))
+        });
+        (has_inbox || matches!(provider, Some("gmail" | "imap"))).then(|| "INBOX".to_string())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn list_filter(
     archived_only: bool,
     workspace_id: Option<&str>,
     account_workspace: Option<&str>,
     priority_group: Option<&str>,
     folder_id: Option<&str>,
+    include_compose: bool,
 ) -> (String, Vec<rusqlite::types::Value>) {
     use rusqlite::types::Value as Sql;
     let mut sql = String::from("c.archived = ? AND c.remote_id NOT LIKE 'status@%'");
@@ -2659,16 +3026,22 @@ fn list_filter(
         vals.push(Sql::Text(pg.to_string()));
     }
     if let Some(folder) = folder_id {
-        // Telegram folders: the connector keeps each chat's folder ids in its metadata.
+        // Telegram folder ids live in `folder_ids`; email folder/label ids in `mail_folders`.
         sql.push_str(
-            " AND EXISTS (SELECT 1 FROM json_each(c.metadata, '$.folder_ids') WHERE value = ?)",
+            " AND (EXISTS (SELECT 1 FROM json_each(c.metadata, '$.folder_ids') WHERE value = ?) OR EXISTS (SELECT 1 FROM json_each(c.metadata, '$.mail_folders') WHERE value = ?)",
         );
         vals.push(Sql::Text(folder.to_string()));
+        vals.push(Sql::Text(folder.to_string()));
+        if include_compose {
+            sql.push_str(" OR c.remote_id LIKE 'compose:%'");
+        }
+        sql.push(')');
     }
     (sql, vals)
 }
 
 impl Database {
+    #[cfg(test)]
     pub fn list_conversations(
         &self,
         account_id: Option<&str>,
@@ -2686,6 +3059,7 @@ impl Database {
             archived_only,
             offset,
             limit,
+            &[],
         )
     }
 
@@ -2700,16 +3074,23 @@ impl Database {
         archived_only: bool,
         offset: i64,
         limit: i64,
+        connector_ids: &[String],
     ) -> Result<Vec<Conversation>, DbError> {
         let off = offset.max(0);
         let lim = limit.max(1);
-        let accounts = match account_id {
-            Some(aid) => vec![self.get_account(aid)?],
-            None => self.list_accounts()?,
-        };
+        let accounts = self.accounts_in_networks(account_id, connector_ids)?;
         let single = account_id.is_some();
+        // "All Chats" opens on Inbox mail only; selecting All mail for one mail account is
+        // explicit (`account_id` is set and `folder_id` stays None) and stays unfiltered.
+        let default_email_inbox = account_id.is_none() && !archived_only && folder_id.is_none();
         let mut all: Vec<Conversation> = Vec::new();
         for account in accounts {
+            let inbox_id = account_mail_inbox_id(&account);
+            let effective_folder = folder_id
+                .or_else(|| default_email_inbox.then_some(inbox_id.as_deref()).flatten());
+            let include_compose = inbox_id
+                .as_deref()
+                .is_some_and(|id| effective_folder == Some(id));
             let inbox = self.inbox(&account.id)?;
             let conn = inbox.conn.lock();
             let (cond, mut vals) = list_filter(
@@ -2717,7 +3098,8 @@ impl Database {
                 workspace_id,
                 account.workspace_id.as_deref(),
                 priority_group,
-                folder_id,
+                effective_folder,
+                include_compose,
             );
             let sql = format!(
                 "{CONV_SELECT} WHERE {cond}
@@ -2758,6 +3140,7 @@ impl Database {
             .collect())
     }
 
+    #[cfg(test)]
     pub fn count_conversations(
         &self,
         account_id: Option<&str>,
@@ -2765,7 +3148,33 @@ impl Database {
         priority_group: Option<&str>,
         archived_only: bool,
     ) -> Result<i64, DbError> {
-        self.count_conversations_in(account_id, workspace_id, priority_group, None, archived_only)
+        self.count_conversations_in(
+            account_id,
+            workspace_id,
+            priority_group,
+            None,
+            archived_only,
+            &[],
+        )
+    }
+
+    /// The accounts a chat list covers: the one named, else every account on the chosen networks
+    /// (all accounts when no network is chosen).
+    fn accounts_in_networks(
+        &self,
+        account_id: Option<&str>,
+        connector_ids: &[String],
+    ) -> Result<Vec<Account>, DbError> {
+        Ok(match account_id {
+            Some(aid) => vec![self.get_account(aid)?],
+            None => {
+                let mut accounts = self.list_accounts()?;
+                if !connector_ids.is_empty() {
+                    accounts.retain(|a| connector_ids.iter().any(|c| *c == a.connector_id));
+                }
+                accounts
+            }
+        })
     }
 
     /// `count_conversations` limited to one Telegram folder when `folder_id` is given.
@@ -2776,13 +3185,18 @@ impl Database {
         priority_group: Option<&str>,
         folder_id: Option<&str>,
         archived_only: bool,
+        connector_ids: &[String],
     ) -> Result<i64, DbError> {
-        let accounts = match account_id {
-            Some(aid) => vec![self.get_account(aid)?],
-            None => self.list_accounts()?,
-        };
+        let accounts = self.accounts_in_networks(account_id, connector_ids)?;
+        let default_email_inbox = account_id.is_none() && !archived_only && folder_id.is_none();
         let mut total = 0_i64;
         for account in accounts {
+            let inbox_id = account_mail_inbox_id(&account);
+            let effective_folder = folder_id
+                .or_else(|| default_email_inbox.then_some(inbox_id.as_deref()).flatten());
+            let include_compose = inbox_id
+                .as_deref()
+                .is_some_and(|id| effective_folder == Some(id));
             let inbox = self.inbox(&account.id)?;
             let conn = inbox.conn.lock();
             let (cond, vals) = list_filter(
@@ -2790,7 +3204,8 @@ impl Database {
                 workspace_id,
                 account.workspace_id.as_deref(),
                 priority_group,
-                folder_id,
+                effective_folder,
+                include_compose,
             );
             let sql = format!("SELECT COUNT(*) FROM conversations c WHERE {cond}");
             let n: i64 =

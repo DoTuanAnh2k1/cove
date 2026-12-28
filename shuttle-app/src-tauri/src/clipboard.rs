@@ -60,7 +60,7 @@ pub fn copy_media_file(
     let is_image = is_image_ext(crate::media_store::effective_extension(&file).as_deref());
     // A staging failure (read-only disk, odd filesystem) still copies the real file.
     let clip_file = stage_for_clipboard(&file, stage_dir, &name).unwrap_or_else(|e| {
-        tracing::warn!("clipboard: could not stage {name:?} ({e}); copying the cache file itself");
+        tracing::warn!("clipboard: could not stage the file ({e}); copying the cache file itself");
         file.clone()
     });
     let path_str = clean_path(&clip_file);
@@ -69,7 +69,7 @@ pub fn copy_media_file(
         match png_bytes(&file, MAX_IMAGE_PIXELS) {
             Ok(png) => Some(png),
             Err(e) => {
-                tracing::debug!("clipboard: copying {} as a file only: {e}", file.display());
+                tracing::debug!("clipboard: copying as a file only: {e}");
                 None
             }
         }

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import {
     avatarColor,
     conversationAvatar,
@@ -6,7 +7,6 @@
     fetchContactProfile,
     getInitials,
     openWhatsAppCall,
-    readMessageMedia,
     updateConversation,
   } from '$lib/api';
   import { mediaNameOwner, saveMessageMediaFile } from '$lib/mediaSave';
@@ -15,12 +15,13 @@
   import NetworkIcon from '$lib/components/NetworkIcon.svelte';
   import MediaLightbox, { type LightboxItem } from '$lib/components/MediaLightbox.svelte';
   import {
-    mediaDataFromMessage,
+    hasInlineMedia,
     mediaFilename,
     mediaKindFromMessage,
     mediaPathFromMessage,
     mediaSizeFromMessage,
     mediaThumbPathFromMessage,
+    resolveMediaUrl,
     resolveThumbUrl,
   } from '$lib/messageMedia';
   import type { Account, ContactProfileBundle, Conversation, Message, PriorityGroup, Workspace } from '$lib/types';
@@ -50,6 +51,7 @@
   let loading = $state(false);
   let toast = $state<string | null>(null);
   let thumbUrls = $state<Record<string, string>>({});
+  let grid = $state<HTMLDivElement | null>(null);
   let lightboxOpen = $state(false);
   let lightboxId = $state<string | null>(null);
   /** WhatsApp's own tiny previews for media that is not downloaded. */
@@ -62,7 +64,6 @@
   const callsAudio = $derived(caps.includes('calls:audio'));
   const callsVideo = $derived(caps.includes('calls:video'));
   const isDirect = $derived(conversation?.conversation_type === 'direct');
-  /** A connector places the call itself; WhatsApp has no call API, so its buttons open the app. */
   const whatsappCalls = $derived(account?.connector_id === 'whatsapp');
   const canCall = $derived(callsAudio || callsVideo || whatsappCalls);
   const canVideoCall = $derived(callsVideo || whatsappCalls);
@@ -104,7 +105,10 @@
     if (!accountId || !conversationId || transient) return;
     let stale = false;
     loading = true;
+    bundle = null;
     thumbUrls = {};
+    previewUrls = {};
+    lightboxOpen = false;
     void fetchContactProfile(accountId, conversationId)
       .then((data) => { if (!stale) bundle = data; })
       .finally(() => { if (!stale) loading = false; });
@@ -112,27 +116,47 @@
   });
 
   $effect(() => {
-    if (!open || !bundle) return;
-    const items = [...(bundle.media ?? []), ...(bundle.docs ?? [])];
-    for (const item of items) {
-      const inline = mediaDataFromMessage(item);
-      if (inline) {
-        thumbUrls[item.id] = inline;
-        continue;
+    const root = grid;
+    const items = tabItems;
+    if (!root || tab !== 'media') return;
+    let active = true;
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        observer.unobserve(entry.target);
+        const item = items.find((m) => m.id === (entry.target as HTMLElement).dataset.mediaId);
+        if (!item) continue;
+        const kind = lightboxKindForMessage(item);
+        if (kind === 'image' && !thumbUrls[item.id]) {
+          void resolveMediaUrl(item).then((url) => {
+            if (active && url) thumbUrls[item.id] = url;
+          });
+        }
+        if (!previewUrls[item.id]) {
+          void resolveThumbUrl(mediaThumbPathFromMessage(item)).then((url) => {
+            if (active && url) previewUrls[item.id] = url;
+          });
+        }
       }
-      const path = mediaPathFromMessage(item);
-      if (path && !thumbUrls[item.id]) {
-        readMessageMedia(path)
-          .then((url) => { thumbUrls = { ...thumbUrls, [item.id]: url }; })
-          .catch(() => {});
-      }
-      const preview = mediaThumbPathFromMessage(item);
-      if (!path && preview && !previewUrls[item.id]) {
-        void resolveThumbUrl(preview).then((url) => {
-          if (url) previewUrls = { ...previewUrls, [item.id]: url };
-        });
-      }
-    }
+    }, { root: root.parentElement });
+    for (const cell of root.querySelectorAll('[data-media-id]')) observer.observe(cell);
+    return () => {
+      active = false;
+      observer.disconnect();
+    };
+  });
+
+  const selectedMedia = $derived(lightboxOpen ? tabItems.find((m) => m.id === lightboxId) : undefined);
+  let selectedSource = $state<{ id: string; url: string | null } | null>(null);
+  $effect(() => {
+    const msg = selectedMedia;
+    selectedSource = null;
+    if (!msg || untrack(() => thumbUrls[msg.id]) || !hasLocalMedia(msg)) return;
+    let active = true;
+    void resolveMediaUrl(msg).then((url) => {
+      if (active) selectedSource = { id: msg.id, url };
+    });
+    return () => { active = false; };
   });
 
   async function copyPhone() {
@@ -157,7 +181,9 @@
   }
 
   function handleCall(mode: 'audio' | 'video') {
-    if (!whatsappCalls) {
+    // A connector that advertises calls: places native calls on the account's own device;
+    // the WhatsApp Web window below is only the fallback for an older connector.
+    if (callsAudio || callsVideo) {
       onstartcall?.(mode);
       return;
     }
@@ -172,14 +198,13 @@
     });
   }
 
-  /** Downloaded media URL (what the viewer plays), if the file is cached. */
-  function thumbSrc(item: Message): string | null {
-    return thumbUrls[item.id] ?? mediaDataFromMessage(item);
+  function hasLocalMedia(item: Message): boolean {
+    return !!mediaPathFromMessage(item) || hasInlineMedia(item);
   }
 
   /** What a grid cell shows: the media itself, else WhatsApp's preview. */
   function cellSrc(item: Message): string | null {
-    return thumbSrc(item) ?? previewUrls[item.id] ?? null;
+    return thumbUrls[item.id] ?? previewUrls[item.id] ?? null;
   }
 
   function docLabel(item: Message): string {
@@ -200,7 +225,10 @@
     for (const msg of tabItems) {
       const kind = lightboxKindForMessage(msg);
       if (!kind) continue;
-      const url = thumbSrc(msg);
+      const selected = selectedSource?.id === msg.id ? selectedSource : null;
+      const url = thumbUrls[msg.id] ?? selected?.url;
+      const failed = mediaFailedFor(msg) || selected?.url === null;
+      const loadingSelected = msg.id === lightboxId && hasLocalMedia(msg) && !selected;
       const mime = msg.metadata?.mime;
       items.push({
         id: msg.id,
@@ -210,7 +238,7 @@
         mime: typeof mime === 'string' ? mime : null,
         path: url ? mediaPathFromMessage(msg) : null,
         thumb: previewUrls[msg.id] ?? null,
-        status: url ? 'ready' : mediaFailedFor(msg) ? 'unavailable' : downloading.has(msg.id) ? 'loading' : 'idle',
+        status: url ? 'ready' : failed ? 'unavailable' : (downloading.has(msg.id) || loadingSelected) ? 'loading' : 'idle',
         size: mediaSizeFromMessage(msg),
       });
     }
@@ -349,12 +377,12 @@
         {:else if tabItems.length === 0}
           <p class="muted">Nothing here yet</p>
         {:else}
-          <div class="item-grid">
+          <div class="item-grid" bind:this={grid}>
             {#each tabItems as item (item.id)}
               {#if tab === 'media'}
                 {@const src = cellSrc(item)}
                 {@const kind = mediaKindFromMessage(item)}
-                <button type="button" class="grid-cell" title={kind ?? 'media'} onclick={() => openLightboxForItem(item)}>
+                <button type="button" class="grid-cell" data-media-id={item.id} title={kind ?? 'media'} onclick={() => openLightboxForItem(item)}>
                   {#if src}
                     <img src={src} alt="" loading="lazy" />
                   {:else}

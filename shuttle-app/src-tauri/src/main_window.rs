@@ -92,7 +92,9 @@ struct State {
     geometry: Option<Geometry>,
     /// Last unread total, so a rebuilt window's badge agrees with what the tray showed meanwhile.
     unread: i64,
-    call: Option<CallState>,
+    /// Every ringing or running call: an account can ring while another is in a call, and the
+    /// window must outlive the last of them.
+    calls: Vec<CallState>,
 }
 
 impl State {
@@ -102,7 +104,7 @@ impl State {
             generation: 0,
             geometry: None,
             unread: 0,
-            call: None,
+            calls: Vec::new(),
         }
     }
 }
@@ -197,7 +199,7 @@ fn try_unload<R: Runtime>(app: &AppHandle<R>, fired_generation: u64) {
             phase: state.phase,
             fired_generation,
             generation: state.generation,
-            in_call: state.call.is_some(),
+            in_call: !state.calls.is_empty(),
         }
     };
     if !should_unload(check) {
@@ -328,7 +330,7 @@ pub fn note_event<R: Runtime>(app: &AppHandle<R>, event: &AppEvent) {
         "call.ringing" => {
             if let Ok(call) = serde_json::from_value::<CallState>(event.payload.clone()) {
                 let inbound = call.direction == "inbound";
-                STATE.lock().call = Some(call);
+                note_call(&mut STATE.lock().calls, call);
                 // The Answer and Reject buttons live in the main window, so an incoming call
                 // brings it back even after the tray unloaded it.
                 if inbound {
@@ -338,21 +340,18 @@ pub fn note_event<R: Runtime>(app: &AppHandle<R>, event: &AppEvent) {
         }
         "call.connected" => {
             if let Ok(call) = serde_json::from_value::<CallState>(event.payload.clone()) {
-                STATE.lock().call = Some(call);
+                note_call(&mut STATE.lock().calls, call);
             }
         }
         "call.ended" | "call.error" => {
-            let ended = serde_json::from_value::<CallState>(event.payload.clone()).ok();
+            let Ok(ended) = serde_json::from_value::<CallState>(event.payload.clone()) else {
+                return;
+            };
             let cleared = {
                 let mut state = STATE.lock();
-                let about_this_call = match (&state.call, &ended) {
-                    (Some(current), Some(ended)) => ends_call(current, ended),
-                    // A call slot can only be ended by an event that names it; an event naming
-                    // another account's call leaves this one ringing.
-                    (Some(_), None) => false,
-                    (None, _) => true,
-                };
-                about_this_call && state.call.take().is_some()
+                let before = state.calls.len();
+                state.calls.retain(|call| !ends_call(call, &ended));
+                before > 0 && state.calls.is_empty()
             };
             if cleared {
                 rearm_after_call(app);
@@ -364,7 +363,24 @@ pub fn note_event<R: Runtime>(app: &AppHandle<R>, event: &AppEvent) {
 
 /// The call in progress, so a rebuilt window puts its call panel back.
 pub fn current_call() -> Option<CallState> {
-    STATE.lock().call.clone()
+    call_to_restore(&STATE.lock().calls)
+}
+
+/// Keeps the newest facts about a call, without the media address or name an update left out.
+fn note_call(calls: &mut Vec<CallState>, mut call: CallState) {
+    if let Some(at) = calls.iter().position(|known| ends_call(known, &call)) {
+        let known = calls.remove(at);
+        call.media_url = call.media_url.or(known.media_url);
+        call.remote_name = call.remote_name.or(known.remote_name);
+    }
+    calls.push(call);
+}
+
+/// A call the person is in comes before one that is only ringing.
+fn call_to_restore(calls: &[CallState]) -> Option<CallState> {
+    let waiting = |call: &CallState| call.direction == "inbound" && call.status == "ringing";
+    let in_it = calls.iter().rfind(|call| !waiting(call));
+    in_it.or(calls.last()).cloned()
 }
 
 /// Whether an end event is about the call in progress: the same account and the same call id.
@@ -383,7 +399,10 @@ fn ends_call(current: &CallState, ended: &CallState) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ends_call, keeps_app_alive, should_unload, Phase, UnloadCheck, UnloadPolicy};
+    use super::{
+        call_to_restore, ends_call, keeps_app_alive, note_call, should_unload, Phase, UnloadCheck,
+        UnloadPolicy,
+    };
     use crate::models::CallState;
     use std::time::{Duration, Instant};
 
@@ -460,6 +479,8 @@ mod tests {
                 mode: "none".into(),
                 status: "ringing".into(),
                 remote_name: None,
+                message: None,
+                media_url: None,
             }
         }
         let current = call("acc-a", "CALL1", "");
@@ -472,5 +493,30 @@ mod tests {
         assert!(ends_call(&outbound, &call("acc-a", "", "chat-1")));
         assert!(!ends_call(&outbound, &call("acc-a", "", "chat-2")));
         assert!(!ends_call(&outbound, &call("acc-b", "", "chat-1")));
+    }
+
+    #[test]
+    fn a_missed_ring_does_not_forget_the_call_the_person_is_in() {
+        let call = |account: &str, id: &str, direction: &str, status: &str| CallState {
+            call_id: id.into(),
+            account_id: account.into(),
+            direction: direction.into(),
+            status: status.into(),
+            ..CallState::default()
+        };
+        let mut calls = Vec::new();
+        let mut placed = call("acc-a", "CALL1", "outbound", "ringing");
+        placed.media_url = Some("ws://127.0.0.1:1/media".into());
+        note_call(&mut calls, placed);
+        note_call(&mut calls, call("acc-a", "CALL1", "outbound", "connected"));
+        note_call(&mut calls, call("acc-b", "CALL2", "inbound", "ringing"));
+        assert_eq!(calls.len(), 2);
+        let restored = call_to_restore(&calls).unwrap();
+        assert_eq!(restored.call_id, "CALL1");
+        assert!(restored.media_url.is_some());
+
+        let missed = call("acc-b", "CALL2", "inbound", "missed");
+        calls.retain(|known| !ends_call(known, &missed));
+        assert_eq!(call_to_restore(&calls).unwrap().status, "connected");
     }
 }

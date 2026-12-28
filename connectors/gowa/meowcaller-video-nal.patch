@@ -1,0 +1,102 @@
+--- a/engine_media.go
++++ b/engine_media.go
+@@ -1545,22 +1545,21 @@
+ 	if vs.keyframeRequired && !idr {
+ 		return nil
+ 	}
++	// RFC 6184 (ENC-07): map each H.264 NAL unit to its own RTP payloads.
++	// WebCodecs encoders (e.g. WebKitGTK) emit several slice NALs per access
++	// unit; wrapping the whole Annex-B unit as one RTP NAL made native
++	// WhatsApp clients render a broken strip of the picture.
+ 	nalus := rtp.SplitAnnexB(au)
+-	var packedAccessUnit []byte
++	payloads := make([][]byte, 0, len(nalus))
+ 	for _, n := range nalus {
+ 		if len(n) == 0 || n[0]&0x1f == 9 {
+ 			continue
+ 		}
+-		if len(packedAccessUnit) > 0 {
+-			packedAccessUnit = append(packedAccessUnit, 0, 0, 0, 1)
+-		}
+-		packedAccessUnit = append(packedAccessUnit, n...)
++		payloads = append(payloads, rtp.PackageH264NALU(n)...)
+ 	}
+-	if len(packedAccessUnit) == 0 {
++	if len(payloads) == 0 {
+ 		return nil
+ 	}
+-	// WhatsApp fragments the complete Annex-B access unit as one RTP NAL unit.
+-	payloads := rtp.PackageH264NALU(packedAccessUnit)
+ 	captureWire := vs.frame < videoWireFrameLimit
+ 	if captureWire {
+ 		vs.diag.Emit("video_wire", map[string]any{
+--- a/engine.go
++++ b/engine.go
+@@ -356,6 +356,19 @@
+ 			return errors.New("meowcaller: no pending peer video upgrade")
+ 		}
+ 		m.peerVideoUpgrade = false
++	case signaling.VideoStateUpgradeReject:
++		if !m.peerVideoUpgrade {
++			e.mu.Unlock()
++			return errors.New("meowcaller: no pending peer video upgrade")
++		}
++		m.peerVideoUpgrade = false
++	case signaling.VideoStateUpgradeCancel:
++		if !m.localVideo || !m.videoGate {
++			e.mu.Unlock()
++			return errors.New("meowcaller: no pending outgoing video upgrade")
++		}
++		m.localVideo = false
++		m.videoGate = false
+ 	case signaling.VideoStateStopped:
+ 		m.localVideo = false
+ 		m.videoGate = false
+@@ -365,7 +378,7 @@
+ 	}
+ 	e.mu.Unlock()
+ 	if sender != nil {
+-		if transition == signaling.VideoStateStopped {
++		if transition == signaling.VideoStateStopped || transition == signaling.VideoStateUpgradeCancel {
+ 			sender.disable()
+ 		} else if transition == signaling.VideoStateUpgradeRequestV2 {
+ 			sender.enable(true)
+@@ -395,11 +408,18 @@
+ 		if err == nil {
+ 			err = send(transition, signaling.VideoDecAccept, nil)
+ 		}
++	case signaling.VideoStateUpgradeReject:
++		orientation := 0
++		err = send(transition, "", &orientation)
++	case signaling.VideoStateUpgradeCancel:
++		orientation := 0
++		err = send(transition, "", &orientation)
+ 	case signaling.VideoStateStopped:
+ 		orientation := 0
+ 		err = send(transition, "", &orientation)
+ 	}
+-	if err == nil || transition == signaling.VideoStateStopped {
++	if err == nil || transition == signaling.VideoStateStopped ||
++		transition == signaling.VideoStateUpgradeCancel {
+ 		return err
+ 	}
+ 
+--- a/livecall.go
++++ b/livecall.go
+@@ -299,6 +299,16 @@
+ 	return c.eng.transitionVideo(c.id, signaling.VideoStateUpgradeAccept)
+ }
+ 
++// RejectVideo declines a pending peer video upgrade.
++func (c *Call) RejectVideo() error {
++	return c.eng.transitionVideo(c.id, signaling.VideoStateUpgradeReject)
++}
++
++// CancelVideo cancels this client's pending audio-to-video upgrade request.
++func (c *Call) CancelVideo() error {
++	return c.eng.transitionVideo(c.id, signaling.VideoStateUpgradeCancel)
++}
++
+ // StopVideo stops this client's outbound video while preserving peer video and audio.
+ func (c *Call) StopVideo() error {
+ 	return c.eng.transitionVideo(c.id, signaling.VideoStateStopped)

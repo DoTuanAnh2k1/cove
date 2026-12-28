@@ -1,6 +1,6 @@
 # Privacy policy
 
-Last updated: 2026-12-04. Applies to Shuttle 0.6.0 and later.
+Last updated: 2026-12-23. See also the [website privacy policy](https://smsheese.github.io/shuttle/privacy.html).
 
 Shuttle is a local-first desktop app. Your messages, contacts and sessions stay on your computer. The project has no server that receives your chats and no account system. This page lists every case where data leaves your machine, who receives it and how to turn it off.
 
@@ -10,7 +10,8 @@ Shuttle is a local-first desktop app. Your messages, contacts and sessions stay 
 - Your API keys (OpenRouter, Giphy), in your operating system's keyring (or a private 0600 file when none is available), never in the settings file.
 - Events, tasks and reminders you add yourself, including the people you tag on them.
 - A copy of the events of calendar accounts you add, in a local database. Calendar sign-ins are kept in the OS keyring.
-- The message database is not encrypted at rest. Use full-disk encryption.
+- Core message and calendar databases are encrypted at rest. Media caches and some other files remain unencrypted. Use full-disk encryption.
+- A local diagnostics report and a short in-memory log buffer (last 60 minutes) shown under Settings → Diagnostics. The log buffer is sanitized as it is recorded. Nothing is sent automatically; data leaves only when you press one of its copy buttons, and the copied report redacts message content, contacts, account labels, phone numbers, email addresses, JIDs, URLs, tokens and usernames.
 
 We never receive or read any of this.
 
@@ -48,7 +49,9 @@ Only when you use the related feature.
 
 | Service | When | What is sent |
 | --- | --- | --- |
-| Google (`accounts.google.com`, `googleapis.com`) | You add a Google calendar; then it syncs in the background | Sign-in in your browser, then requests for your calendar list and events, directly from your computer. When you save a new entry into a Google calendar, its title, description, link, location, times and notification go to Google; tagged people do not. No chat data, chat reminders or todos are sent. Removing the account deletes the local copy and sign-in; you can also revoke access in your Google account. Shuttle's use of information received from Google APIs follows the [Google API Services User Data Policy](https://developers.google.com/terms/api-services-user-data-policy), including the Limited Use requirements. |
+| Google (`accounts.google.com`, `googleapis.com`, `googleusercontent.com`) | You add Gmail or a Google calendar; then it syncs in the background | Sign-in in your browser, then requests for your Gmail messages and labels, your Google account's name and profile photo for the sidebar avatar, or your calendar list and events, directly from your computer. Gmail sends messages you choose to send and synchronizes read status. When you save a new entry into a Google calendar, its title, description, link, location, times and notification go to Google; tagged people do not. No chat data, chat reminders or todos are sent. Removing the account deletes the local copy and sign-in; you can also revoke access in your Google account. Shuttle's use of information received from Google APIs follows the [Google API Services User Data Policy](https://developers.google.com/terms/api-services-user-data-policy), including the Limited Use requirements. |
+| Servers named in an HTML email | An HTML email card scrolls into view and you pressed **Show images**, chose **Always show from this sender**, or turned on Settings → Privacy, "Load remote images in emails" (off by default) | Remote images and tracking pixels embedded in the message load directly from their original servers, which see your IP address. Inline images stored with the message stay local. The sender already knows your address; loading remote content can also tell them when and where the message was opened. Otherwise remote images and background URLs stay blocked. |
+| A mailing list's unsubscribe address | You press **Unsubscribe** on an email and confirm | For one-click lists, one request from Shuttle to the web address named in the message, which sees your IP address and the list's own identifier for you. For other lists, an email from your address, or the list's page in your browser. |
 | OpenRouter (<https://openrouter.ai>) | You press Translate | The text you chose to translate, your OpenRouter key and the model id you set. OpenRouter and the model provider handle it under their policies. |
 | Giphy (<https://giphy.com>) | You open the GIF or sticker picker | Your search words and your Giphy key. GIFs and stickers load from Giphy's servers. |
 | The website behind a link | A message with a link scrolls into view and Settings → Privacy, "Show a preview card for the first link", is on (the default) | A page and image request with the app's name, from Shuttle, not the chat view. The site sees your IP address and that a message with its link was opened, so a sender can learn it. Turn the setting off to stop it. |

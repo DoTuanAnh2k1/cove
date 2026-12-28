@@ -50,6 +50,7 @@ connectors/bin/
 connectors/python-runtime/current/*
 !connectors/python-runtime/current/.gitkeep
 connectors/gowa/whatsapp
+connectors/gowa/whatsapp.bak
 connectors/gowa/*.tar.gz
 connectors/gowa/*.zip
 connectors/tdlib/*.so

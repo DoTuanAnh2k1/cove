@@ -7,7 +7,12 @@ use std::path::{Path, PathBuf};
 pub struct InstalledComponent {
     pub id: String,
     pub version: Option<String>,
+    /// SHA-256 of the artifact archive this install came from.
     pub sha256: Option<String>,
+    /// SHA-256 of the file the app runs, when the manifest publishes one. It distinguishes a
+    /// genuinely new build from the same binary repacked for a new app version.
+    #[serde(default)]
+    pub payload_sha256: Option<String>,
     pub path: String,
     #[serde(default)]
     pub source: String,
@@ -56,6 +61,7 @@ impl Registry {
         id: &str,
         path: PathBuf,
         sha256: Option<String>,
+        payload_sha256: Option<String>,
         source: &str,
         version: Option<String>,
     ) {
@@ -65,6 +71,7 @@ impl Registry {
                 id: id.to_string(),
                 version,
                 sha256,
+                payload_sha256,
                 path: path.to_string_lossy().into_owned(),
                 source: source.to_string(),
             },

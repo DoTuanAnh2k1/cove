@@ -15,10 +15,10 @@ import tempfile
 import secrets
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
-import concurrent.futures
 import http.server
 import socketserver
 import threading
@@ -28,10 +28,13 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from shuttle_ipc import (
+    SESSION_FAILED,
+    SESSION_REQUESTED,
+    SESSION_REVOKED,
     child_pdeathsig,
     file_lock_exclusive,
     file_unlock,
@@ -47,7 +50,8 @@ from shuttle_ipc import (
 
 CONNECTOR_ID = "whatsapp"
 VERSION = "1.0.0"
-CAPABILITIES = ["text", "media", "read_receipts", "groups"]
+CAPABILITIES = ["text", "media", "read_receipts", "groups", "calls:audio", "calls:video"]
+CALL_START_TIMEOUT = 40.0
 GOWA_USER = "shuttle"
 # Go's soft heap limit for the GOWA sidecar. It binds only once a history sync or a media burst
 # has grown GOWA's heap past it, which is when the process would otherwise keep that memory
@@ -66,6 +70,23 @@ CHANGE_EVENTS = {
     "message.revoked": ("revoked_message_id", "revoked"),
     "message.deleted": ("deleted_message_id", "deleted_for_me"),
 }
+
+# How long after an explicit "sign out everywhere" a logout event is taken as its own consequence
+# rather than as somebody else using this session.
+ALERT_SUPPRESS_SECONDS = 120.0
+# One alert per account per kind in this window: a stream replaced by a fighting duplicate client
+# can fire repeatedly, and the person needs one warning, not a storm.
+ALERT_DEBOUNCE_SECONDS = 600.0
+SESSION_ALERT_STREAM_REPLACED = "whatsapp_stream_replaced"
+SESSION_ALERT_LOGGED_OUT = "whatsapp_logged_out"
+SESSION_ALERT_STREAM_MESSAGE = (
+    "Your WhatsApp session was opened somewhere else. If that was not you, sign out everywhere. "
+    "This can also happen if you linked the same account twice by mistake."
+)
+SESSION_ALERT_LOGGED_OUT_MESSAGE = (
+    "WhatsApp removed this linked device. If that was not you, sign out everywhere and check "
+    "Linked devices on your phone."
+)
 
 
 def log(msg: str) -> None:
@@ -147,6 +168,22 @@ def release_free_heap() -> None:
         _malloc_trim(0)
 
 
+_PR_SET_DUMPABLE = 4
+
+
+def harden_process_memory() -> None:
+    """Stop other local processes from reading this one's memory, on Linux.
+
+    The WhatsApp session and the GOWA password are here in plain text. While a process is
+    dumpable, any process running as this user can read /proc/<pid>/mem, maps and environ,
+    and a crash writes that memory to a core file. Linux-only: elsewhere this is a no-op.
+    """
+    if sys.platform != "linux":
+        return
+    with contextlib.suppress(Exception):
+        ctypes.CDLL(None, use_errno=True).prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0)
+
+
 def data_dir() -> Path:
     override = os.environ.get("SHUTTLE_DATA_DIR")
     if override:
@@ -212,10 +249,35 @@ def jids_same(a: str, b: str) -> bool:
     return bool(ua) and ua == ub
 
 
+def _restrict_to_owner(path: Path, mode: int) -> None:
+    """Give `path` an owner-only mode where the platform has one (a no-op on Windows)."""
+    if os.name != "posix":
+        return
+    try:
+        if stat.S_IMODE(path.stat().st_mode) != mode:
+            os.chmod(path, mode)
+    except OSError:
+        pass
+
+
 def gowa_home() -> Path:
     p = data_dir() / "gowa"
-    (p / "storages").mkdir(parents=True, exist_ok=True)
+    storages = p / "storages"
+    storages.mkdir(parents=True, exist_ok=True)
+    # Session keys and plaintext chats live under storages/; no other local user should read them.
+    _restrict_to_owner(storages, 0o700)
     return p
+
+
+def _restrict_gowa_store(home: Path) -> None:
+    """Narrow everything GOWA has already written under `home/storages` to this user."""
+    if os.name != "posix":
+        return
+    for dirpath, dirnames, filenames in os.walk(home / "storages"):
+        for name in dirnames:
+            _restrict_to_owner(Path(dirpath) / name, 0o700)
+        for name in filenames:
+            _restrict_to_owner(Path(dirpath) / name, 0o600)
 
 
 def find_gowa_binary() -> Optional[Path]:
@@ -384,6 +446,9 @@ class GowaClient:
     def post(self, path: str, **kwargs: Any) -> tuple[int, Any]:
         return self.call("POST", path, **kwargs)
 
+    def delete(self, path: str, **kwargs: Any) -> tuple[int, Any]:
+        return self.call("DELETE", path, **kwargs)
+
     def patch(self, path: str, **kwargs: Any) -> tuple[int, Any]:
         return self.call("PATCH", path, **kwargs)
 
@@ -535,18 +600,21 @@ _view_once_waiting: list[dict[str, Any]] = []
 
 def first_stored_device_jid() -> str:
     """The number of the device GOWA loads first, the one that logs without a device id."""
-    import sqlite3
-
-    db = whatsapp_db_path()
-    if not db.is_file():
+    client = gowa_store_client()
+    if client is None:
         return ""
     try:
-        with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
-            row = conn.execute("SELECT jid FROM whatsmeow_device LIMIT 1").fetchone()
-    except sqlite3.Error as e:
+        code, body = client.get("/shuttle/first-device", timeout=5.0)
+    except Exception as e:
         log(f"device lookup: {e}")
         return ""
-    return str(row[0]) if row else ""
+    if code == 404:
+        _note_stock_gowa("device lookup")
+        return ""
+    if code != 200:
+        log(f"device lookup: HTTP {code}")
+        return ""
+    return str(results(body).get("jid") or "")
 
 
 def dispatch_view_once(note: dict[str, Any]) -> None:
@@ -583,20 +651,42 @@ def _read_gowa_stdout(stream: Any) -> None:
             threading.Thread(target=dispatch_view_once, args=(note,), daemon=True).start()
 
 
-def _keep_gowa_stderr(stream: Any, path: Path) -> None:
-    """Append GOWA's errors and notices to gowa.log, leaving out the debug lines."""
+GOWA_LOG_MAX_BYTES = 20 * 1024 * 1024
+
+
+def _open_gowa_log(path: Path) -> Any:
     try:
-        out: Any = open(path, "ab")
+        out = open(path, "ab")
     except OSError as e:
         log(f"gowa.log: {e}")
-        out = None
+        return None
+    _restrict_to_owner(path, 0o600)
+    return out
+
+
+def _keep_gowa_stderr(stream: Any, path: Path) -> None:
+    """Append GOWA's errors and notices to gowa.log, leaving out the debug lines.
+
+    A full log becomes gowa.log.1, so the two files together stay bounded.
+    """
+    out = _open_gowa_log(path)
     for raw in iter(stream.readline, b""):
         if out is None or b"level=debug" in raw:
             continue
         try:
+            if out.tell() >= GOWA_LOG_MAX_BYTES:
+                out.close()  # Windows cannot rename an open file
+                try:
+                    os.replace(path, path.with_name(path.name + ".1"))
+                except OSError as e:
+                    log(f"gowa.log rotation: {e}")
+                    os.truncate(path, 0)
+                out = _open_gowa_log(path)
+                if out is None:
+                    continue
             out.write(raw)
             out.flush()
-        except OSError:
+        except (OSError, ValueError):
             out = None  # keep draining, or GOWA blocks on a full pipe
     if out is not None:
         out.close()
@@ -613,8 +703,157 @@ def watch_gowa_output(proc: Any, log_path: Path) -> None:
         ).start()
 
 
+_gowa_run: dict[str, Any] = {}
+
+# The key whatsapp.db and chatstorage.db are encrypted with (64 hex digits). Shuttle derives it
+# from its data key and sends it with every authenticate; one GOWA serves every account, so it
+# is the same for all of them. It reaches GOWA on its stdin pipe, never in argv or the
+# environment (an environment stays readable in /proc/<pid>/environ for the process's life).
+# The REST password travels the same way.
+#
+# After a restore from another install, the stores are still sealed under that install's key
+# until `shuttle-encrypt-db` re-keys them; Shuttle sends it as `gowa_db_key_previous` until then.
+GOWA_SECRETS_ENV = "SHUTTLE_GOWA_SECRETS"  # "stdin" tells GOWA to read one JSON line of secrets
+GOWA_STORES = ("whatsapp.db", "chatstorage.db")
+# `call_device` on session_revoked: the WhatsApp Web device the call window links is separate
+# from GOWA's device, and only the call window (the Rust core) can remove its profile.
+CALL_DEVICE_NONE = "none"
+CALL_DEVICE_REMAINS = "may_remain_linked"
+CALL_DEVICE_UNKNOWN = "unknown"
+_gowa_db_key = ""
+_gowa_db_key_previous = ""
+
+
+def _hex_db_key(value: Any) -> str:
+    try:
+        raw = base64.b64decode(str(value), validate=True)
+    except ValueError:
+        raw = b""
+    return raw.hex() if len(raw) == 32 else ""
+
+
+def remember_gowa_db_key(credentials: Any) -> None:
+    global _gowa_db_key, _gowa_db_key_previous
+    if not isinstance(credentials, dict) or not credentials.get("gowa_db_key"):
+        return
+    key = _hex_db_key(credentials["gowa_db_key"])
+    if not key:
+        log("ignoring a malformed GOWA database key")
+        return
+    _gowa_db_key = key
+    previous = credentials.get("gowa_db_key_previous")
+    _gowa_db_key_previous = _hex_db_key(previous) if previous else ""
+    if previous and not _gowa_db_key_previous:
+        log("ignoring a malformed previous GOWA database key")
+
+
+def report_gowa_key_current(account_id: str) -> None:
+    """The stores open under the current key; Shuttle can drop the restored backup's key."""
+    global _gowa_db_key_previous
+    _gowa_db_key_previous = ""
+    send({"type": "database_key_current", "account_id": account_id})
+
+
+# What the GOWA sidecar inherits from this process. Everything else, API keys and tokens of
+# the user's session included, stays behind: GOWA needs a search path (ffmpeg), a home,
+# locale, TLS roots and proxy settings, and on Windows the system folders Go's network stack
+# and temp directory depend on. Names are compared upper-case because Windows ignores case.
+_GOWA_ENV_EXACT = frozenset(
+    {
+        "PATH", "HOME", "USER", "LOGNAME", "LANG", "TZ", "TMPDIR", "TEMP", "TMP",
+        "SSL_CERT_FILE", "SSL_CERT_DIR",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "GOMEMLIMIT", "GOGC", "GOMAXPROCS", "GODEBUG",
+        "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "USERNAME", "USERPROFILE",
+        "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+        "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+    }
+)
+# Operator tuning for GOWA itself (APP_*, WHATSAPP_*); the credentials below never come this way.
+_GOWA_ENV_PREFIXES = ("LC_", "APP_", "WHATSAPP_")
+_GOWA_ENV_REFUSED = frozenset({"APP_BASIC_AUTH", "DB_URI", GOWA_SECRETS_ENV.upper()})
+
+
+def gowa_child_env(extra: Optional[dict[str, str]] = None) -> dict[str, str]:
+    """The minimal environment for a GOWA process; secrets are never in it (see send_gowa_secrets)."""
+    env: dict[str, str] = {}
+    for name, value in os.environ.items():
+        upper = name.upper()
+        if upper in _GOWA_ENV_REFUSED or upper.startswith("SHUTTLE_"):
+            continue
+        if upper in _GOWA_ENV_EXACT or upper.startswith(_GOWA_ENV_PREFIXES) or upper.endswith("_PROXY"):
+            env[name] = value
+    env[GOWA_SECRETS_ENV] = "stdin"
+    if extra:
+        env.update(extra)
+    return env
+
+
+def gowa_secrets_line(db_key: str, previous_key: str = "", basic_auth: str = "") -> str:
+    """The one JSON line GOWA reads from stdin; empty fields are left out."""
+    fields = {"db_key": db_key, "db_key_previous": previous_key, "basic_auth": basic_auth}
+    return json.dumps({k: v for k, v in fields.items() if v}) + "\n"
+
+
+def hand_gowa_secrets(proc: Any, line: str) -> None:
+    """Write the secrets line to GOWA's stdin pipe and close it. The pipe holds 64 KiB, so this
+    never waits for GOWA to read; GOWA takes exactly one line and reads nothing else."""
+    try:
+        proc.stdin.write(line.encode())
+        proc.stdin.flush()
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+
+
+def encrypt_gowa_stores(binary: Path, home: Path, db_key: str, previous_key: str = "") -> None:
+    """Encrypt plaintext stores left by an earlier GOWA, and check the key opens the others.
+
+    GOWA must be stopped. `shuttle-encrypt-db` (patch 0003) keeps the plaintext until a verified
+    encrypted copy replaces it, finishes a run that stopped halfway, and refuses a store that
+    the key does not open, so it runs before every start. With `previous_key`, a store that
+    opens only under it is re-keyed to `db_key`. A stock GOWA lacks the command.
+    """
+    storages = home / "storages"
+    try:
+        done = subprocess.run(
+            [str(binary), "shuttle-encrypt-db", *(str(storages / name) for name in GOWA_STORES)],
+            cwd=str(home),
+            env=gowa_child_env(),
+            # The keys go in on stdin (a pipe), not the environment: see gowa_secrets_line.
+            input=gowa_secrets_line(db_key, previous_key),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=900,
+            **no_window_kwargs(),
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            "encrypting the WhatsApp stores timed out; the paired device is kept unchanged"
+        ) from None
+    if done.returncode == 0:
+        return
+    detail = " ".join((done.stderr or done.stdout or "").strip().splitlines()[-3:]).replace(db_key, "<key>")
+    if previous_key:
+        detail = detail.replace(previous_key, "<key>")
+    if "unknown command" in detail:
+        raise RuntimeError(
+            f"{binary} is a GOWA build without Shuttle's database encryption; reinstall the "
+            "WhatsApp component, or in a source checkout run ./connectors/gowa/fetch.sh"
+        )
+    raise RuntimeError(
+        f"could not open the WhatsApp stores encrypted; the paired device is kept unchanged: {detail}"
+    )
+
+
 def load_or_start_gowa(
     webhook_url: Optional[str] = None,
+    db_key: str = "",
+    previous_key: str = "",
+    on_rekeyed: Optional[Callable[[], None]] = None,
 ) -> tuple[str, tuple[str, str], Optional[subprocess.Popen]]:
     existing = os.environ.get("SHUTTLE_GOWA_URL")
     password_env = os.environ.get("SHUTTLE_GOWA_PASSWORD")
@@ -622,6 +861,8 @@ def load_or_start_gowa(
         user = os.environ.get("SHUTTLE_GOWA_USER", GOWA_USER)
         password = password_env or "shuttle"
         return existing.rstrip("/"), (user, password), None
+    if not db_key:
+        raise RuntimeError("Shuttle sent no WhatsApp database key; refusing to start GOWA unencrypted")
 
     home = gowa_home()
     home.mkdir(parents=True, exist_ok=True)
@@ -632,6 +873,7 @@ def load_or_start_gowa(
     lock_f = open(lock_path, "a+", encoding="utf-8")
     file_lock_exclusive(lock_f)
     try:
+        _restrict_gowa_store(home)
         reusable = _try_reuse_gowa(state_path)
         if reusable is not None:
             return reusable
@@ -645,7 +887,10 @@ def load_or_start_gowa(
         # Hard singleton: never leave more than one Shuttle GOWA alive.
         for pid in _find_gowa_pids(binary):
             log(f"killing stray GOWA pid {pid}")
-            terminate_pid(pid)
+            terminate_gowa_pid(pid, binary)
+        encrypt_gowa_stores(binary, home, db_key, previous_key)
+        if previous_key and on_rekeyed is not None:
+            on_rekeyed()
 
         sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
@@ -653,14 +898,12 @@ def load_or_start_gowa(
         sock.close()
         password = secrets.token_urlsafe(18)
         url = f"http://127.0.0.1:{port}"
-        env = os.environ.copy()
-        env.update(
+        env = gowa_child_env(
             {
                 "APP_HOST": "127.0.0.1",
                 "APP_PORT": str(port),
                 "APP_OS": "Shuttle",
                 "APP_DEBUG": "true",  # needed to see view once messages, see above
-                "APP_BASIC_AUTH": f"{GOWA_USER}:{password}",
                 "WHATSAPP_AUTO_MARK_READ": "false",
                 "WHATSAPP_AUTO_DOWNLOAD_MEDIA": "false",
                 "WHATSAPP_PRESENCE_ON_CONNECT": "unavailable",
@@ -675,32 +918,46 @@ def load_or_start_gowa(
             env["PATH"] = str(ffmpeg.parent) + os.pathsep + env.get("PATH", "")
         else:
             log("ffmpeg not found: voice notes cannot be sent until it is installed")
+        # The REST password and the database key go in on stdin only: argv is readable by every
+        # local user and the environment by every process of this user (/proc/<pid>/environ).
         cmd = [
             str(binary),
             "rest",
             "--host=127.0.0.1",
             f"--port={port}",
             "--os=Shuttle",
-            f"--basic-auth={GOWA_USER}:{password}",
         ]
         if webhook_url:
             env["WHATSAPP_WEBHOOK"] = webhook_url
             cmd.append(f"--webhook={webhook_url}")
         log(f"starting GOWA {binary} on {url}")
+        spawn: dict[str, Any] = no_window_kwargs()
+        if os.name == "posix":
+            # GOWA creates sqlite + -wal/-shm and history dumps of its own; keep them user-only.
+            spawn["umask"] = 0o077
         proc = subprocess.Popen(
             cmd,
             cwd=str(home),
             env=env,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             # Stay in the connector process tree so Shuttle/connector death cleans GOWA up.
             preexec_fn=child_pdeathsig if sys.platform == "linux" else None,
-            **no_window_kwargs(),
+            **spawn,
         )
+        try:
+            hand_gowa_secrets(proc, gowa_secrets_line(db_key, "", f"{GOWA_USER}:{password}"))
+        except OSError as e:
+            proc.kill()
+            raise RuntimeError(f"could not hand GOWA its credentials: {e}") from None
         watch_gowa_output(proc, home / "gowa.log")
-        state = {"url": url, "password": password, "pid": proc.pid, "port": port}
-        state["owner"] = os.getpid()
+        started = process_start_token(proc.pid)
+        state = {"url": url, "pid": proc.pid, "port": port}
+        if started:
+            state["start"] = started
         state_path.write_text(json.dumps(state))
+        _restrict_to_owner(state_path, 0o600)
         if not wait_http(url, (GOWA_USER, password), timeout=25):
             proc.kill()
             try:
@@ -709,31 +966,146 @@ def load_or_start_gowa(
                 if state_path.exists():
                     state_path.unlink()
             raise RuntimeError("GOWA did not become ready on loopback")
+        # Every account in this process shares the sidecar; its password stays in this memory
+        # and out of the state file.
+        _gowa_run.update(
+            {"home": str(home), "url": url, "auth": (GOWA_USER, password), "pid": proc.pid, "start": started}
+        )
         return url, (GOWA_USER, password), proc
     finally:
         file_unlock(lock_f)
         lock_f.close()
 
 
+# ------------------------------------------------------------------ process identity
+# runtime.json is a plain file in the data folder. Anything that can write it can name any pid,
+# so a pid read back from it is never enough to kill: the process must be our GOWA binary, and
+# the same incarnation we started (a pid is reused once its process exits).
+
+
+def _process_exe(pid: int) -> Optional[str]:
+    """The executable a process runs, or None when this user cannot see it."""
+    try:
+        if sys.platform == "linux":
+            return os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+        if sys.platform == "darwin":
+            out = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "comm="], capture_output=True, text=True, timeout=5
+            ).stdout.strip()
+            return out or None
+        if sys.platform == "win32":
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return None
+            try:
+                size = ctypes.c_uint32(32768)
+                buf = ctypes.create_unicode_buffer(size.value)
+                if not kernel32.QueryFullProcessImageNameW(ctypes.c_void_p(handle), 0, buf, ctypes.byref(size)):
+                    return None
+                return buf.value
+            finally:
+                kernel32.CloseHandle(ctypes.c_void_p(handle))
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        return None
+    return None
+
+
+def process_start_token(pid: int) -> str:
+    """An opaque string that differs for each process that ever had this pid; "" when unknown."""
+    try:
+        if sys.platform == "linux":
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            # Fields after the parenthesised name; starttime is field 22, so index 19 here.
+            started = stat[stat.rindex(")") + 2 :].split()[19]
+            try:
+                boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            except OSError:
+                boot = ""
+            return f"{boot}:{started}"
+        if sys.platform == "darwin":
+            return subprocess.run(
+                ["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True, timeout=5
+            ).stdout.strip()
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return ""
+            try:
+                times = [wintypes.FILETIME() for _ in range(4)]
+                if not kernel32.GetProcessTimes(ctypes.c_void_p(handle), *(ctypes.byref(t) for t in times)):
+                    return ""
+                created = times[0]
+                return str((created.dwHighDateTime << 32) | created.dwLowDateTime)
+            finally:
+                kernel32.CloseHandle(ctypes.c_void_p(handle))
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError, AttributeError):
+        return ""
+    return ""
+
+
+def _same_executable(a: str, b: Path) -> bool:
+    try:
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+    except OSError:
+        return False
+
+
+def gowa_pid_is_ours(pid: int, binary: Optional[Path], started: str = "") -> bool:
+    """True only when `pid` runs `binary` and, if a start token was recorded, is the process
+    that was started then. Anything unknowable counts as not ours."""
+    if not binary or not pid or pid == os.getpid():
+        return False
+    exe = _process_exe(pid)
+    if exe is None or not _same_executable(exe, binary):
+        return False
+    return not started or process_start_token(pid) == started
+
+
+def terminate_gowa_pid(pid: int, binary: Optional[Path], started: str = "") -> bool:
+    """Stop `pid` if it is our GOWA. Returns whether it was stopped (or already gone)."""
+    if not pid_alive(pid):
+        return True
+    if not gowa_pid_is_ours(pid, binary, started):
+        log(f"not stopping pid {pid}: it is not the GOWA this connector started")
+        return False
+    terminate_pid(pid)
+    return True
+
+
 def _try_reuse_gowa(
     state_path: Path,
 ) -> Optional[tuple[str, tuple[str, str], Optional[subprocess.Popen]]]:
+    """This process's GOWA while it is up, otherwise clear a stale one and report None.
+
+    A sidecar left behind by an earlier connector process cannot be authenticated: its password
+    only ever existed in that process's memory, so it is stopped and a fresh one is started.
+    """
+    home = str(state_path.parent)
+    binary = find_gowa_binary()
+    if _gowa_run.get("home") == home and _gowa_run.get("pid"):
+        if pid_alive(int(_gowa_run["pid"])):
+            if wait_http(_gowa_run["url"], _gowa_run["auth"], timeout=3):
+                return _gowa_run["url"], _gowa_run["auth"], None
+            log(f"GOWA pid {_gowa_run['pid']} alive but HTTP not ready; replacing")
+            terminate_gowa_pid(int(_gowa_run["pid"]), binary, str(_gowa_run.get("start") or ""))
+    _gowa_run.clear()
     if not state_path.exists():
         return None
     try:
         state = json.loads(state_path.read_text())
-        url = state.get("url")
-        password = state.get("password")
         pid = state.get("pid")
-        # Only the process that started GOWA is reading its output.
-        mine = state.get("owner") == os.getpid()
-        if mine and url and password and pid and pid_alive(int(pid)):
-            if wait_http(url, (GOWA_USER, password), timeout=3):
-                return url, (GOWA_USER, password), None
-            log(f"GOWA pid {pid} alive but HTTP not ready; replacing")
-            terminate_pid(int(pid))
-        elif pid and pid_alive(int(pid)):
-            terminate_pid(int(pid))
+        if pid and pid_alive(int(pid)):
+            log(f"replacing GOWA pid {pid} left by an earlier run")
+            terminate_gowa_pid(int(pid), binary, str(state.get("start") or ""))
     except Exception as e:
         log(f"stale GOWA state ignored: {e}")
     try:
@@ -747,20 +1119,21 @@ def _try_reuse_gowa(
 def _find_gowa_pids(binary: Path) -> list[int]:
     """Find Shuttle-managed GOWA rest processes (max should be 0 or 1)."""
     bin_name = binary.name
-    pids = set(
-        find_processes_matching("rest", "--host=127.0.0.1", "--os=Shuttle", binary_name=bin_name)
-    )
-    pids.update(
-        find_processes_matching(
-            "rest", "--host=127.0.0.1", "basic-auth=shuttle:", binary_name=bin_name
+    return sorted(
+        set(
+            find_processes_matching(
+                "rest", "--host=127.0.0.1", "--os=Shuttle", binary_name=bin_name
+            )
         )
     )
-    return sorted(pids)
 
 
 def stop_gowa_singleton() -> None:
     """Stop the shared GOWA process for this Shuttle data dir (if any)."""
-    state_path = gowa_home() / "runtime.json"
+    home = gowa_home()
+    state_path = home / "runtime.json"
+    if _gowa_run.get("home") == str(home):
+        _gowa_run.clear()
     if not state_path.exists():
         return
     try:
@@ -768,7 +1141,7 @@ def stop_gowa_singleton() -> None:
         pid = state.get("pid")
         if pid and pid_alive(int(pid)):
             log(f"stopping GOWA pid {pid}")
-            terminate_pid(int(pid))
+            terminate_gowa_pid(int(pid), find_gowa_binary(), str(state.get("start") or ""))
     except Exception as e:
         log(f"GOWA stop failed: {e}")
     try:
@@ -776,6 +1149,46 @@ def stop_gowa_singleton() -> None:
     except TypeError:
         if state_path.exists():
             state_path.unlink()
+
+
+def call_device_state(account_id: str) -> str:
+    """Whether an older WhatsApp Web call-window profile may still be linked.
+
+    Native calls now run in GOWA on the account's own linked device, so new
+    accounts never create this profile. Older Shuttle versions opened a separate
+    WhatsApp Web window for calls (src-tauri/src/whatsapp_call.rs) with a
+    per-account browser profile; that was a second linked device GOWA neither
+    sees nor can log out. "none": no profile exists. "may_remain_linked": one
+    exists. "unknown": macOS keeps that profile in a WebKit data store this
+    process cannot look at.
+    """
+    if sys.platform == "darwin":
+        return CALL_DEVICE_UNKNOWN
+    try:
+        profile = data_dir() / "whatsapp-web" / safe_dir_name(account_id)
+        return CALL_DEVICE_REMAINS if profile.exists() else CALL_DEVICE_NONE
+    except OSError:
+        return CALL_DEVICE_UNKNOWN
+
+
+def emit_whatsapp_revoked(account_id: str, status: str, message: str, call_device: str) -> None:
+    """session_revoked with `call_device` (none | may_remain_linked | unknown) beside the status."""
+    if call_device != CALL_DEVICE_NONE:
+        message += (
+            " An older WhatsApp Web call login uses a separate WhatsApp Web session that"
+            " Shuttle cannot end from here"
+            + (" and could not check" if call_device == CALL_DEVICE_UNKNOWN else "")
+            + ": remove it under Linked devices on your phone."
+        )
+    send(
+        {
+            "type": "session_revoked",
+            "account_id": account_id,
+            "status": status,
+            "message": message,
+            "call_device": call_device,
+        }
+    )
 
 
 class MiniWebSocket:
@@ -1018,6 +1431,19 @@ def results(payload: Any) -> dict[str, Any]:
             return r
         return payload
     return {}
+
+
+def _gowa_reason(body: Any, code: int) -> str:
+    """The plain sentence GOWA gave for a failed call, or its status code."""
+    if isinstance(body, dict):
+        for key in ("message", "error", "raw"):
+            value = body.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        nested = body.get("results")
+        if isinstance(nested, dict) and isinstance(nested.get("message"), str):
+            return nested["message"]
+    return f"HTTP {code}"
 
 
 def user_info_record(payload: Any) -> dict[str, Any]:
@@ -1704,12 +2130,40 @@ def load_cached_avatar(account_id: str, jid: str) -> Optional[str]:
     return bytes_to_data_url(raw)
 
 
+# How long "this chat has no picture" is believed before asking WhatsApp again.
+AVATAR_MISS_SECONDS = 7 * 24 * 3600.0
+
+_AVATAR_MISSING = (
+    "hidden their profile picture",
+    "does not have a profile picture",
+    "is not on whatsapp",
+)
+
+
+class AvatarRateLimited(Exception):
+    """WhatsApp refused a picture lookup because there were too many (429)."""
+
+
+def avatar_known_missing(account_id: str, jid: str) -> bool:
+    """An empty cache file records that WhatsApp said there is no picture to see."""
+    try:
+        st = avatar_cache_file(account_id, jid).stat()
+    except OSError:
+        return False
+    return st.st_size == 0 and 0 <= time.time() - st.st_mtime < AVATAR_MISS_SECONDS
+
+
 def fetch_avatar_bytes(client: GowaClient, account_id: str, jid: str) -> Optional[bytes]:
     cached = avatar_cache_file(account_id, jid)
     if cached.is_file() and cached.stat().st_size > 0:
         return cached.read_bytes()
     code, body = client.get("/user/avatar", query={"phone": jid, "is_preview": "true"})
     if code != 200:
+        reason = str(body.get("message") or "").lower() if isinstance(body, dict) else ""
+        if code == 429 or "rate-overlimit" in reason or "status 429" in reason:
+            raise AvatarRateLimited()
+        if any(text in reason for text in _AVATAR_MISSING):
+            cached.write_bytes(b"")
         return None
     url = results(body).get("url")
     if not url:
@@ -1940,6 +2394,12 @@ def message_body_and_media(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     if not text.strip():
         text = nested_text(row)
     extra: dict[str, Any] = {}
+    cards = contact_cards(row, _as_dict(row.get("message")))
+    if cards:
+        extra["contact"] = cards[0]
+        if len(cards) > 1:
+            extra["contacts"] = cards
+        return contact_summary(cards), extra
     media_type = row.get("media_type")
     if not media_type:
         media_type = next((kind for kind in _LIVE_MEDIA_KEYS if row.get(kind)), None)
@@ -1987,6 +2447,102 @@ def message_body_and_media(row: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     if text.strip() and looks_like_jid(text.strip()) and not extra.get("media_type"):
         text = ""
     return text, extra
+
+
+# ------------------------------------------------------------------ shared contacts
+#
+# A shared contact reaches the connector as a vCard: the live webhook as `contact` or
+# `contacts_array` ({displayName, vcard, phone_number}), a history dump as the proto's
+# `contactMessage` / `contactsArrayMessage`. The connector reports it as a fact
+# (`contact`: name, phones, vcard) so the app can show the number, start a chat and save it.
+
+_VCARD_TEL_RE = re.compile(r"^(?:[\w-]+\.)?TEL([;:][^\r\n]*)$", re.IGNORECASE | re.MULTILINE)
+
+
+def _fold_vcard(vcard: str) -> str:
+    return re.sub(r"\r?\n[ \t]", "", vcard.replace("\r\n", "\n"))
+
+
+def vcard_phones(vcard: Any) -> list[str]:
+    """Phone numbers of a vCard's TEL lines, with a leading `+` where WhatsApp gives the id."""
+    if not isinstance(vcard, str) or not vcard.strip():
+        return []
+    out: list[str] = []
+    for m in _VCARD_TEL_RE.finditer(_fold_vcard(vcard)):
+        params, _, value = m.group(1).rpartition(":")
+        value = value.strip()
+        waid = re.search(r"waid=(\d{5,16})", params, re.IGNORECASE)
+        if not value and waid:
+            value = waid.group(1)
+        if not value:
+            continue
+        digits = re.sub(r"\D", "", value)
+        if len(digits) < 5:
+            continue
+        if waid and not value.startswith("+"):
+            value = f"+{waid.group(1)}"
+        if value not in out:
+            out.append(value)
+    return out
+
+
+def _contact_card(node: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(node, dict):
+        return None
+    vcard = node.get("vcard") if isinstance(node.get("vcard"), str) else ""
+    name = str(node.get("displayName") or node.get("display_name") or node.get("name") or "").strip()
+    if not name and vcard:
+        fn = re.search(r"^FN[;:][^\n]*?:?([^:\n]+)$", _fold_vcard(vcard), re.IGNORECASE | re.MULTILINE)
+        name = fn.group(1).strip() if fn else ""
+    phones = vcard_phones(vcard)
+    for known in node.get("phones") or []:
+        if isinstance(known, str) and known.strip() and known.strip() not in phones:
+            phones.append(known.strip())
+    direct = str(node.get("phone_number") or "").strip()
+    if direct and direct not in phones and re.sub(r"\D", "", direct):
+        phones.insert(0, direct)
+    if not name and not phones:
+        return None
+    card: dict[str, Any] = {"name": name or phones[0], "phones": phones}
+    if vcard.strip():
+        card["vcard"] = vcard.strip()
+    return card
+
+
+def contact_cards(*sources: Any) -> list[dict[str, Any]]:
+    """Every shared contact in a webhook payload or a message proto, in order."""
+    cards: list[dict[str, Any]] = []
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        singles = [src.get("contact"), src.get("contactMessage")]
+        lists = [src.get("contacts_array"), src.get("contactsArrayMessage")]
+        for item in singles:
+            card = _contact_card(item)
+            if card:
+                cards.append(card)
+        for lst in lists:
+            if isinstance(lst, dict):
+                lst = lst.get("contacts")
+            if isinstance(lst, list):
+                cards.extend(c for c in (_contact_card(i) for i in lst) if c)
+        if cards:
+            break
+    return cards
+
+
+def contact_summary(cards: list[dict[str, Any]]) -> str:
+    """The text GOWA's own REST rows use: `Contact: Name (+phone)`."""
+    def one(c: dict[str, Any]) -> str:
+        phone = c["phones"][0] if c["phones"] else ""
+        return f"{c['name']} ({phone})" if phone and phone != c["name"] else c["name"]
+
+    if not cards:
+        return ""
+    if len(cards) == 1:
+        return f"Contact: {one(cards[0])}"
+    return "Contacts: " + ", ".join(one(c) for c in cards)
+
 
 
 _MENTION_TOKEN_RE = re.compile(r"(?<![\w@])@(\d{5,16})(?!\d)")
@@ -2183,43 +2739,87 @@ def reply_to_from_row(*sources: Any) -> Optional[dict[str, Any]]:
     return fact
 
 
-def whatsapp_db_path() -> Path:
-    return gowa_home() / "storages" / "whatsapp.db"
+_stock_gowa_logged = False
 
 
-def load_lid_map() -> dict[str, str]:
-    path = whatsapp_db_path()
-    if not path.is_file():
-        return {}
+def _note_stock_gowa(what: str) -> None:
+    """Say once why the stored rows are missing; a stock GOWA answers 404 on this route."""
+    global _stock_gowa_logged
+    if _stock_gowa_logged:
+        return
+    _stock_gowa_logged = True
+    log(
+        f"{what}: this GOWA has no Shuttle store route (stock build); the LID map, saved "
+        "contacts and pinned/archived flags are unavailable"
+    )
+
+
+def gowa_store_client() -> Optional["GowaClient"]:
+    """A client for the store-wide route, which needs no account of its own."""
+    url = _gowa_run.get("url")
+    auth = _gowa_run.get("auth")
+    if not url or not auth:
+        # GOWA started outside this process (SHUTTLE_GOWA_URL) has no entry above.
+        existing = os.environ.get("SHUTTLE_GOWA_URL")
+        if not existing:
+            return None
+        url = existing.rstrip("/")
+        auth = (
+            os.environ.get("SHUTTLE_GOWA_USER", GOWA_USER),
+            os.environ.get("SHUTTLE_GOWA_PASSWORD") or "shuttle",
+        )
+    return GowaClient(str(url), auth, "")
+
+
+def load_store_view(client: "GowaClient") -> Optional[dict[str, Any]]:
+    """This account's view of the whatsmeow store, from GOWA's own process.
+
+    The connector used to open whatsapp.db with sqlite3 for its own JID, the LID map,
+    saved contacts and chat flags. That file is GOWA's (and gets encrypted), so it is
+    read behind this route instead. None means the view is unavailable.
+    """
     try:
-        import sqlite3
-
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        out: dict[str, str] = {}
-        try:
-            for lid, pn in con.execute("SELECT lid, pn FROM whatsmeow_lid_map"):
-                if not lid or not pn:
-                    continue
-                lid_s = str(lid)
-                pn_s = str(pn)
-                if "@" not in lid_s:
-                    lid_s = f"{lid_s}@lid"
-                if "@" not in pn_s:
-                    pn_s = f"{pn_s}@s.whatsapp.net"
-                out[lid_s] = pn_s
-                out[jid_user_part(lid_s)] = pn_s
-        finally:
-            con.close()
-        return out
+        code, body = client.get("/shuttle/store", timeout=15.0)
     except Exception as e:
-        log(f"lid map: {e}")
+        log(f"store view: {e}")
+        return None
+    if code == 404:
+        _note_stock_gowa("store view")
+        return None
+    if code != 200:
+        log(f"store view: HTTP {code}")
+        return None
+    return results(body)
+
+
+def load_lid_map(client: Optional["GowaClient"] = None) -> dict[str, str]:
+    if client is None:
         return {}
+    view = load_store_view(client)
+    if view is None:
+        return {}
+    out: dict[str, str] = {}
+    for row in view.get("lid_map") or []:
+        if not isinstance(row, dict):
+            continue
+        lid, pn = row.get("lid"), row.get("pn")
+        if not lid or not pn:
+            continue
+        lid_s = str(lid)
+        pn_s = str(pn)
+        if "@" not in lid_s:
+            lid_s = f"{lid_s}@lid"
+        if "@" not in pn_s:
+            pn_s = f"{pn_s}@s.whatsapp.net"
+        out[lid_s] = pn_s
+        out[jid_user_part(lid_s)] = pn_s
+    return out
 
 
 def load_chat_settings(
     lid_map: Optional[dict[str, str]] = None,
     own_jid: Optional[str] = None,
-    db_path: Optional[Path] = None,
+    client: Optional["GowaClient"] = None,
 ) -> dict[str, dict[str, bool]]:
     """Pinned/archived flags from whatsmeow (GOWA /chats omits these).
 
@@ -2227,43 +2827,30 @@ def load_chat_settings(
     `our_jid` matches this account's own JID (user part) are used. Without a known
     own JID nothing is returned.
     """
-    if not own_jid:
-        return {}
-    path = db_path or whatsapp_db_path()
-    if not path.is_file():
+    if not own_jid or client is None:
         return {}
     own_user = jid_core_user(own_jid)
     if not own_user:
         return {}
-    try:
-        import sqlite3
-
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        out: dict[str, dict[str, bool]] = {}
-        try:
-            cols = {str(r[1]).lower() for r in con.execute("PRAGMA table_info(whatsmeow_chat_settings)")}
-            if "our_jid" not in cols:
-                log("chat settings: table has no our_jid column; ignoring")
-                return {}
-            for our_jid, chat_jid, pinned, archived in con.execute(
-                "SELECT our_jid, chat_jid, pinned, archived FROM whatsmeow_chat_settings"
-            ):
-                if not chat_jid or jid_core_user(our_jid) != own_user:
-                    continue
-                jid = canonical_chat_jid(str(chat_jid), lid_map)
-                flags = {
-                    "pinned": bool(pinned),
-                    "archived": bool(archived),
-                }
-                out[jid] = flags
-                out[str(chat_jid)] = flags
-                out[jid_user_part(jid)] = flags
-        finally:
-            con.close()
-        return out
-    except Exception as e:
-        log(f"chat settings: {e}")
+    view = load_store_view(client)
+    if view is None:
         return {}
+    out: dict[str, dict[str, bool]] = {}
+    for row in view.get("chat_settings") or []:
+        if not isinstance(row, dict):
+            continue
+        chat_jid = row.get("chat_jid")
+        if not chat_jid or jid_core_user(row.get("our_jid")) != own_user:
+            continue
+        jid = canonical_chat_jid(str(chat_jid), lid_map)
+        flags = {
+            "pinned": bool(row.get("pinned")),
+            "archived": bool(row.get("archived")),
+        }
+        out[jid] = flags
+        out[str(chat_jid)] = flags
+        out[jid_user_part(jid)] = flags
+    return out
 
 
 def normalize_jid(jid: str) -> str:
@@ -2394,7 +2981,8 @@ def history_message_fields(wrap: dict[str, Any]) -> Optional[dict[str, Any]]:
     key = _as_dict(msg.get("key"))
     inner = _as_dict(msg.get("message"))
     inner_keys = inner.keys() if isinstance(inner, dict) else ()
-    text = nested_text(inner) or nested_text(msg)
+    cards = contact_cards(inner)
+    text = contact_summary(cards) or nested_text(inner) or nested_text(msg)
     stubs = msg.get("messageStubParameters") or []
     stub_name = ""
     if isinstance(stubs, list):
@@ -2440,6 +3028,7 @@ def history_message_fields(wrap: dict[str, Any]) -> Optional[dict[str, Any]]:
         "sender_jid": history_sender_jid(msg, wrap),
         "mentioned_jids": mentioned_jids_in(inner),
         "reply_to": reply_to_from_dump(inner),
+        "contacts": cards,
     }
 
 
@@ -2598,42 +3187,35 @@ def load_self_profile(
 
 
 def load_saved_contact_jids(
-    own_jid: Optional[str], db_path: Optional[Path] = None
+    own_jid: Optional[str], client: Optional["GowaClient"] = None
 ) -> Optional[set[str]]:
     """JIDs (and bare user parts) this account has saved in its address book.
 
     GOWA's contact list also holds everyone whose push name was seen in a group. A saved entry
     has a `full_name` / `first_name`; a group-only one has just a `push_name`. The table is shared
     by every account in the GOWA database, so only rows whose `our_jid` matches this account's own
-    JID (user part) count. None means unknown (no own JID, no database, or a read error).
+    JID (user part) count. None means unknown (no own JID, or the store view is unavailable).
     """
-    if not own_jid:
+    if not own_jid or client is None:
         return None
     own_user = jid_core_user(own_jid)
-    path = db_path or whatsapp_db_path()
-    if not own_user or not path.is_file():
+    if not own_user:
         return None
-    try:
-        import sqlite3
-
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-        out: set[str] = set()
-        try:
-            for our_jid, their_jid, full_name, first_name in con.execute(
-                "SELECT our_jid, their_jid, full_name, first_name FROM whatsmeow_contacts"
-            ):
-                if not their_jid or jid_core_user(our_jid) != own_user:
-                    continue
-                if not (str(full_name or "").strip() or str(first_name or "").strip()):
-                    continue
-                out.add(str(their_jid))
-                out.add(jid_user_part(str(their_jid)))
-        finally:
-            con.close()
-        return out
-    except Exception as e:
-        log(f"saved contacts: {e}")
+    view = load_store_view(client)
+    if view is None:
         return None
+    out: set[str] = set()
+    for row in view.get("contacts") or []:
+        if not isinstance(row, dict):
+            continue
+        their_jid = row.get("jid")
+        if not their_jid or jid_core_user(row.get("our_jid")) != own_user:
+            continue
+        if not (str(row.get("full_name") or "").strip() or str(row.get("first_name") or "").strip()):
+            continue
+        out.add(str(their_jid))
+        out.add(jid_user_part(str(their_jid)))
+    return out
 
 
 def normalize_phone_number(raw: Any) -> Optional[str]:
@@ -3012,6 +3594,9 @@ class WhatsAppSession:
         self.poll_thread: Optional[threading.Thread] = None
         self._last_qr_at = 0.0
         self._connected = False
+        self._avatar_lock = threading.Lock()
+        self._avatar_queue: dict[str, None] = {}  # insertion order: newest chats first
+        self._avatar_thread: Optional[threading.Thread] = None
         self._listeners_started = False
         self._syncing = False
         self._history_done = False
@@ -3045,12 +3630,16 @@ class WhatsAppSession:
         self._lid_map: dict[str, str] = {}
         self._pn_to_lid: dict[str, str] = {}
         self._lid_loaded_at = float("-inf")
-        # call_id -> the caller JID GOWA needs to reject it. GOWA's reject route takes the
-        # caller, and the reject request from Shuttle only carries the call id.
-        self._incoming_calls: dict[str, str] = {}
-        # call_id -> the timeout that ends a ring no event will end, and the lock that guards
-        # both maps (the websocket thread, the request thread and a timer all touch them).
-        self._call_timers: dict[str, threading.Timer] = {}
+        # Native calls run on GOWA's existing linked device (patched /shuttle/call/*).
+        # GOWA call id -> record shared with _calls_by_core; records are small dicts
+        # (call_id, direction, mode, conversation_id, remote_id, remote_name, token,
+        # status, client_call_id) and the lock also guards both maps.
+        self._calls: dict[str, dict[str, Any]] = {}
+        # Shuttle/core call id -> the outbound call's record. The core mints its own
+        # id before the connector hears GOWA's, so hangup/mute can arrive under it.
+        self._calls_by_core: dict[str, dict[str, Any]] = {}
+        # Hang-ups that overtook their own start_call; the two run on separate threads.
+        self._early_hangups: set[str] = set()
         self._call_lock = threading.Lock()
         self._names: dict[str, dict[str, str]] = {}
         self._chat_cache: dict[str, dict[str, Any]] = {}
@@ -3064,6 +3653,13 @@ class WhatsAppSession:
         self._tail_lock = threading.Lock()
         self._backfill_thread: Optional[threading.Thread] = None
         self._reply_thread: Optional[threading.Thread] = None
+        # One warning per stream-replaced / logged-out kind: see ALERT_DEBOUNCE_SECONDS.
+        self._alert_times: dict[str, float] = {}
+        self._suppress_alerts_until = 0.0
+        # Last logged-in state the poll loop saw, so only a real transition warns.
+        self._poll_logged_in = False
+        # Set by `revoke_session`: this login is gone on purpose, so no QR and no alert.
+        self._revoked = False
         self._state = state
         self._state_made = state is not None
 
@@ -3089,13 +3685,19 @@ class WhatsAppSession:
 
     def connect(self) -> None:
         webhook = ensure_webhook_server()
-        url, auth, proc = load_or_start_gowa(webhook)
+        url, auth, proc = load_or_start_gowa(
+            webhook,
+            _gowa_db_key,
+            _gowa_db_key_previous,
+            lambda: report_gowa_key_current(self.account_id),
+        )
         self.gowa_proc = proc
         self.client = GowaClient(url, auth, self.account_id)
         _sessions_by_account[self.account_id] = self
         self.ensure_device()
         if webhook:
             self._register_gowa_webhook(webhook)
+        self._last_qr_at = time.time()
         self._start_listeners()
         status = self._wait_until_logged_in(timeout=30.0)
         if self._status_logged_in(status):
@@ -3106,15 +3708,22 @@ class WhatsAppSession:
     def _wait_until_logged_in(self, timeout: float = 30.0) -> dict[str, Any]:
         deadline = time.time() + timeout
         last: dict[str, Any] = {}
+        saved_session: Optional[bool] = None
+        checked_at = 0.0
         while time.time() < deadline and not self.stop.is_set():
             last = self.device_status()
             if self._status_logged_in(last):
                 return last
-            assert self.client
-            code, body = self.client.get(f"/devices/{self.account_id}/login")
-            if self._login_pending(code, body):
-                time.sleep(1.0)
-                continue
+            now = time.time()
+            if saved_session is None or now - checked_at >= 2.0:
+                saved_session = self.device_has_session()
+                checked_at = now
+                if saved_session is False:
+                    # No saved session to reconnect: let the caller show a QR code.
+                    return last
+            # GOWA is already reconnecting a saved session. Calling /login here would
+            # make GOWA disconnect that attempt and start again (it clears its socket
+            # before checking the store), so wait for it to authenticate instead.
             time.sleep(0.45)
         return last
 
@@ -3124,6 +3733,31 @@ class WhatsAppSession:
         if status.get("is_connected") is True:
             return True
         return str(status.get("state") or "").lower() in {"logged_in", "connected"}
+
+    def device_has_session(self) -> Optional[bool]:
+        """True while GOWA still holds this slot's linked-device session.
+
+        whatsmeow's `is_logged_in` is live connection state, not whether a device is
+        still linked: a stream error or disconnect turns it false until auto-reconnect
+        authenticates again. GOWA clears the device JID only when the session is gone
+        (remote logout, removed device). None means GOWA could not be asked.
+        """
+        if not self.client:
+            return None
+        try:
+            code, body = self.client.get(f"/devices/{self.account_id}")
+        except Exception as e:
+            log(f"device lookup: {e}")
+            return None
+        if code == 404:
+            return False
+        if code != 200:
+            log(f"device lookup: HTTP {code}")
+            return None
+        info = results(body)
+        if not isinstance(info, dict) or not str(info.get("id") or ""):
+            return None
+        return bool(str(info.get("jid") or "").strip())
 
     def _login_already_active(self, code: int, body: Any) -> bool:
         r = results(body) if isinstance(body, dict) else {}
@@ -3138,15 +3772,6 @@ class WhatsAppSession:
         ):
             return True
         return False
-
-    def _login_pending(self, code: int, body: Any) -> bool:
-        if self._login_already_active(code, body):
-            return True
-        code_s = str(body.get("code") if isinstance(body, dict) else "").upper()
-        return code in (400, 409, 500) and code_s in {
-            "ALREADY_LOGGED_IN",
-            "SESSION_SAVED_ERROR",
-        }
 
     def ensure_device(self) -> None:
         assert self.client
@@ -3172,11 +3797,18 @@ class WhatsAppSession:
         if self._connected:
             return
         assert self.client
+        # Rate-limit every attempt, including one refused because a saved session is
+        # still reconnecting, so the poll loop does not retry it every tick.
+        self._last_qr_at = time.time()
         code, body = self.client.get(f"/devices/{self.account_id}/login")
-        if code != 200:
+        if not self._login_already_active(code, body) and code != 200:
             code, body = self.client.get("/app/login")
         if self._login_already_active(code, body):
-            self._on_connected(self.device_status() or results(body))
+            status = self.device_status()
+            if self._status_logged_in(status):
+                self._on_connected(status)
+            elif start_listeners:
+                self._start_listeners()
             return
         if code != 200:
             log(f"GOWA login not ready ({code}): {body}")
@@ -3247,6 +3879,10 @@ class WhatsAppSession:
                     except Exception as e:
                         log(f"catch-up: {e}")
                 seen_open = True
+                try:
+                    self._reconcile_calls()
+                except Exception as e:
+                    log(f"call reconcile: {e}")
                 while not self.stop.is_set():
                     text = ws.recv_text()
                     if text is None:
@@ -3265,39 +3901,59 @@ class WhatsAppSession:
             finally:
                 ws.close()
 
+    def _poll_step(self, last_catchup: float) -> float:
+        """One poll iteration. Returns the updated last catch-up time."""
+        status = self.device_status()
+        if not status:
+            # A failed status call says nothing about the linked device; keep the
+            # last known state rather than warning about a logout.
+            return last_catchup
+        logged_in = self._status_logged_in(status)
+        if logged_in:
+            if not self._poll_logged_in:
+                self._on_connected(status)
+                last_catchup = time.time()
+            self._poll_logged_in = True
+        else:
+            was_connected = self._poll_logged_in or self._connected
+            self._poll_logged_in = False
+            if was_connected and self.device_has_session() is False:
+                with self._connect_lock:
+                    self._connected = False
+                send(
+                    {
+                        "type": "status",
+                        "account_id": self.account_id,
+                        "status": "awaiting_auth",
+                        "identity": None,
+                    }
+                )
+                # The device is unlinked on the phone (or by a copy of these keys). GOWA
+                # usually forwards that over the webhook; this catches a missed one.
+                self._session_alert(
+                    SESSION_ALERT_LOGGED_OUT, SESSION_ALERT_LOGGED_OUT_MESSAGE
+                )
+        if not logged_in and not self._connected:
+            self._refresh_qr_if_needed()
+        elif logged_in and self._connected and time.time() - last_catchup >= 8:
+            last_catchup = time.time()
+            self.catch_up_recent()
+        return last_catchup
+
     def _poll_loop(self) -> None:
-        last_logged_in = False
         last_catchup = 0.0
         while not self.stop.is_set():
             try:
-                status = self.device_status()
-                logged_in = self._status_logged_in(status)
-                if logged_in and not last_logged_in:
-                    self._on_connected(status)
-                    last_catchup = time.time()
-                elif last_logged_in and not logged_in:
-                    with self._connect_lock:
-                        self._connected = False
-                    send(
-                        {
-                            "type": "status",
-                            "account_id": self.account_id,
-                            "status": "awaiting_auth",
-                            "identity": None,
-                        }
-                    )
-                last_logged_in = logged_in
-                if not logged_in and not self._connected:
-                    self._refresh_qr_if_needed()
-                elif logged_in and self._connected and time.time() - last_catchup >= 8:
-                    last_catchup = time.time()
-                    self.catch_up_recent()
+                last_catchup = self._poll_step(last_catchup)
             except Exception as e:
                 log(f"poll: {e}")
             # Websocket/webhook is primary; catch-up recovers missed events.
-            self.stop.wait(2 if not last_logged_in else 8)
+            self.stop.wait(2 if not self._poll_logged_in else 8)
 
     def _refresh_qr_if_needed(self) -> None:
+        if self._revoked:
+            # After "sign out everywhere" a fresh QR would look like the app re-signing in.
+            return
         if time.time() - self._last_qr_at < 25:
             return
         if self.stop.is_set() or self._connected:
@@ -3355,7 +4011,7 @@ class WhatsAppSession:
             if not force and now - self._lid_loaded_at < self.LID_RELOAD_SECONDS:
                 return False
             self._lid_loaded_at = now
-        new = load_lid_map()
+        new = load_lid_map(self.client)
         if not new:
             return False
         self._set_lid_map(new)
@@ -3982,7 +4638,7 @@ class WhatsAppSession:
             if own_name:
                 self._self_name = own_name
             self._self_aliases.update(aliases)
-            self._saved_jids = load_saved_contact_jids(self._self_jid)
+            self._saved_jids = load_saved_contact_jids(self._self_jid, self.client)
             signature = hashlib.sha256(
                 json.dumps(
                     [self._contacts, None if self._saved_jids is None else sorted(self._saved_jids)],
@@ -4023,7 +4679,7 @@ class WhatsAppSession:
                         continue
                     self._emit_conversation(ref, self._compose_names(ref), history=True)
                 self._refresh_channel_names()
-            settings = load_chat_settings(self._lid_map, self._self_jid)
+            settings = load_chat_settings(self._lid_map, self._self_jid, self.client)
             if settings != self._chat_settings:
                 pinned = sum(1 for k, v in settings.items() if "@" in k and v.get("pinned"))
                 log(f"chat settings changed: {pinned} pinned")
@@ -4155,12 +4811,7 @@ class WhatsAppSession:
                 self._syncing = False
             self._emit("inbox.catchup", {})
             if refs:
-                threading.Thread(
-                    target=self._prefetch_avatars,
-                    args=([r["remote_id"] for r in refs],),
-                    daemon=True,
-                    name="wa-avatars",
-                ).start()
+                self._prefetch_avatars([r["remote_id"] for r in refs])
 
     def _refresh_channel_names(self) -> None:
         """Fill in channel names GOWA's chat list never carries (`Newsletter <id>`).
@@ -4368,6 +5019,7 @@ class WhatsAppSession:
             found.extend(self._status_dump_posts())
         except Exception as e:
             log(f"status dumps: {type(e).__name__}")
+        self._delete_ingested_dumps()
         items = self._group_status_posts(found)
         sig = json.dumps(items, sort_keys=True, default=str)
         if not force and sig == self._feed_sig:
@@ -4493,7 +5145,11 @@ class WhatsAppSession:
                 dropped += 1
                 continue
             text, extra = message_body_and_media(
-                {"text": fields["text"], "media_type": fields.get("media_type")}
+                {
+                    "text": fields["text"],
+                    "media_type": fields.get("media_type"),
+                    "contacts_array": fields.get("contacts") or None,
+                }
             )
             mentions = self._mention_facts(text, fields.get("mentioned_jids"))
             if mentions:
@@ -4540,6 +5196,7 @@ class WhatsAppSession:
             self._repair_history_dumps()
             self._repair_dump_replies()
             self._backfill_dump_thumbnails()
+            self._delete_ingested_dumps()
             release_free_heap()
             return
         convs, readable = parse_history_conversations(pending)
@@ -4584,7 +5241,32 @@ class WhatsAppSession:
         self._repair_history_dumps()
         self._repair_dump_replies()
         self._backfill_dump_thumbnails()
+        self._delete_ingested_dumps()
         release_free_heap()
+
+    def _delete_ingested_dumps(self) -> None:
+        """Delete this account's dumps once every pass has read them.
+
+        GOWA writes them as plaintext copies of the chats. After ingest they only sit in
+        `storages/` waiting for a later reader, so the copy is dropped; a dump that any pass
+        could not read stays behind for the retry.
+        """
+        done = (
+            self.state.imported_files
+            & self.state.reaction_files
+            & self.state.reply_files
+            & self.state.thumb_files
+            & self.state.status_files
+        )
+        if not done:
+            return
+        for path in history_files(self._self_jid):
+            if path.name not in done:
+                continue
+            try:
+                path.unlink()
+            except OSError as e:
+                log(f"history dump {path.name}: {e}")
 
     def _emit_dump_reactions(self, ref: dict[str, Any], wraps: Any) -> int:
         """Report the reactions stored on a chat's dump messages. Returns how many were sent."""
@@ -4882,37 +5564,81 @@ class WhatsAppSession:
 
     # ------------------------------------------------------------------ avatars
 
-    def _prefetch_avatars(self, jids: list[str]) -> None:
-        if not self.client:
-            return
-        unique: list[str] = []
-        seen: set[str] = set()
-        for jid in jids:
-            if jid in seen:
-                continue
-            if jid.endswith("@broadcast") or jid.endswith("@newsletter") or jid.startswith("status@"):
-                continue
-            seen.add(jid)
-            unique.append(jid)
+    # WhatsApp refuses lookups in bulk (429), so pictures not on disk are asked for one at a
+    # time, newest chats first, and not again for a while once it says there is none.
+    AVATAR_INTERVAL_SECONDS = 2.0
+    AVATAR_COOLDOWN_SECONDS = 600.0
 
-        def one(jid: str) -> None:
+    def request_avatar(self, jid: str) -> None:
+        """Shuttle shows this chat now, so its picture goes ahead of the background ones."""
+        if self.client and jid:
+            self._prefetch_avatars([jid], first=True)
+
+    def _prefetch_avatars(self, jids: list[str], first: bool = False) -> None:
+        wanted = {
+            jid: None
+            for jid in jids
+            if not jid.endswith(("@broadcast", "@newsletter")) and not jid.startswith("status@")
+        }
+        with self._avatar_lock:
+            if first:
+                self._avatar_queue = {**wanted, **self._avatar_queue}
+            else:
+                self._avatar_queue.update(wanted)
+            if self._avatar_thread and self._avatar_thread.is_alive():
+                return
+            self._avatar_thread = threading.Thread(
+                target=self._avatar_run, daemon=True, name="wa-avatars"
+            )
+            self._avatar_thread.start()
+
+    def _avatar_run(self) -> None:
+        with self._avatar_lock:
+            queued = list(self._avatar_queue)
+        # Pictures already on disk cost no request, so they all show at once.
+        for jid in queued:
+            if self.stop.is_set():
+                return
             try:
-                self.emit_avatar(jid)
+                data = load_cached_avatar(self.account_id, jid)
+                if data:
+                    self._emit("avatar.updated", {"remote_id": jid, "avatar_data": data})
+                elif not avatar_known_missing(self.account_id, jid):
+                    continue
             except Exception as e:
                 log(f"avatar {jid}: {e}")
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            list(pool.map(one, unique))
+            with self._avatar_lock:
+                self._avatar_queue.pop(jid, None)
+        while not self.stop.is_set():
+            with self._avatar_lock:
+                jid = next(iter(self._avatar_queue), None)
+                if jid is None:
+                    # Cleared under the lock, so a sync that queues more starts a new thread.
+                    self._avatar_thread = None
+                    return
+            pause = self.AVATAR_INTERVAL_SECONDS
+            try:
+                if avatar_known_missing(self.account_id, jid):
+                    pause = 0.0
+                else:
+                    if load_cached_avatar(self.account_id, jid):
+                        pause = 0.0
+                    self.emit_avatar(jid)
+            except AvatarRateLimited:
+                log("avatar lookups paused: WhatsApp rate limit")
+                self.stop.wait(self.AVATAR_COOLDOWN_SECONDS)
+                continue
+            except Exception as e:
+                log(f"avatar {jid}: {e}")
+            with self._avatar_lock:
+                self._avatar_queue.pop(jid, None)
+            self.stop.wait(pause)
 
     def emit_avatar(self, jid: str) -> None:
         if not self.client or not jid:
             return
-        cached = load_cached_avatar(self.account_id, jid)
-        if cached:
-            data = cached
-        else:
-            raw = fetch_avatar_bytes(self.client, self.account_id, jid)
-            data = bytes_to_data_url(raw) if raw else None
+        raw = fetch_avatar_bytes(self.client, self.account_id, jid)
+        data = bytes_to_data_url(raw) if raw else None
         self._emit("avatar.updated", {"remote_id": jid, "avatar_data": data})
 
     def fetch_contact_profile(self, jid: str) -> None:
@@ -5072,180 +5798,688 @@ class WhatsAppSession:
 
     # ------------------------------------------------------------------- calls
 
-    # How many ringing calls one account remembers, so a later reject can name its caller.
-    MAX_REMEMBERED_CALLS = 32
-    # WhatsApp rings for about 45 seconds. GOWA v9.9.0 reports a call only when it starts
-    # (`call.offer`); a call answered on the phone or given up by the caller never sends an end
-    # event, so the card is dropped by this timer instead of waiting for one that never comes.
-    CALL_RING_SECONDS = 45.0
-
-    def incoming_call(self, payload: dict[str, Any]) -> None:
-        """GOWA `call.offer`: an inbound call, reported as the `call.ringing` the UI rings on.
-
-        A call is not a chat, so nothing is written as one: this only reports the caller. The
-        local chat id is not known here either, and the UI opens the window from `remote_id`.
-        """
-        call_id = str(payload.get("call_id") or "").strip()
-        caller = normalize_jid(str(payload.get("from") or ""))
-        group = normalize_jid(str(payload.get("group_jid") or ""))
-        if not call_id or not caller:
-            log("drop call.offer without a call id or caller")
-            return
-        if payload.get("auto_rejected"):
-            # GOWA already declined it, so there is nothing left to answer.
-            return
-        already_ringing = call_id in self._incoming_calls
-        self._incoming_calls[call_id] = caller
-        while len(self._incoming_calls) > self.MAX_REMEMBERED_CALLS:
-            self._forget_call(next(iter(self._incoming_calls)))
-        timer = threading.Timer(self.CALL_RING_SECONDS, self._call_ring_timeout, args=(call_id,))
-        timer.daemon = True
-        with self._call_lock:
-            previous = self._call_timers.pop(call_id, None)
-            self._call_timers[call_id] = timer
-        if previous is not None:
-            previous.cancel()
-        timer.start()
-        if already_ringing:
-            # A second offer for the same call only re-arms the timeout.
-            return
-        self._emit(
-            "call.ringing",
-            {
-                "account_id": self.account_id,
-                "call_id": call_id,
-                "conversation_id": "",
-                "direction": "inbound",
-                # A call.offer carries no audio/video kind, so the call window opens the chat
-                # and the person picks the call button there.
-                "mode": "none",
-                "status": "ringing",
-                "remote_id": group or caller,
-                "remote_name": str(payload.get("sender_display_name") or "").strip() or None,
-            },
+    def _call_media_url(self, call_id: str, token: str) -> str:
+        """The localhost websocket the Shuttle webview uses for a video call."""
+        if not self.client:
+            return ""
+        parsed = urllib.parse.urlparse(self.client.base_url)
+        scheme = "wss" if parsed.scheme == "https" else "ws"
+        host = parsed.hostname or "127.0.0.1"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parsed.port}" if parsed.port else host
+        return (
+            f"{scheme}://{netloc}/shuttle/call/media?"
+            f"call_id={urllib.parse.quote(call_id, safe='')}"
+            f"&token={urllib.parse.quote(token, safe='')}"
         )
 
-    def _forget_call(self, call_id: str) -> bool:
-        """Drop one call's ringing memory and stop its timeout. True when it was ringing."""
-        with self._call_lock:
-            caller = self._incoming_calls.pop(call_id, None)
-            timer = self._call_timers.pop(call_id, None)
-        if timer is not None:
-            timer.cancel()
-        return caller is not None
-
-    def end_ringing_call(self, call_id: str, status: str) -> bool:
-        """Report the end of a call this account is ringing for. One emit per call, whoever ends it."""
-        call_id = str(call_id or "").strip()
-        if not call_id or not self._forget_call(call_id):
-            return False
-        self._emit(
-            "call.ended",
-            {
-                "account_id": self.account_id,
-                "call_id": call_id,
-                "conversation_id": "",
-                "direction": "inbound",
-                "mode": "none",
-                "status": status,
-            },
-        )
+    def _call_event_matches(self, data: dict[str, Any]) -> bool:
+        """Whether a GOWA call.state broadcast belongs to this account."""
+        device = str(data.get("device_id") or "").strip()
+        if device:
+            # A device id is authoritative: GOWA's websocket hub broadcasts
+            # every device's events to every connected client.
+            return device == self.account_id
+        jid = str(data.get("jid") or "").strip()
+        if jid:
+            return bool(self._self_jid and jids_same(jid, self._self_jid))
+        # Events without routing metadata stay with the only session that can see them.
         return True
 
-    def _call_ring_timeout(self, call_id: str) -> None:
-        self.end_ringing_call(call_id, "missed")
+    def _call_display_name(self, remote: Any) -> Optional[str]:
+        raw = normalize_jid(str(remote or ""))
+        if not raw:
+            return None
+        ref = self._chat_ref(raw)
+        if not ref:
+            return None
+        names = self._cached_names(ref)
+        return choose_title(
+            ref["remote_id"],
+            names,
+            is_self=self._is_self(ref),
+            self_name=self._self_name,
+            is_group=self._ctype(ref["remote_id"]) != "direct",
+        ) or None
 
-    def reject_call(self, call_id: str) -> None:
-        """Reject a ringing call through GOWA, which tells the caller."""
-        call_id = str(call_id or "").strip()
-        caller = self._incoming_calls.get(call_id)
+    def _resolve_call_peer(self, peer_raw: Any, peer_name: Any = None) -> tuple[str, Optional[str]]:
+        raw = normalize_jid(str(peer_raw or ""))
+        ref = self._chat_ref(raw) if raw else None
+        remote = ref["remote_id"] if ref else raw
+        name = str(peer_name or "").strip()
+        if not name and ref:
+            names = self._cached_names(ref)
+            name = choose_title(
+                ref["remote_id"],
+                names,
+                is_self=self._is_self(ref),
+                self_name=self._self_name,
+                is_group=self._ctype(ref["remote_id"]) != "direct",
+            )
+        return remote, (name or None)
+
+    def _call_payload(
+        self, rec: dict[str, Any], status: str, message: Optional[str] = None
+    ) -> dict[str, Any]:
+        call_id = str(rec.get("call_id") or "")
+        payload: dict[str, Any] = {
+            "account_id": self.account_id,
+            "call_id": call_id,
+            "conversation_id": str(rec.get("conversation_id") or rec.get("remote_id") or ""),
+            "direction": str(rec.get("direction") or "outbound"),
+            "mode": str(rec.get("mode") or "audio"),
+            "status": status,
+            "remote_id": rec.get("remote_id") or None,
+            "remote_name": rec.get("remote_name") or None,
+        }
+        if rec.get("client_call_id"):
+            # Lets the core tell this call from an earlier one in the same chat.
+            payload["client_call_id"] = rec["client_call_id"]
+        token = str(rec.get("token") or "")
+        if status in {"ringing", "connected"} and call_id and token:
+            media_url = self._call_media_url(call_id, token)
+            if media_url:
+                payload["media_url"] = media_url
+        if not message and status == "connected":
+            message = rec.get("warning")
+        if message:
+            payload["message"] = str(message)
+        return payload
+
+    def _lookup_call(self, raw_call_id: Any) -> Optional[dict[str, Any]]:
+        raw = str(raw_call_id or "").strip()
+        if not raw:
+            return None
+        with self._call_lock:
+            rec = self._calls.get(raw)
+            if rec is not None:
+                return rec
+            rec = self._calls_by_core.get(raw)
+            if rec is not None:
+                return rec
+            for candidate in self._calls_by_core.values():
+                if candidate.get("call_id") == raw:
+                    return candidate
+        return None
+
+    def _wire_call_id(self, raw_call_id: Any) -> str:
+        """The id GOWA's /shuttle/call/* routes know for a core or GOWA call id."""
+        rec = self._lookup_call(raw_call_id)
+        if rec is not None:
+            return str(rec.get("call_id") or "")
+        return str(raw_call_id or "").strip()
+
+    def _finish_call(
+        self, rec: dict[str, Any], status: str, message: Optional[str] = None
+    ) -> None:
+        """End a call for Shuttle. The first caller wins, so one call ends exactly once."""
+        with self._call_lock:
+            if rec.get("ended"):
+                return
+            rec["ended"] = True
+            payload = self._call_payload(rec, status, message)
+            call_id = str(rec.get("call_id") or "")
+            if call_id and self._calls.get(call_id) is rec:
+                del self._calls[call_id]
+            for key, value in list(self._calls_by_core.items()):
+                if value is rec:
+                    del self._calls_by_core[key]
+        self._emit("call.error" if status == "error" else "call.ended", payload)
+
+    def _reconcile_calls(self) -> None:
+        """Catch up on call events published while the GOWA websocket was down."""
+        if not self.client:
+            return
+        with self._call_lock:
+            known = [rec for call_id, rec in self._calls.items() if call_id]
+        code, body = self.client.get("/shuttle/call/active")
+        if code != 200:
+            return
+        active = [c for c in results(body).get("calls") or [] if isinstance(c, dict)]
+        live = {str(c.get("call_id") or "") for c in active}
+        for rec in known:
+            if rec.get("call_id") not in live:
+                self._finish_call(rec, "ended")
+        for call in active:
+            self.handle_call_state(call)
+
+    @staticmethod
+    def _gowa_call_error(body: Any, code: int, fallback: str) -> str:
+        if code == 404:
+            # GOWA answers a failed call request with 500; 404 means it has no such route.
+            return "Shuttle's WhatsApp helper is too old for this. Restart Shuttle to update it."
+        text = ""
+        if isinstance(body, dict):
+            text = str(body.get("message") or body.get("error") or "").strip()
+        if text and len(text) <= 240:
+            return text
+        return f"{fallback} ({code})"
+
+    @staticmethod
+    def _call_end_outcome(reason: str, was_ringing: bool) -> tuple[str, Optional[str]]:
+        """Map meowcaller's end reason to the UI status and an optional toast message."""
+        r = reason.strip().lower()
+        if "reject" in r or "declin" in r:
+            return "rejected", None
+        if any(word in r for word in ("miss", "timeout", "expire", "unanswered", "no_answer")):
+            return "missed", None
+        if r == "answer_failed":
+            return "error", "Could not answer the call."
+        if r.startswith("server:") or r in {"offer_failed", "media_lost", "call_failed"} or "error" in r:
+            return "error", "The WhatsApp call could not connect. Check your connection and try again."
+        if was_ringing:
+            return "ended", None
+        return "ended", None
+
+    def handle_call_state(self, data: dict[str, Any]) -> None:
+        """GOWA `call.state`: the native call engine's ringing/connected/ended event."""
+        if not self._call_event_matches(data):
+            return
+        call_id = str(data.get("call_id") or "").strip()
+        phase = str(data.get("phase") or "").strip().lower()
+        if not call_id or not phase:
+            return
+        alias = str(data.get("client_call_id") or "").strip()
+        peer_raw = data.get("peer")
+        peer_name = data.get("peer_name")
+        mode_raw = str(data.get("mode") or "").strip().lower()
+        mode = "video" if mode_raw == "video" or data.get("video") is True else "audio"
+        direction = str(data.get("direction") or "").strip().lower()
+        token = str(data.get("token") or "").strip()
+        reason = str(data.get("reason") or "").strip()
+        message = str(data.get("message") or "").strip()
+
+        with self._call_lock:
+            rec = self._calls.get(call_id)
+            if rec is None and alias:
+                rec = self._calls_by_core.get(alias)
+            if rec is not None and alias:
+                self._calls_by_core[alias] = rec
+            if rec is not None and not rec.get("call_id"):
+                rec["call_id"] = call_id
+                self._calls[call_id] = rec
+
+        if rec is None and phase == "ringing":
+            remote, name = self._resolve_call_peer(peer_raw, peer_name)
+            candidate: dict[str, Any] = {
+                "call_id": call_id,
+                "client_call_id": alias,
+                "conversation_id": remote,
+                "remote_id": remote,
+                "remote_name": name,
+                "direction": direction or "inbound",
+                "mode": mode,
+                "token": token,
+                "status": "ringing",
+            }
+            with self._call_lock:
+                rec = self._calls.get(call_id)
+                if rec is None:
+                    rec = candidate
+                    self._calls[call_id] = rec
+                if alias:
+                    self._calls_by_core[alias] = rec
+
+        if rec is None:
+            # A start response may still be in flight when an aliased event was
+            # not used; an ended event for an unknown call is already gone.
+            if phase != "ended":
+                log(f"call.state for unknown call {call_id} ({phase})")
+            return
+
+        with self._call_lock:
+            rec["call_id"] = call_id
+            self._calls[call_id] = rec
+            if token:
+                rec["token"] = token
+            if mode:
+                rec["mode"] = mode
+            if direction and not rec.get("direction"):
+                rec["direction"] = direction
+            if message and phase != "ended":
+                rec["warning"] = message
+            needs_peer = rec.get("direction") == "inbound" and (
+                not rec.get("remote_id") or not rec.get("remote_name")
+            )
+        if needs_peer:
+            # Resolving a LID may reload the map over HTTP; never under _call_lock.
+            remote, name = self._resolve_call_peer(peer_raw, peer_name)
+            with self._call_lock:
+                if remote and not rec.get("remote_id"):
+                    rec["remote_id"] = remote
+                    rec["conversation_id"] = remote
+                if name and not rec.get("remote_name"):
+                    rec["remote_name"] = name
+
+        if phase == "ringing":
+            if rec.get("direction") != "inbound":
+                return
+            with self._call_lock:
+                if rec.get("ended") or rec.get("status") != "ringing":
+                    return
+                payload = self._call_payload(rec, "ringing")
+            self._emit("call.ringing", payload)
+        elif phase in {"connected", "active"}:
+            already = False
+            with self._call_lock:
+                if rec.get("ended"):
+                    return
+                already = rec.get("status") == "connected"
+                rec["status"] = "connected"
+                payload = self._call_payload(
+                    rec, "connected", str(rec.get("warning") or "") or None
+                )
+            if not already:
+                self._emit("call.connected", payload)
+        elif phase == "ended":
+            with self._call_lock:
+                was_ringing = rec.get("status") == "ringing"
+            status, error_message = self._call_end_outcome(reason, was_ringing)
+            self._finish_call(rec, status, error_message or message or None)
+        elif phase == "connecting":
+            with self._call_lock:
+                if rec.get("status") == "ringing":
+                    rec["status"] = "connecting"
+        # Any other phase is informational; the UI only knows ringing/connected.
+
+    def start_call(self, conversation_id: str, mode: str, call_id: str = "") -> None:
+        """Place a call on the account's existing GOWA device (patched /shuttle/call/start)."""
+        target = str(conversation_id or "").strip()
+        wire_mode = "video" if str(mode or "").strip().lower() == "video" else "audio"
+        core_id = str(call_id or "").strip()
+        rec: dict[str, Any] = {
+            "call_id": "",
+            "client_call_id": core_id,
+            "conversation_id": target,
+            "remote_id": target,
+            "remote_name": None,
+            "direction": "outbound",
+            "mode": wire_mode,
+            "token": "",
+            "status": "ringing",
+        }
+        # A hang-up runs on its own thread and may come first, so the call is findable before
+        # anything here waits on the network.
+        with self._call_lock:
+            if core_id:
+                if core_id in self._early_hangups:
+                    self._early_hangups.discard(core_id)
+                    return
+                self._calls_by_core[core_id] = rec
+
+        def fail(text: str) -> None:
+            self._finish_call(rec, "error", text)
+
+        if not self.client:
+            fail("WhatsApp is not connected")
+            return
+        if not target:
+            fail("that chat has no WhatsApp number to call")
+            return
+        remote, name = self._resolve_call_peer(target)
+        with self._call_lock:
+            if rec.get("ended"):
+                return
+            rec["remote_id"] = remote or target
+            rec["remote_name"] = name
+        body_req: dict[str, Any] = {"target": target, "video": wire_mode == "video"}
+        if core_id:
+            body_req["call_id"] = core_id
+        try:
+            # GOWA itself waits up to 27 s for WhatsApp. Giving up earlier would report a
+            # failure while the other phone rings.
+            code, body = self.client.post(
+                "/shuttle/call/start", json_body=body_req, timeout=CALL_START_TIMEOUT
+            )
+        except Exception as e:
+            fail(f"Could not start the call: {e}")
+            return
+        if code != 200:
+            fail(self._gowa_call_error(body, code, "Could not start the call"))
+            return
+        r = results(body)
+        gowa_id = str(r.get("call_id") or "").strip()
+        token = str(r.get("token") or "").strip()
+        if not gowa_id:
+            fail("WhatsApp did not name the call")
+            return
+        ringing_payload: Optional[dict[str, Any]] = None
+        with self._call_lock:
+            ended = bool(rec.get("ended"))
+            if not ended:
+                rec["call_id"] = gowa_id
+                if token:
+                    rec["token"] = token
+                self._calls[gowa_id] = rec
+                if rec.get("status") == "ringing":
+                    ringing_payload = self._call_payload(rec, "ringing")
+        if ended:
+            # The person gave up while WhatsApp was still placing the call. Shuttle shows it
+            # as ended already; the other phone must stop ringing too.
+            self._post_hangup(gowa_id)
+            return
+        if ringing_payload is not None:
+            # Give the UI its media socket (microphone, echo cancellation, camera)
+            # while the call is still ringing. Core rewrites the ids through its
+            # outbound call link.
+            self._emit("call.ringing", ringing_payload)
+
+    def accept_call(self, call_id: str) -> None:
+        """Join a ringing inbound call through GOWA's native call engine."""
+        raw = str(call_id or "").strip()
         if not self.client:
             send_error(self.account_id, "not connected")
             return
-        if not caller:
-            send_error(self.account_id, "that call is no longer ringing")
+        rec = self._lookup_call(raw)
+        if rec is None:
+            emit_unknown_call_over(
+                self.account_id, raw, "that call is no longer ringing", direction="inbound"
+            )
             return
-        code, body = self.client.post(
-            "/call/reject", json_body={"caller_jid": caller, "call_id": call_id}
-        )
+        wire = str(rec.get("call_id") or "")
+        if not wire:
+            emit_unknown_call_over(
+                self.account_id, raw, "Could not answer the call yet", direction="inbound"
+            )
+            return
+        try:
+            code, body = self.client.post("/shuttle/call/accept", json_body={"call_id": wire})
+        except Exception as e:
+            code, body = 0, {"message": str(e)}
         if code != 200:
-            # GOWA refuses a call that already ended. The person asked for it gone either way.
-            log(f"reject call {call_id}: {code} {body}")
-            self.end_ringing_call(call_id, "rejected")
-            send_error(self.account_id, f"reject call failed ({code})")
+            self._finish_call(
+                rec, "error", self._gowa_call_error(body, code, "Could not answer the call")
+            )
             return
-        self.end_ringing_call(call_id, "rejected")
-        send_ok(self.account_id)
+        with self._call_lock:
+            if not rec.get("ended") and rec.get("status") != "connected":
+                rec["status"] = "connecting"
 
-    def start_call(self, conversation_id: str, mode: str) -> None:
-        """GOWA v9.9.0 has no outbound call route, so the answer is an event, not silence.
+    def reject_call(self, call_id: str) -> None:
+        """Decline a ringing call through GOWA, which tells the caller."""
+        raw = str(call_id or "").strip()
+        if not self.client:
+            send_error(self.account_id, "not connected")
+            return
+        rec = self._lookup_call(raw)
+        wire = str(rec.get("call_id") or "") if rec is not None else raw
+        if rec is None:
+            if not raw:
+                send_error(self.account_id, "that call is no longer ringing")
+                return
+            try:
+                code, body = self.client.post("/shuttle/call/reject", json_body={"call_id": raw})
+            except Exception as e:
+                code, body = 0, {"message": str(e)}
+            if code != 200:
+                send_error(
+                    self.account_id,
+                    self._gowa_call_error(body, code, "that call is no longer ringing"),
+                )
+                return
+            send_ok(self.account_id)
+            return
+        if not wire:
+            # Outbound start response has not arrived yet; start_call hangs up when it does.
+            self._finish_call(rec, "rejected")
+            return
+        try:
+            code, body = self.client.post("/shuttle/call/reject", json_body={"call_id": wire})
+        except Exception as e:
+            code, body = 0, {"message": str(e)}
+        if code != 200:
+            # GOWA refuses a call that already ended. The person asked for it gone.
+            log(f"reject call {wire}: {code} {body}")
+        self._finish_call(rec, "rejected")
 
-        Outbound calls run in the embedded WhatsApp Web window; this path stays for a connector
-        that can place a call itself.
-        """
-        self._emit(
-            "call.error",
-            {
-                "account_id": self.account_id,
-                "call_id": "",
-                "conversation_id": conversation_id,
-                "direction": "outbound",
-                "mode": mode,
-                "status": "error",
-                "message": "WhatsApp calls run in the call window",
-            },
-        )
-
-    def accept_call(self, call_id: str) -> None:
-        """GOWA has no accept route; a call is joined in the call window."""
-        self._emit(
-            "call.error",
-            {
-                "account_id": self.account_id,
-                "call_id": call_id,
-                "conversation_id": "",
-                "direction": "inbound",
-                "mode": "none",
-                "status": "error",
-                "message": "Answering a call happens in the call window",
-            },
-        )
+    def _post_hangup(self, wire: str) -> None:
+        if not self.client:
+            return
+        try:
+            code, body = self.client.post("/shuttle/call/hangup", json_body={"call_id": wire})
+        except Exception as e:
+            code, body = 0, {"message": str(e)}
+        if code != 200:
+            log(f"hangup call {wire}: {code} {body}")
 
     def hangup_call(self, call_id: str) -> None:
-        """GOWA has no hangup route; the call window ends the call."""
-        call_id = str(call_id or "").strip()
-        self._forget_call(call_id)
-        self._emit(
-            "call.ended",
-            {
-                "account_id": self.account_id,
-                "call_id": call_id,
-                "conversation_id": "",
-                "direction": "outbound",
-                "mode": "none",
-                "status": "ended",
-            },
-        )
+        """End an active or ringing call through GOWA's native call engine."""
+        raw = str(call_id or "").strip()
+        if not raw:
+            return
+        rec = self._lookup_call(raw)
+        if rec is None:
+            with self._call_lock:
+                if len(self._early_hangups) >= 16:
+                    self._early_hangups.clear()
+                self._early_hangups.add(raw)
+            self._post_hangup(raw)
+            # Shuttle still shows a call this connector does not know; let it close the panel.
+            emit_unknown_call_over(self.account_id, raw)
+            return
+        wire = str(rec.get("call_id") or "")
+        if wire:
+            self._post_hangup(wire)
+        # Without a wire id start_call hangs up as soon as GOWA names the call. The panel does
+        # not wait for GOWA's own ended event, which a dropped websocket can lose.
+        self._finish_call(rec, "ended")
+
+    def set_call_muted(self, call_id: str, muted: bool) -> None:
+        """Mute or unmute the microphone of a native WhatsApp call."""
+        raw = str(call_id or "").strip()
+        if not self.client:
+            send_error(self.account_id, "not connected")
+            return
+        wire = self._wire_call_id(raw)
+        if not wire:
+            send_error(self.account_id, "that call is not active")
+            return
+        try:
+            code, body = self.client.post(
+                "/shuttle/call/mute", json_body={"call_id": wire, "muted": bool(muted)}
+            )
+        except Exception as e:
+            log(f"mute call {wire}: {e}")
+            return
+        if code != 200:
+            log(f"mute call {wire}: {code} {body}")
+            send_error(self.account_id, self._gowa_call_error(body, code, "could not mute the call"))
+
+    def set_call_video(self, call_id: str, action: str) -> None:
+        """Change a native WhatsApp call's camera/video state."""
+        raw = str(call_id or "").strip()
+        if not self.client:
+            send_error(self.account_id, "not connected")
+            return
+        rec = self._lookup_call(raw)
+        wire = str(rec.get("call_id") or "") if rec is not None else raw
+        if not wire:
+            send_error(self.account_id, "that call is not active")
+            return
+        act = str(action or "").strip().lower()
+        if act not in {"start", "accept", "reject", "cancel", "stop", "enable", "disable"}:
+            send_error(self.account_id, "unknown call video action")
+            return
+        try:
+            code, body = self.client.post(
+                "/shuttle/call/video", json_body={"call_id": wire, "action": act}
+            )
+        except Exception as e:
+            send_error(self.account_id, f"Could not update the call video: {e}")
+            return
+        if code != 200:
+            send_error(
+                self.account_id,
+                self._gowa_call_error(body, code, "Could not update the call video"),
+            )
+            return
+        if rec is not None:
+            with self._call_lock:
+                if not rec.get("ended"):
+                    if act in {"start", "accept", "enable"}:
+                        rec["mode"] = "video"
+                    elif act in {"reject", "cancel"}:
+                        rec["mode"] = "audio"
+
+    def set_call_screen_share(self, call_id: str, active: bool) -> None:
+        """Announce or stop screen sharing on a native WhatsApp call."""
+        raw = str(call_id or "").strip()
+        if not self.client:
+            send_error(self.account_id, "not connected")
+            return
+        wire = self._wire_call_id(raw)
+        if not wire:
+            send_error(self.account_id, "that call is not active")
+            return
+        try:
+            code, body = self.client.post(
+                "/shuttle/call/screen-share",
+                json_body={"call_id": wire, "active": bool(active)},
+            )
+        except Exception as e:
+            send_error(self.account_id, f"Could not share the screen: {e}")
+            return
+        if code != 200:
+            send_error(
+                self.account_id,
+                self._gowa_call_error(body, code, "Could not share the screen"),
+            )
 
     # --------------------------------------------------------- live delivery
+
+    # ------------------------------------------------------ sign out everywhere
+
+    def revoke_session(self, terminate_other_sessions: bool = False) -> None:
+        """Unlink this device on WhatsApp's side, then drop its keys from the shared store.
+
+        WhatsApp invalidates a linked device only when its server accepts the logout, so the
+        unlink result is reported as it came back. Deleting the device still runs when the unlink
+        failed: it is what stops this computer's copy of the session keys from working.
+
+        This unlinks the chat (GOWA) device only. The WhatsApp Web device used for calls is a
+        second linked device this connector cannot reach, so a clean `revoked` is reported only
+        when no such device can exist; otherwise the status is `requested` (or `failed`) and
+        `call_device` says why.
+        """
+        # Linked devices are unlinked one at a time from the phone, so the Telegram-only
+        # `terminate_other_sessions` option has no WhatsApp equivalent and is ignored.
+        client = self.client
+        call_device = call_device_state(self.account_id)
+        if client is None:
+            emit_whatsapp_revoked(
+                self.account_id,
+                SESSION_FAILED,
+                "WhatsApp is not connected here, so this device could not be unlinked.",
+                call_device,
+            )
+            return
+        self._suppress_alerts_until = time.time() + ALERT_SUPPRESS_SECONDS
+        self._revoked = True
+        logout_code, logout_body = client.post(f"/devices/{self.account_id}/logout")
+        unlinked = logout_code == 200
+        delete_code, delete_body = client.delete(f"/devices/{self.account_id}")
+        dropped = delete_code in (200, 204, 404)
+        # A confirmed unlink is only the whole sign-out when no call device can remain.
+        confirmed = SESSION_REVOKED if call_device == CALL_DEVICE_NONE else SESSION_REQUESTED
+        if unlinked and dropped:
+            emit_whatsapp_revoked(
+                self.account_id,
+                confirmed,
+                "WhatsApp unlinked this device and its session keys were removed from this computer.",
+                call_device,
+            )
+        elif unlinked:
+            emit_whatsapp_revoked(
+                self.account_id,
+                confirmed,
+                "WhatsApp unlinked this device. Its local key files could not be removed "
+                f"({_gowa_reason(delete_body, delete_code)}), but they no longer work.",
+                call_device,
+            )
+        elif dropped:
+            emit_whatsapp_revoked(
+                self.account_id,
+                SESSION_FAILED,
+                "WhatsApp did not confirm unlinking this device "
+                f"({_gowa_reason(logout_body, logout_code)}). Its session keys were removed from "
+                "this computer anyway, so Shuttle can no longer use the account. Check Linked "
+                "devices on your phone.",
+                call_device,
+            )
+        else:
+            emit_whatsapp_revoked(
+                self.account_id,
+                SESSION_FAILED,
+                "WhatsApp did not confirm unlinking this device "
+                f"({_gowa_reason(logout_body, logout_code)}) and its session keys could not be "
+                f"removed ({_gowa_reason(delete_body, delete_code)}). This copy of the session may "
+                "still work. Check Linked devices on your phone.",
+                call_device,
+            )
+
+    # --------------------------------------------------------- session alerts
+
+    def _session_alert(self, kind: str, message: str, now: Optional[float] = None) -> bool:
+        """Emit one account-scoped warning per kind, unless this logout was ours or a repeat."""
+        at = time.time() if now is None else now
+        if at < self._suppress_alerts_until:
+            return False
+        last = self._alert_times.get(kind)
+        if last is not None and at - last < ALERT_DEBOUNCE_SECONDS:
+            return False
+        self._alert_times[kind] = at
+        self._emit(
+            "account.session.alert",
+            {"kind": kind, "message": message, "connector_id": CONNECTOR_ID},
+        )
+        return True
+
+    def _alert_is_this_device(self, payload: dict[str, Any]) -> bool:
+        """False for another account's websocket broadcast (the hub sends every one to everyone)."""
+        if not payload.get("code"):
+            return True  # a webhook was already routed to this session by session_id
+        result = payload.get("result")
+        device = str(result.get("device_id") or "") if isinstance(result, dict) else ""
+        return not device or device == self.account_id
 
     def _handle_ws(self, payload: dict[str, Any]) -> None:
         code = str(payload.get("code") or payload.get("type") or payload.get("event") or "")
         upper = code.upper()
+        event = str(payload.get("event") or code).lower()
+        # GOWA v9.12.0 forwards a remote logout over the webhook (device.logged_out) but
+        # StreamReplaced only over the websocket (DEVICE_STREAM_REPLACED), so both are read here.
+        if upper == "DEVICE_STREAM_REPLACED" or event == "device.stream_replaced":
+            # whatsmeow does not reconnect after StreamReplaced, so the state flips now rather
+            # than a poll cycle later.
+            if self._alert_is_this_device(payload):
+                with self._connect_lock:
+                    self._connected = False
+                self._session_alert(SESSION_ALERT_STREAM_REPLACED, SESSION_ALERT_STREAM_MESSAGE)
+            return
+        if event == "device.logged_out" or upper == "DEVICE_LOGGED_OUT":
+            if self._alert_is_this_device(payload):
+                self._session_alert(SESSION_ALERT_LOGGED_OUT, SESSION_ALERT_LOGGED_OUT_MESSAGE)
+            return
         if upper in {"LOGIN_SUCCESS", "SUCCESS_LOGIN", "CONNECTED"} or ("LOGIN" in upper and "SUCCESS" in upper):
             self._on_connected(results(payload) or payload)
             return
-        event = str(payload.get("event") or code).lower()
         if event == "message.ack":
             self._handle_receipt(payload)
             return
         if event == "message.reaction":
             self._handle_reaction(payload)
             return
+        if event == "call.state":
+            data = payload.get("result")
+            if not isinstance(data, dict):
+                data = payload
+            self.handle_call_state(data)
+            return
         if event == "call.offer":
-            data = payload.get("payload") if isinstance(payload.get("payload"), dict) else payload
-            if isinstance(data, dict):
-                self.incoming_call(data)
+            # GOWA's legacy offer webhook carries no answer/accept path. Patched GOWA
+            # suppresses it while the native call engine owns offers; ignore any
+            # late copy from an older binary instead of ringing a dead-end card.
             return
         if event in CHANGE_EVENTS:
             self._handle_change(event, payload)
@@ -5543,7 +6777,7 @@ class WhatsAppSession:
         if not data or not self._self_jid:
             return
         rtype = str(data.get("receipt_type") or "").lower().replace("_", "-")
-        if rtype not in {"read", "read-self"}:
+        if rtype not in {"read", "read-self", "delivered", "played"}:
             return
         sender = str(data.get("from") or "")
         from_lid = str(data.get("from_lid") or "")
@@ -5552,6 +6786,9 @@ class WhatsAppSession:
             mapped = canonical_chat_jid(from_lid, self._lid_map)
             mine = mapped != normalize_jid(from_lid) and jids_same(mapped, self._self_jid)
         if not mine:
+            self._emit_message_status(payload, data, rtype)
+            return
+        if rtype not in {"read", "read-self"}:
             return
         read_through = to_rfc3339_strict(payload.get("timestamp") or data.get("timestamp"))
         chat = data.get("chat_id") or data.get("chat_jid")
@@ -5564,6 +6801,23 @@ class WhatsAppSession:
         if ref["alts"]:
             out["alt_remote_ids"] = list(ref["alts"])
         self._emit("chat.read", out)
+
+    def _emit_message_status(self, payload: dict[str, Any], data: dict[str, Any], rtype: str) -> None:
+        """The other side got or read messages we sent: two ticks, then green. A group only gets
+        the delivered tick, since one reader says nothing about the rest of the members."""
+        chat = data.get("chat_id") or data.get("chat_jid")
+        ids = [str(i) for i in (data.get("ids") or []) if i]
+        if not chat or not ids:
+            return
+        ref = self._chat_ref(chat, data.get("chat_lid"))
+        if ref is None:
+            return
+        group = str(ref["remote_id"]).endswith("@g.us")
+        status = "read" if rtype in {"read", "played"} and not group else "delivered"
+        out: dict[str, Any] = {"remote_id": ref["remote_id"], "message_ids": ids, "status": status}
+        if ref["alts"]:
+            out["alt_remote_ids"] = list(ref["alts"])
+        self._emit("message.status", out)
 
     @staticmethod
     def _first_str(sources: list[dict[str, Any]], keys: tuple[str, ...]) -> Optional[str]:
@@ -6059,6 +7313,59 @@ class WhatsAppSession:
 
 SEND_REQUESTS = {"send_message", "send_attachment", "message_op"}
 
+CALL_REQUESTS = {
+    "accept_call",
+    "reject_call",
+    "hangup_call",
+    "set_call_muted",
+    "set_call_video",
+    "set_call_screen_share",
+}
+
+
+def request_lane(rtype: str) -> str:
+    """Which of an account's threads runs a request.
+
+    A message must not wait for a history sync, and a hang-up must wait for neither that nor a
+    call that is still being placed.
+    """
+    if rtype in SEND_REQUESTS:
+        return "send"
+    if rtype == "start_call":
+        return "call-start"
+    if rtype in CALL_REQUESTS:
+        return "call"
+    return "main"
+
+
+def emit_unknown_call_over(
+    account_id: str,
+    call_id: str,
+    message: Optional[str] = None,
+    *,
+    direction: str = "outbound",
+    conversation_id: str = "",
+) -> None:
+    """End a call Shuttle shows but this connector has no record of, so its panel can close."""
+    payload: dict[str, Any] = {
+        "account_id": account_id,
+        "call_id": call_id,
+        "conversation_id": conversation_id,
+        "direction": direction,
+        "mode": "audio",
+        "status": "error" if message else "ended",
+    }
+    if message:
+        payload["message"] = message
+    send(
+        {
+            "type": "event",
+            "event": "call.error" if message else "call.ended",
+            "account_id": account_id,
+            "payload": payload,
+        }
+    )
+
 
 class AccountWorker:
     """Runs one account's requests in order on its own thread."""
@@ -6096,10 +7403,8 @@ class Dispatcher:
 
     def __init__(self, fallback_id: Optional[str] = None, session_factory: Any = None):
         self.sessions: dict[str, Any] = {}
-        self.workers: dict[str, AccountWorker] = {}
-        # Sends run on their own thread per account, so a long history sync or avatar backlog
-        # on the main worker never holds a message back.
-        self.send_workers: dict[str, AccountWorker] = {}
+        # One worker per account and lane (request_lane), created when first needed.
+        self.workers: dict[tuple[str, str], AccountWorker] = {}
         self.fallback_id = fallback_id
         self.session_factory = session_factory or WhatsAppSession
         self._lock = threading.Lock()
@@ -6110,11 +7415,10 @@ class Dispatcher:
 
     def _worker(self, account_id: str, lane: str = "main") -> AccountWorker:
         with self._lock:
-            pool = self.send_workers if lane == "send" else self.workers
-            w = pool.get(account_id)
+            w = self.workers.get((account_id, lane))
             if w is None:
                 w = AccountWorker(account_id, self.handle)
-                pool[account_id] = w
+                self.workers[(account_id, lane)] = w
             return w
 
     def dispatch(self, req: dict[str, Any]) -> bool:
@@ -6142,16 +7446,15 @@ class Dispatcher:
             elif rtype in SEND_REQUESTS:
                 send_error(None, "missing account_id", req.get("request_id"))
             return True
-        self._worker(account_id, "send" if rtype in SEND_REQUESTS else "main").submit(req)
+        self._worker(account_id, request_lane(rtype)).submit(req)
         return True
 
     def shutdown_all(self) -> None:
         with self._lock:
             sessions = list(self.sessions.values())
-            workers = list(self.workers.values()) + list(self.send_workers.values())
+            workers = list(self.workers.values())
             self.sessions.clear()
             self.workers.clear()
-            self.send_workers.clear()
         for w in workers:
             w.close()
         for s in sessions:
@@ -6167,6 +7470,7 @@ class Dispatcher:
             _account_files[account_id] = Path(req["files_dir"])
         session = self.sessions.get(account_id)
         if rtype in {"authenticate", "connect"}:
+            remember_gowa_db_key(req.get("credentials"))
             send({"type": "status", "account_id": account_id, "status": "connecting", "identity": None})
             try:
                 old = self.sessions.pop(account_id, None)
@@ -6206,7 +7510,7 @@ class Dispatcher:
                 send_error(account_id, "not connected")
         elif rtype == "fetch_avatar":
             if session:
-                session.emit_avatar(req.get("conversation_id") or "")
+                session.request_avatar(req.get("conversation_id") or "")
             send_ok(account_id)
         elif rtype == "fetch_contact_profile":
             if session:
@@ -6237,10 +7541,17 @@ class Dispatcher:
         elif rtype == "start_call":
             if session:
                 session.start_call(
-                    str(req.get("conversation_id") or ""), str(req.get("mode") or "audio")
+                    str(req.get("conversation_id") or ""),
+                    str(req.get("mode") or "audio"),
+                    str(req.get("call_id") or ""),
                 )
             else:
-                send_error(account_id, "not connected")
+                emit_unknown_call_over(
+                    account_id,
+                    str(req.get("call_id") or ""),
+                    "WhatsApp is not connected",
+                    conversation_id=str(req.get("conversation_id") or ""),
+                )
         elif rtype == "accept_call":
             if session:
                 session.accept_call(str(req.get("call_id") or ""))
@@ -6254,6 +7565,23 @@ class Dispatcher:
         elif rtype == "hangup_call":
             if session:
                 session.hangup_call(str(req.get("call_id") or ""))
+            else:
+                emit_unknown_call_over(account_id, str(req.get("call_id") or ""))
+        elif rtype == "set_call_muted":
+            if session:
+                session.set_call_muted(str(req.get("call_id") or ""), bool(req.get("muted")))
+            else:
+                send_error(account_id, "not connected")
+        elif rtype == "set_call_video":
+            if session:
+                session.set_call_video(str(req.get("call_id") or ""), str(req.get("action") or ""))
+            else:
+                send_error(account_id, "not connected")
+        elif rtype == "set_call_screen_share":
+            if session:
+                session.set_call_screen_share(
+                    str(req.get("call_id") or ""), bool(req.get("active"))
+                )
             else:
                 send_error(account_id, "not connected")
         elif rtype == "send_message":
@@ -6306,6 +7634,16 @@ class Dispatcher:
                 send({"type": "status", "account_id": account_id, "status": "disconnected", "identity": None})
         elif rtype == "submit_auth":
             send_ok(account_id)
+        elif rtype == "revoke_session":
+            if session:
+                session.revoke_session(bool(req.get("terminate_other_sessions")))
+            else:
+                emit_whatsapp_revoked(
+                    account_id,
+                    SESSION_FAILED,
+                    "This WhatsApp account is not connected here, so its device could not be unlinked.",
+                    call_device_state(account_id),
+                )
         elif rtype == "disconnect":
             old = self.sessions.pop(account_id, None)
             if old:
@@ -6313,6 +7651,7 @@ class Dispatcher:
 
 
 def main() -> None:
+    harden_process_memory()
     limit_malloc_arenas()
     spawn_parent_death_watchdog()
     dispatcher = Dispatcher(os.environ.get("SHUTTLE_ACCOUNT_ID"))

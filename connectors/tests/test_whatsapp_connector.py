@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import ctypes
 import importlib.util
 import io
 import json
 import os
-import sqlite3
+import stat
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -58,10 +62,44 @@ class FakeGowa:
         self.auth = ("u", "p")
         self.posts: list[tuple[str, dict | None]] = []
         self.post_code = 200
+        self.delete_code = 200
+        # /shuttle/store results; None is a stock GOWA that answers 404.
+        self.store: dict | None = None
+        self.first_device = ""
+        # /devices/<id> device record (jid present while the slot has a linked session).
+        self.device_jid = SELF_A
+        self.device_info_code = 200
+        self.status = {"is_connected": True, "is_logged_in": True}
+        self.login_response: tuple[int, dict] | None = None
+        # /shuttle/call/* responses; tests override individual routes with call_responses.
+        self.call_responses: dict[str, tuple[int, dict]] = {}
+        self.call_id = "WA1"
+        self.call_token = "tok-1"
 
     def get(self, path, query=None, **kw):
         self.calls.append(("GET", path, query))
         query = query or {}
+        if path == "/shuttle/store":
+            if self.store is None:
+                return 404, {}
+            return 200, {"results": self.store}
+        if path == "/shuttle/first-device":
+            if not self.first_device:
+                return 404, {}
+            return 200, {"results": {"jid": self.first_device}}
+        if path == f"/devices/{self.device_id}":
+            if self.device_info_code != 200:
+                return self.device_info_code, {"message": "no device"}
+            info = {"id": self.device_id, "state": "logged_in"}
+            if self.device_jid:
+                info["jid"] = self.device_jid
+            return 200, {"results": info}
+        if path == f"/devices/{self.device_id}/status":
+            return 200, {"results": {"device_id": self.device_id, **self.status}}
+        if path == f"/devices/{self.device_id}/login":
+            if self.login_response is not None:
+                return self.login_response
+            return 404, {}
         if path == "/chats":
             off, lim = int(query.get("offset", 0)), int(query.get("limit", 25))
             return 200, {"results": {"data": self.chats[off : off + lim]}}
@@ -85,9 +123,26 @@ class FakeGowa:
 
     def post(self, path, **kw):
         self.posts.append((path, kw.get("json_body")))
+        if path in self.call_responses:
+            return self.call_responses[path]
+        if path == "/shuttle/call/start" and self.post_code == 200:
+            return 200, {"results": {"call_id": self.call_id, "token": self.call_token}}
+        if path in {
+            "/shuttle/call/accept",
+            "/shuttle/call/reject",
+            "/shuttle/call/hangup",
+            "/shuttle/call/mute",
+        } and self.post_code == 200:
+            return 200, {"results": {}}
         if self.post_code != 200:
             return self.post_code, {"message": "boom"}
         return 200, {"results": {"message_id": "WAMID1"}}
+
+    def delete(self, path, **kw):
+        self.calls.append(("DELETE", path, None))
+        if self.delete_code != 200:
+            return self.delete_code, {"message": "no device"}
+        return 200, {}
 
     def post_multipart(self, path, fields, files=None, timeout=60.0):
         self.posts.append((path, fields))
@@ -118,17 +173,21 @@ def make_row(mid, ts, text="hi", from_me=False, sender=PHONE, **extra):
 
 
 class Capture:
-    """Patches connector.send and collects output."""
+    """Patches connector.send and its shuttle_ipc helpers, and collects output."""
 
     def __init__(self) -> None:
         self.out: list[dict] = []
         self._p = mock.patch.object(wa, "send", side_effect=self.out.append)
+        # Wire helpers (emit_session_revoked, emit_event, …) write through shuttle_ipc.send.
+        self._ipc = mock.patch.object(shuttle_ipc, "send", side_effect=self.out.append)
 
     def __enter__(self):
         self._p.start()
+        self._ipc.start()
         return self
 
     def __exit__(self, *a):
+        self._ipc.stop()
         self._p.stop()
 
     def events(self, name=None):
@@ -784,6 +843,99 @@ class HistoryDumpTests(unittest.TestCase):
                 self.assertEqual(cap2.events("chat.synced")[0]["payload"]["remote_id"], PHONE)
 
 
+class HistoryDumpCleanupTests(unittest.TestCase):
+    """A dump is a second plaintext copy of the chats: it goes once every pass has read it."""
+
+    NAME = "history-1700-628100000001:1@s.whatsapp.net-1-RECENT.json"
+
+    def _dump(self, store: Path, name: str = NAME) -> Path:
+        dump = store / name
+        dump.write_text(
+            json.dumps(
+                {
+                    "conversations": [
+                        {"ID": PHONE, "name": "Bob", "messages": [text_wrap("H1", "hello")]}
+                    ]
+                }
+            )
+        )
+        return dump
+
+    def _patched(self, store: Path, cache: Path):
+        real_hf = wa.history_files
+        return (
+            mock.patch.dict(wa._account_files, {"acc-a": cache}, clear=True),
+            mock.patch.object(wa, "history_files", lambda own, st=None: real_hf(own, store)),
+        )
+
+    def test_a_dump_is_removed_once_its_chats_and_statuses_are_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store, cache = Path(tmp) / "storages", Path(tmp) / "cache"
+            store.mkdir()
+            dump = self._dump(store)
+            account, files = self._patched(store, cache)
+            with account, files:
+                s = make_session()
+                with Capture() as cap:
+                    s._emit_status_feed(force=True)
+                    self.assertTrue(dump.exists(), "the status pass alone must not delete it")
+                    s._import_history_dumps()
+                self.assertFalse(dump.exists())
+            self.assertEqual([m["payload"]["message"]["id"] for m in cap.events("message.received")], ["H1"])
+
+    def test_a_dump_an_earlier_run_already_read_is_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store, cache = Path(tmp) / "storages", Path(tmp) / "cache"
+            store.mkdir()
+            dump = self._dump(store)
+            account, files = self._patched(store, cache)
+            with account, files:
+                s = make_session()
+                for mark in (
+                    s.state.mark_imported,
+                    s.state.mark_reactions_imported,
+                    s.state.mark_replies_imported,
+                    s.state.mark_status_files,
+                ):
+                    mark([dump.name])
+                s.state.mark_thumbs_done([dump.name])
+                s.state.thumbs_root = str(wa.thumbnail_dir("acc-a"))
+                s.state.thumbs_layout = wa.THUMBS_LAYOUT
+                with Capture() as cap:
+                    s._import_history_dumps()
+                self.assertFalse(dump.exists())
+            self.assertEqual(cap.events("message.received"), [])
+
+    def test_a_dump_that_could_not_be_read_is_kept_for_the_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store, cache = Path(tmp) / "storages", Path(tmp) / "cache"
+            store.mkdir()
+            dump = store / self.NAME
+            dump.write_text("{ half written")
+            account, files = self._patched(store, cache)
+            with account, files:
+                s = make_session()
+                with Capture():
+                    s._emit_status_feed(force=True)
+                    s._import_history_dumps()
+            self.assertTrue(dump.exists())
+
+    def test_another_accounts_dump_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store, cache = Path(tmp) / "storages", Path(tmp) / "cache"
+            store.mkdir()
+            other = self._dump(store, "history-1700-628100000002:1@s.whatsapp.net-1-RECENT.json")
+            mine = self._dump(store)
+            account, files = self._patched(store, cache)
+            with account, files:
+                s = make_session()
+                with Capture():
+                    s._emit_status_feed(force=True)
+                    s._import_history_dumps()
+            self.assertFalse(mine.exists())
+            self.assertTrue(other.exists())
+
+
 class HistoryMergeTests(unittest.TestCase):
     """`parse_history_conversations` merges dumps: one row per chat, one row per message id."""
 
@@ -869,6 +1021,39 @@ class HistoryMergeTests(unittest.TestCase):
             self.assertEqual((merged["name"], merged["conversationTimestamp"]), ("Bob", 1740823300))
 
 
+TEST_DB_KEY = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+OTHER_DB_KEY = "ab" * 32
+
+
+class FakeStdin:
+    """The pipe the connector writes GOWA's secrets to."""
+
+    def __init__(self):
+        self.data = b""
+        self.closed = False
+
+    def write(self, data: bytes) -> int:
+        self.data += data
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.closed = True
+
+    def secrets(self) -> dict:
+        return json.loads(self.data.decode())
+
+
+def fake_encrypt_run(calls: list, returncode: int = 0, stderr: str = ""):
+    def run(cmd, **kwargs):
+        calls.append({"cmd": list(cmd), **kwargs})
+        return subprocess.CompletedProcess(cmd, returncode, "", stderr)
+
+    return run
+
+
 class GowaEnvironmentTests(unittest.TestCase):
     """The env the sidecar is started with: Go's heap limit is set, and an operator's wins."""
 
@@ -877,6 +1062,9 @@ class GowaEnvironmentTests(unittest.TestCase):
 
         class FakeProc:
             pid = 4242
+
+            def __init__(self):
+                self.stdin = FakeStdin()
 
             def kill(self) -> None:
                 pass
@@ -895,8 +1083,9 @@ class GowaEnvironmentTests(unittest.TestCase):
                     mock.patch.object(wa, "_find_gowa_pids", lambda binary: []),
                     mock.patch.object(wa, "wait_http", lambda *a, **k: True),
                     mock.patch.object(wa.subprocess, "Popen", fake_popen),
+                    mock.patch.object(wa.subprocess, "run", fake_encrypt_run([])),
                 ):
-                    wa.load_or_start_gowa()
+                    wa.load_or_start_gowa(None, TEST_DB_KEY)
         return started["env"]
 
     def test_the_sidecar_gets_a_go_heap_limit(self):
@@ -904,6 +1093,488 @@ class GowaEnvironmentTests(unittest.TestCase):
 
     def test_an_operator_value_wins(self):
         self.assertEqual(self._start({"GOMEMLIMIT": "128MiB"})["GOMEMLIMIT"], "128MiB")
+
+
+class GowaSidecarSecretsTests(unittest.TestCase):
+    """The GOWA password lives in memory only, and what GOWA writes stays owner-only."""
+
+    @contextlib.contextmanager
+    def _sidecar(
+        self,
+        data_dir: Path | None = None,
+        pid_alive: bool = True,
+        encrypt_rc: int = 0,
+        encrypt_stderr: str = "",
+    ):
+        started: dict = {"starts": 0, "terminated": [], "encrypt": []}
+
+        class FakeProc:
+            pid = 4242
+
+            def __init__(self):
+                self.stdin = FakeStdin()
+                started["stdin"] = self.stdin
+
+            def kill(self) -> None:
+                pass
+
+        def fake_popen(cmd, **kwargs):
+            started["starts"] += 1
+            started["encrypted_before_start"] = bool(started["encrypt"])
+            started["cmd"] = list(cmd)
+            started["env"] = dict(kwargs["env"])
+            started["kwargs"] = dict(kwargs)
+            return FakeProc()
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(wa._gowa_run.clear)
+        base = Path(data_dir or tmp.name)
+        started["data"] = base
+        with (
+            mock.patch.dict(os.environ, {"SHUTTLE_DATA_DIR": str(base)}, clear=False),
+            mock.patch.object(wa, "find_gowa_binary", lambda: Path("/bin/false")),
+            mock.patch.object(wa, "_find_gowa_pids", lambda binary: []),
+            mock.patch.object(wa, "wait_http", lambda *a, **k: True),
+            mock.patch.object(wa.subprocess, "Popen", fake_popen),
+            mock.patch.object(
+                wa.subprocess, "run", fake_encrypt_run(started["encrypt"], encrypt_rc, encrypt_stderr)
+            ),
+            mock.patch.object(wa, "pid_alive", lambda pid: pid_alive),
+            mock.patch.object(wa, "gowa_pid_is_ours", lambda pid, binary, started="": True),
+            mock.patch.object(wa, "terminate_pid", lambda pid: started["terminated"].append(pid)),
+        ):
+            os.environ.pop("SHUTTLE_GOWA_URL", None)
+            os.environ.pop("SHUTTLE_GOWA_PASSWORD", None)
+            yield started
+
+    def test_the_password_is_not_on_the_command_line_or_on_disk(self):
+        with self._sidecar() as started:
+            url, auth, proc = wa.load_or_start_gowa(None, TEST_DB_KEY)
+        self.assertEqual(started["starts"], 1)
+        self.assertFalse([a for a in started["cmd"] if "basic-auth" in a])
+        self.assertEqual(started["stdin"].secrets()["basic_auth"], f"{auth[0]}:{auth[1]}")
+        self.assertTrue(started["stdin"].closed)
+        self.assertNotIn("APP_BASIC_AUTH", started["env"])
+        self.assertNotIn(auth[1], " ".join(started["cmd"]))
+        self.assertNotIn(auth[1], json.dumps(started["env"]))
+        runtime = json.loads((started["data"] / "gowa" / "runtime.json").read_text())
+        self.assertLessEqual(set(runtime), {"url", "pid", "port", "start"})
+        self.assertNotIn(auth[1], json.dumps(runtime))
+
+    def test_a_second_account_reuses_the_sidecar_this_process_started(self):
+        with self._sidecar() as started:
+            _, auth, _ = wa.load_or_start_gowa(None, TEST_DB_KEY)
+            _, again, _ = wa.load_or_start_gowa(None, TEST_DB_KEY)
+        self.assertEqual(started["starts"], 1)
+        self.assertEqual(again, auth)
+        self.assertEqual(started["terminated"], [])
+
+    def test_a_sidecar_from_an_earlier_run_is_stopped_and_replaced(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d) / "gowa"
+            home.mkdir(parents=True)
+            (home / "runtime.json").write_text(
+                json.dumps({"url": "http://127.0.0.1:1", "pid": 4242, "port": 1})
+            )
+            with self._sidecar(Path(d)) as started:
+                wa.load_or_start_gowa(None, TEST_DB_KEY)
+            self.assertEqual(started["terminated"], [4242])
+            self.assertEqual(started["starts"], 1)
+
+    def test_the_database_key_reaches_gowa_on_stdin_only(self):
+        with self._sidecar() as started:
+            wa.load_or_start_gowa(None, TEST_DB_KEY)
+        self.assertEqual(started["stdin"].secrets()["db_key"], TEST_DB_KEY)
+        self.assertEqual(started["env"][wa.GOWA_SECRETS_ENV], "stdin")
+        self.assertNotIn(TEST_DB_KEY, json.dumps(started["env"]))
+        self.assertNotIn(TEST_DB_KEY, " ".join(started["cmd"]))
+        self.assertNotIn(TEST_DB_KEY, (started["data"] / "gowa" / "runtime.json").read_text())
+        self.assertNotIn("SHUTTLE_GOWA_DB_KEY", os.environ)
+
+    def test_the_sidecar_gets_a_minimal_environment(self):
+        planted = {"AWS_SECRET_ACCESS_KEY": "s3cret", "SHUTTLE_GOWA_DB_KEY": "leak", "APP_BASIC_AUTH": "x:y", "OPENAI_API_KEY": "k"}
+        with mock.patch.dict(os.environ, planted):
+            with self._sidecar() as started:
+                wa.load_or_start_gowa(None, TEST_DB_KEY)
+            env = started["env"]
+            [call] = started["encrypt"]
+        for name in planted:
+            self.assertNotIn(name, env)
+            self.assertNotIn(name, call["env"])
+        self.assertIn("PATH", env)
+        self.assertEqual(env["APP_HOST"], "127.0.0.1")
+
+    def test_gowa_child_env_keeps_operator_tuning_but_never_a_credential(self):
+        with mock.patch.dict(os.environ, {"WHATSAPP_WEBHOOK_SECRET": "w", "APP_BASIC_AUTH": "a:b", "LC_ALL": "C", "HTTPS_PROXY": "p", "token": "t"}):
+            env = wa.gowa_child_env({"APP_PORT": "1"})
+        self.assertEqual(env["WHATSAPP_WEBHOOK_SECRET"], "w")
+        self.assertEqual((env["LC_ALL"], env["HTTPS_PROXY"], env["APP_PORT"]), ("C", "p", "1"))
+        self.assertNotIn("APP_BASIC_AUTH", env)
+        self.assertNotIn("token", env)
+
+    def test_the_stores_are_encrypted_with_gowa_stopped_before_it_starts(self):
+        with self._sidecar() as started:
+            wa.load_or_start_gowa(None, TEST_DB_KEY)
+        self.assertTrue(started["encrypted_before_start"])
+        [call] = started["encrypt"]
+        storages = started["data"] / "gowa" / "storages"
+        self.assertEqual(
+            call["cmd"],
+            ["/bin/false", "shuttle-encrypt-db", str(storages / "whatsapp.db"), str(storages / "chatstorage.db")],
+        )
+        self.assertEqual(json.loads(call["input"]), {"db_key": TEST_DB_KEY})
+        self.assertNotIn(TEST_DB_KEY, json.dumps(call["env"]))
+        self.assertEqual(call["cwd"], str(storages.parent))
+
+    def test_a_restored_store_is_rekeyed_from_the_previous_key_then_reported(self):
+        reported: list[int] = []
+        with self._sidecar() as started:
+            wa.load_or_start_gowa(None, TEST_DB_KEY, OTHER_DB_KEY, lambda: reported.append(1))
+        [call] = started["encrypt"]
+        self.assertEqual(json.loads(call["input"]), {"db_key": TEST_DB_KEY, "db_key_previous": OTHER_DB_KEY})
+        self.assertNotIn(OTHER_DB_KEY, json.dumps(call["env"]))
+        self.assertNotIn(OTHER_DB_KEY, started["stdin"].data.decode(), "the server never sees the old key")
+        self.assertNotIn("SHUTTLE_GOWA_DB_KEY_PREVIOUS", os.environ)
+        self.assertEqual(reported, [1])
+
+    def test_a_failed_rekey_is_not_reported_and_hides_both_keys(self):
+        reported: list[int] = []
+        stderr = f"Error: whatsapp.db: neither key {TEST_DB_KEY} nor {OTHER_DB_KEY}\n"
+        with self._sidecar(encrypt_rc=1, encrypt_stderr=stderr) as started:
+            with self.assertRaises(RuntimeError) as raised:
+                wa.load_or_start_gowa(None, TEST_DB_KEY, OTHER_DB_KEY, lambda: reported.append(1))
+        self.assertEqual((started["starts"], reported), (0, []))
+        self.assertNotIn(TEST_DB_KEY, str(raised.exception))
+        self.assertNotIn(OTHER_DB_KEY, str(raised.exception))
+
+    def test_without_a_previous_key_nothing_is_reported(self):
+        reported: list[int] = []
+        with self._sidecar() as started:
+            wa.load_or_start_gowa(None, TEST_DB_KEY, "", lambda: reported.append(1))
+        [call] = started["encrypt"]
+        self.assertNotIn("db_key_previous", json.loads(call["input"]))
+        self.assertEqual(reported, [])
+
+    def test_without_a_key_gowa_is_not_started(self):
+        with self._sidecar() as started:
+            with self.assertRaisesRegex(RuntimeError, "unencrypted"):
+                wa.load_or_start_gowa(None, "")
+        self.assertEqual((started["starts"], started["encrypt"]), (0, []))
+
+    def test_a_store_that_does_not_open_keeps_gowa_stopped(self):
+        stderr = f"Error: whatsapp.db: is neither a plaintext SQLite database nor opens with this key {TEST_DB_KEY}\n"
+        with self._sidecar(encrypt_rc=1, encrypt_stderr=stderr) as started:
+            with self.assertRaises(RuntimeError) as raised:
+                wa.load_or_start_gowa(None, TEST_DB_KEY)
+        self.assertEqual(started["starts"], 0)
+        self.assertIn("paired device is kept unchanged", str(raised.exception))
+        self.assertIn("nor opens with this key", str(raised.exception))
+        self.assertNotIn(TEST_DB_KEY, str(raised.exception))
+
+    def test_a_stock_gowa_is_refused_with_how_to_rebuild(self):
+        stderr = 'Error: unknown command "shuttle-encrypt-db" for ""\n'
+        with self._sidecar(encrypt_rc=1, encrypt_stderr=stderr) as started:
+            with self.assertRaisesRegex(RuntimeError, "fetch.sh"):
+                wa.load_or_start_gowa(None, TEST_DB_KEY)
+        self.assertEqual(started["starts"], 0)
+
+    @unittest.skipUnless(os.name == "posix", "Unix file modes")
+    def test_the_sidecar_log_is_owner_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "gowa.log"
+            path.write_text("earlier run\n")
+            os.chmod(path, 0o664)
+            wa._keep_gowa_stderr(io.BytesIO(b"a line\n"), path)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertTrue(path.read_text().endswith("a line\n"))
+
+    def test_the_sidecar_log_is_rotated_instead_of_growing_without_end(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(wa, "GOWA_LOG_MAX_BYTES", 40):
+            path = Path(d) / "gowa.log"
+            lines = b"".join(b"line %02d\n" % i for i in range(20))
+            wa._keep_gowa_stderr(io.BytesIO(lines), path)
+            old = path.with_name("gowa.log.1")
+            self.assertLessEqual(path.stat().st_size + old.stat().st_size, 2 * 50)
+            self.assertTrue((old.read_bytes() + path.read_bytes()).endswith(b"line 18\nline 19\n"))
+
+    @unittest.skipUnless(os.name == "posix", "Unix file modes")
+    def test_the_gowa_store_is_owner_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            storages = Path(d) / "gowa" / "storages"
+            (storages / "ui").mkdir(parents=True)
+            os.chmod(storages, 0o775)
+            db = storages / "whatsapp.db"
+            db.write_text("x")
+            side = [storages / "whatsapp.db-wal", storages / "whatsapp.db-shm", storages / "ui" / "index.html"]
+            for p in side:
+                p.write_text("x")
+            for p in [db, *side]:
+                os.chmod(p, 0o644)
+            with self._sidecar(Path(d)) as started:
+                wa.load_or_start_gowa(None, TEST_DB_KEY)
+            self.assertEqual(stat.S_IMODE(storages.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((storages / "ui").stat().st_mode), 0o700)
+            for p in [db, *side]:
+                self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600, p.name)
+            # New files GOWA creates itself get the same mode.
+            self.assertEqual(started["kwargs"].get("umask"), 0o077)
+
+
+class GowaDatabaseKeyTests(unittest.TestCase):
+    """The key comes with authenticate as base64 and goes to GOWA as hex."""
+
+    def setUp(self):
+        self.addCleanup(setattr, wa, "_gowa_db_key", wa._gowa_db_key)
+        wa._gowa_db_key = ""
+
+    def test_a_key_from_authenticate_is_kept_as_hex(self):
+        wa.remember_gowa_db_key({"gowa_db_key": base64.b64encode(bytes.fromhex(TEST_DB_KEY)).decode()})
+        self.assertEqual(wa._gowa_db_key, TEST_DB_KEY)
+
+    def test_a_request_without_a_key_keeps_the_one_already_known(self):
+        wa._gowa_db_key = TEST_DB_KEY
+        for credentials in (None, {}, {"gowa_db_key": ""}):
+            wa.remember_gowa_db_key(credentials)
+        self.assertEqual(wa._gowa_db_key, TEST_DB_KEY)
+
+    def test_a_restored_backups_key_is_kept_only_while_the_core_sends_it(self):
+        self.addCleanup(setattr, wa, "_gowa_db_key_previous", wa._gowa_db_key_previous)
+        encode = lambda key: base64.b64encode(bytes.fromhex(key)).decode()
+        wa.remember_gowa_db_key({"gowa_db_key": encode(TEST_DB_KEY), "gowa_db_key_previous": encode(OTHER_DB_KEY)})
+        self.assertEqual((wa._gowa_db_key, wa._gowa_db_key_previous), (TEST_DB_KEY, OTHER_DB_KEY))
+        wa.remember_gowa_db_key({"gowa_db_key": encode(TEST_DB_KEY)})
+        self.assertEqual(wa._gowa_db_key_previous, "")
+
+    def test_the_rekey_report_names_the_account_and_drops_the_old_key(self):
+        self.addCleanup(setattr, wa, "_gowa_db_key_previous", wa._gowa_db_key_previous)
+        wa._gowa_db_key_previous = OTHER_DB_KEY
+        out: list[dict] = []
+        with mock.patch.object(wa, "send", side_effect=out.append):
+            wa.report_gowa_key_current("acc-1")
+        self.assertEqual(out, [{"type": "database_key_current", "account_id": "acc-1"}])
+        self.assertEqual(wa._gowa_db_key_previous, "")
+
+    def test_a_malformed_key_is_ignored(self):
+        for bad in ("not base64!", base64.b64encode(b"short").decode()):
+            wa.remember_gowa_db_key({"gowa_db_key": bad})
+        self.assertEqual(wa._gowa_db_key, "")
+
+
+@unittest.skipUnless(os.environ.get("SHUTTLE_TEST_GOWA_BIN"), "set SHUTTLE_TEST_GOWA_BIN to a patched GOWA build")
+class GowaStoreEncryptionTests(unittest.TestCase):
+    """Runs the real patched GOWA's migration on seeded plaintext stores."""
+
+    def setUp(self):
+        self.binary = Path(os.environ["SHUTTLE_TEST_GOWA_BIN"])
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.storages = self.home / "storages"
+        self.storages.mkdir()
+
+    def _seed(self, name: str) -> Path:
+        import sqlite3
+
+        work = Path(tempfile.mkdtemp(dir=self.home)) / name
+        db = sqlite3.connect(work)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        db.execute("CREATE TABLE whatsmeow_device (jid TEXT PRIMARY KEY, noise_key BLOB)")
+        db.execute("INSERT INTO whatsmeow_device VALUES ('628100000001:7@s.whatsapp.net', x'01')")
+        db.commit()
+        # Copied while the writer is open, the way a killed GOWA leaves the newest rows in the -wal.
+        path = self.storages / name
+        shutil.copyfile(work, path)
+        shutil.copyfile(f"{work}-wal", f"{path}-wal")
+        db.close()
+        return path
+
+    def test_plaintext_stores_are_encrypted_once_and_then_left_alone(self):
+        stores = [self._seed(name) for name in wa.GOWA_STORES]
+        wa.encrypt_gowa_stores(self.binary, self.home, TEST_DB_KEY)
+        for path in stores:
+            raw = path.read_bytes()
+            self.assertFalse(raw.startswith(b"SQLite format 3"), path.name)
+            self.assertNotIn(b"whatsmeow_device", raw)
+            self.assertFalse(Path(f"{path}-wal").exists())
+        digests = [p.read_bytes() for p in stores]
+        wa.encrypt_gowa_stores(self.binary, self.home, TEST_DB_KEY)
+        self.assertEqual([p.read_bytes() for p in stores], digests)
+
+    def test_a_store_restored_under_another_key_is_rekeyed_and_the_old_key_stops_working(self):
+        stores = [self._seed(name) for name in wa.GOWA_STORES]
+        wa.encrypt_gowa_stores(self.binary, self.home, OTHER_DB_KEY)
+        with self.assertRaisesRegex(RuntimeError, "kept unchanged"):
+            wa.encrypt_gowa_stores(self.binary, self.home, TEST_DB_KEY)
+
+        wa.encrypt_gowa_stores(self.binary, self.home, TEST_DB_KEY, OTHER_DB_KEY)
+        wa.encrypt_gowa_stores(self.binary, self.home, TEST_DB_KEY)
+        with self.assertRaisesRegex(RuntimeError, "kept unchanged"):
+            wa.encrypt_gowa_stores(self.binary, self.home, OTHER_DB_KEY)
+        self.assertEqual(sorted(p.name for p in self.storages.iterdir() if p.is_file()), sorted(p.name for p in stores))
+
+    def _seed_with_persistent_journal(self, name: str, marker: bytes) -> Path:
+        """A plaintext store that also has the rollback journal a PERSIST-mode writer leaves:
+        zeroed header, the pre-image pages (marker included) still inside."""
+        import sqlite3
+
+        work = Path(tempfile.mkdtemp(dir=self.home)) / name
+        db = sqlite3.connect(work)
+        db.execute("PRAGMA journal_mode=PERSIST")
+        db.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, body TEXT)")
+        db.execute("INSERT INTO messages VALUES (1, ?)", (marker.decode() * 20,))
+        db.commit()
+        db.execute("UPDATE messages SET body = body || 'x' WHERE id = 1")
+        db.commit()
+        path = self.storages / name
+        shutil.copyfile(work, path)
+        shutil.copyfile(f"{work}-journal", f"{path}-journal")
+        db.close()
+        self.assertIn(marker, Path(f"{path}-journal").read_bytes(), "the fixture journal holds no plaintext")
+        return path
+
+    def test_no_plaintext_survives_in_any_companion_file(self):
+        marker = b"PLAINTEXT-JOURNAL-MARKER"
+        stores = [self._seed_with_persistent_journal(name, marker) for name in wa.GOWA_STORES]
+        # The write-ahead log and shared-memory companions of a store that was killed mid-run.
+        for path in stores:
+            Path(f"{path}-wal").write_bytes(b"\x37\x7f\x06\x82" + marker * 50)
+            Path(f"{path}-shm").write_bytes(marker * 10)
+        wa.encrypt_gowa_stores(self.binary, self.home, TEST_DB_KEY)
+        names = sorted(p.name for p in self.storages.iterdir())
+        self.assertEqual(names, sorted(p.name for p in stores), "a companion or aside file was left behind")
+        for path in self.storages.iterdir():
+            raw = path.read_bytes()
+            self.assertNotIn(marker, raw, path.name)
+            self.assertFalse(raw.startswith(b"SQLite format 3"), path.name)
+        # A second run opens both stores with the key, so the migration kept them readable.
+        wa.encrypt_gowa_stores(self.binary, self.home, TEST_DB_KEY)
+
+    def test_gowa_reads_its_secrets_from_stdin_and_leaves_none_in_its_environment(self):
+        if sys.platform != "linux":
+            self.skipTest("/proc/<pid>/environ")
+        import urllib.error
+        import urllib.request
+
+        data = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, data, True)
+        self.addCleanup(wa._gowa_run.clear)
+        with (
+            mock.patch.dict(os.environ, {"SHUTTLE_DATA_DIR": data, "LEAK_CANARY_TOKEN": "canary-xyz"}),
+            mock.patch.object(wa, "find_gowa_binary", lambda: self.binary),
+        ):
+            url, auth, proc = wa.load_or_start_gowa(None, TEST_DB_KEY)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        environ = Path(f"/proc/{proc.pid}/environ").read_bytes().decode(errors="replace")
+        self.assertNotIn(TEST_DB_KEY, environ)
+        self.assertNotIn(auth[1], environ)
+        self.assertNotIn("APP_BASIC_AUTH", environ)
+        self.assertNotIn("SHUTTLE_GOWA_DB_KEY", environ)
+        self.assertNotIn("LEAK_CANARY_TOKEN", environ)
+        cmdline = Path(f"/proc/{proc.pid}/cmdline").read_bytes().decode(errors="replace")
+        self.assertNotIn(auth[1], cmdline)
+        self.assertNotIn(TEST_DB_KEY, cmdline)
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            urllib.request.urlopen(url + "/devices", timeout=10)
+        self.assertEqual(denied.exception.code, 401)
+        request = urllib.request.Request(url + "/devices")
+        request.add_header("Authorization", "Basic " + base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode())
+        self.assertEqual(urllib.request.urlopen(request, timeout=10).status, 200)
+        db = Path(data) / "gowa" / "storages" / "whatsapp.db"
+        self.assertFalse(db.read_bytes().startswith(b"SQLite format 3"))
+
+
+    def test_another_key_is_refused_and_changes_nothing(self):
+        self._seed("whatsapp.db")
+        wa.encrypt_gowa_stores(self.binary, self.home, TEST_DB_KEY)
+        before = (self.storages / "whatsapp.db").read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "kept unchanged"):
+            wa.encrypt_gowa_stores(self.binary, self.home, "ab" * 32)
+        self.assertEqual((self.storages / "whatsapp.db").read_bytes(), before)
+
+
+class GowaPidIdentityTests(unittest.TestCase):
+    """runtime.json names a pid; only our own GOWA binary, started when recorded, is ever stopped."""
+
+    def setUp(self):
+        self.sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        self.addCleanup(self.sleeper.wait)
+        self.addCleanup(self.sleeper.kill)
+        if wa._process_exe(self.sleeper.pid) is None:
+            self.skipTest("this platform cannot tell what a pid runs")
+        self.me = Path(sys.executable)
+
+    def test_a_pid_running_another_program_is_not_ours_and_is_left_alone(self):
+        self.assertFalse(wa.gowa_pid_is_ours(self.sleeper.pid, Path("/bin/false")))
+        self.assertFalse(wa.terminate_gowa_pid(self.sleeper.pid, Path("/bin/false")))
+        self.assertIsNone(self.sleeper.poll())
+
+    def test_no_binary_means_nothing_can_be_verified_so_nothing_is_stopped(self):
+        self.assertFalse(wa.terminate_gowa_pid(self.sleeper.pid, None))
+        self.assertFalse(wa.gowa_pid_is_ours(os.getpid(), self.me))
+        self.assertIsNone(self.sleeper.poll())
+
+    def test_the_recorded_start_must_match_the_process(self):
+        token = wa.process_start_token(self.sleeper.pid)
+        if not token:
+            self.skipTest("no start time on this platform")
+        self.assertTrue(wa.gowa_pid_is_ours(self.sleeper.pid, self.me, token))
+        self.assertFalse(wa.gowa_pid_is_ours(self.sleeper.pid, self.me, "recorded-for-another-process"))
+        self.assertFalse(wa.terminate_gowa_pid(self.sleeper.pid, self.me, "recorded-for-another-process"))
+        self.assertIsNone(self.sleeper.poll())
+
+    def test_a_verified_process_is_stopped(self):
+        token = wa.process_start_token(self.sleeper.pid)
+        self.assertTrue(wa.terminate_gowa_pid(self.sleeper.pid, self.me, token))
+        self.sleeper.wait(timeout=10)
+
+    def test_a_forged_runtime_record_does_not_make_the_connector_kill_an_unrelated_process(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d) / "runtime.json"
+            state.write_text(json.dumps({"url": "http://127.0.0.1:1", "pid": self.sleeper.pid, "port": 1}))
+            with mock.patch.object(wa, "find_gowa_binary", lambda: Path("/bin/false")):
+                self.assertIsNone(wa._try_reuse_gowa(state))
+            self.assertFalse(state.exists())
+        self.assertIsNone(self.sleeper.poll())
+
+    def test_stopping_the_singleton_checks_the_pid_too(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d) / "gowa"
+            (home / "storages").mkdir(parents=True)
+            (home / "runtime.json").write_text(json.dumps({"url": "x", "pid": self.sleeper.pid, "port": 1}))
+            with (
+                mock.patch.dict(os.environ, {"SHUTTLE_DATA_DIR": d}),
+                mock.patch.object(wa, "find_gowa_binary", lambda: Path("/bin/false")),
+            ):
+                wa.stop_gowa_singleton()
+        self.assertIsNone(self.sleeper.poll())
+
+
+class ProcessMemoryHardeningTests(unittest.TestCase):
+    """A process running as this user cannot read the connector's memory on Linux."""
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux-only hardening")
+    def test_memory_is_unreadable_after_hardening(self):
+        pid = os.getpid()
+        probe = (
+            "import sys\n"
+            f"try:\n    open('/proc/{pid}/mem', 'rb', buffering=0).close()\n"
+            "except OSError:\n    sys.exit(1)\n"
+        )
+
+        def readable() -> bool:
+            return subprocess.run([sys.executable, "-c", probe], capture_output=True).returncode == 0
+
+        if not readable():
+            self.skipTest("another process cannot read this process's memory anyway")
+        wa.harden_process_memory()
+        try:
+            self.assertFalse(readable(), "a same-user process could still read the connector memory")
+        finally:
+            ctypes.CDLL(None, use_errno=True).prctl(4, 1, 0, 0, 0)
+        self.assertTrue(readable())
 
 
 class ViewOnceTests(unittest.TestCase):
@@ -967,28 +1638,61 @@ class ViewOnceTests(unittest.TestCase):
 
 class ChatSettingsTests(unittest.TestCase):
     def test_filtered_to_own_jid(self):
-        with tempfile.TemporaryDirectory() as d:
-            db = Path(d) / "whatsapp.db"
-            con = sqlite3.connect(db)
-            con.execute(
-                "CREATE TABLE whatsmeow_chat_settings (our_jid TEXT, chat_jid TEXT, muted_until INTEGER, pinned INTEGER, archived INTEGER)"
-            )
-            con.executemany(
-                "INSERT INTO whatsmeow_chat_settings VALUES (?,?,?,?,?)",
-                [
-                    ("628100000001:7@s.whatsapp.net", PHONE, 0, 1, 0),
-                    (SELF_B, "628222@s.whatsapp.net", 0, 1, 1),
-                ],
-            )
-            con.commit()
-            con.close()
-            a = wa.load_chat_settings({}, SELF_A, db)
-            self.assertEqual(a[PHONE], {"pinned": True, "archived": False})
-            self.assertNotIn("628222@s.whatsapp.net", a)
-            b = wa.load_chat_settings({}, SELF_B, db)
-            self.assertIn("628222@s.whatsapp.net", b)
-            self.assertNotIn(PHONE, b)
-            self.assertEqual(wa.load_chat_settings({}, None, db), {})
+        gowa = FakeGowa()
+        gowa.store = {
+            "chat_settings": [
+                {
+                    "our_jid": "628100000001:7@s.whatsapp.net",
+                    "chat_jid": PHONE,
+                    "pinned": True,
+                    "archived": False,
+                },
+                {"our_jid": SELF_B, "chat_jid": "628222@s.whatsapp.net", "pinned": True, "archived": True},
+            ]
+        }
+        a = wa.load_chat_settings({}, SELF_A, gowa)
+        self.assertEqual(a[PHONE], {"pinned": True, "archived": False})
+        self.assertNotIn("628222@s.whatsapp.net", a)
+        b = wa.load_chat_settings({}, SELF_B, gowa)
+        self.assertIn("628222@s.whatsapp.net", b)
+        self.assertNotIn(PHONE, b)
+        self.assertEqual(wa.load_chat_settings({}, None, gowa), {})
+        self.assertEqual(wa.load_chat_settings({}, SELF_A, None), {})
+
+    def test_stock_gowa_has_no_store_route_and_no_settings(self):
+        self.assertEqual(wa.load_chat_settings({}, SELF_A, FakeGowa()), {})
+
+
+class StoreViewTests(unittest.TestCase):
+    """whatsmeow's store is read through GOWA, never by opening whatsapp.db here."""
+
+    def test_lid_map_comes_from_the_store_view(self):
+        gowa = FakeGowa()
+        gowa.store = {
+            "lid_map": [
+                {"lid": LID, "pn": PHONE},
+                {"lid": "171339147124812", "pn": "628777777777"},
+            ]
+        }
+        lid_map = wa.load_lid_map(gowa)
+        self.assertEqual(lid_map[LID], PHONE)
+        self.assertEqual(lid_map["999000111"], PHONE)
+        self.assertEqual(lid_map["171339147124812@lid"], "628777777777@s.whatsapp.net")
+        self.assertEqual(lid_map["171339147124812"], "628777777777@s.whatsapp.net")
+
+    def test_no_store_view_means_no_lid_map(self):
+        self.assertEqual(wa.load_lid_map(FakeGowa()), {})
+        self.assertEqual(wa.load_lid_map(None), {})
+
+    def test_first_device_jid_comes_from_the_store_route(self):
+        gowa = FakeGowa()
+        gowa.first_device = SELF_A
+        with mock.patch.object(wa, "gowa_store_client", return_value=gowa):
+            self.assertEqual(wa.first_stored_device_jid(), SELF_A)
+        with mock.patch.object(wa, "gowa_store_client", return_value=FakeGowa()):
+            self.assertEqual(wa.first_stored_device_jid(), "")
+        with mock.patch.object(wa, "gowa_store_client", return_value=None):
+            self.assertEqual(wa.first_stored_device_jid(), "")
 
 
 class StartChatTests(unittest.TestCase):
@@ -1039,30 +1743,51 @@ class StartChatTests(unittest.TestCase):
         self.assertEqual(bad["error"], "invalid number")
 
     def test_saved_contacts_are_this_accounts_address_book_only(self):
-        with tempfile.TemporaryDirectory() as d:
-            db = Path(d) / "whatsapp.db"
-            con = sqlite3.connect(db)
-            con.execute(
-                "CREATE TABLE whatsmeow_contacts (our_jid TEXT, their_jid TEXT, first_name TEXT, full_name TEXT, push_name TEXT)"
-            )
-            con.executemany(
-                "INSERT INTO whatsmeow_contacts VALUES (?,?,?,?,?)",
-                [
-                    ("628100000001:7@s.whatsapp.net", PHONE, "Ann", "Ann Lee", "annie"),
-                    ("628100000001:7@s.whatsapp.net", "628222@s.whatsapp.net", "", "", "Group Only"),
-                    ("628100000001:7@s.whatsapp.net", "628333@s.whatsapp.net", None, None, None),
-                    (SELF_B, "628444@s.whatsapp.net", "Other", "Other Account", ""),
-                ],
-            )
-            con.commit()
-            con.close()
-            saved = wa.load_saved_contact_jids(SELF_A, db)
-            self.assertIn(PHONE, saved)
-            self.assertNotIn("628222@s.whatsapp.net", saved)
-            self.assertNotIn("628333@s.whatsapp.net", saved)
-            self.assertNotIn("628444@s.whatsapp.net", saved)
-            self.assertIsNone(wa.load_saved_contact_jids(None, db))
-            self.assertIsNone(wa.load_saved_contact_jids(SELF_A, Path(d) / "missing.db"))
+        gowa = FakeGowa()
+        gowa.store = {
+            "contacts": [
+                {
+                    "our_jid": "628100000001:7@s.whatsapp.net",
+                    "jid": PHONE,
+                    "first_name": "Ann",
+                    "full_name": "Ann Lee",
+                    "push_name": "annie",
+                    "business_name": "",
+                },
+                {
+                    "our_jid": "628100000001:7@s.whatsapp.net",
+                    "jid": "628222@s.whatsapp.net",
+                    "first_name": "",
+                    "full_name": "",
+                    "push_name": "Group Only",
+                    "business_name": "",
+                },
+                {
+                    "our_jid": "628100000001:7@s.whatsapp.net",
+                    "jid": "628333@s.whatsapp.net",
+                    "first_name": "",
+                    "full_name": "",
+                    "push_name": "",
+                    "business_name": "",
+                },
+                {
+                    "our_jid": SELF_B,
+                    "jid": "628444@s.whatsapp.net",
+                    "first_name": "Other",
+                    "full_name": "Other Account",
+                    "push_name": "",
+                    "business_name": "",
+                },
+            ]
+        }
+        saved = wa.load_saved_contact_jids(SELF_A, gowa)
+        self.assertIn(PHONE, saved)
+        self.assertNotIn("628222@s.whatsapp.net", saved)
+        self.assertNotIn("628333@s.whatsapp.net", saved)
+        self.assertNotIn("628444@s.whatsapp.net", saved)
+        self.assertIsNone(wa.load_saved_contact_jids(None, gowa))
+        self.assertIsNone(wa.load_saved_contact_jids(SELF_A, None))
+        self.assertIsNone(wa.load_saved_contact_jids(SELF_A, FakeGowa()))
 
     def test_contacts_synced_carries_the_saved_fact(self):
         contacts = {PHONE: "Ann", "628222@s.whatsapp.net": "Group Only"}
@@ -1172,6 +1897,82 @@ class FilesTests(unittest.TestCase):
                 self.assertEqual(wa.safe_dir_name("a.b-c_d é"), "a_b-c_d__")
 
 
+class AvatarLookupTests(unittest.TestCase):
+    """WhatsApp refuses picture lookups in bulk, so a start must not repeat known answers."""
+
+    A, B, C = ("15550000001@s.whatsapp.net", "15550000002@s.whatsapp.net", "15550000003@s.whatsapp.net")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = mock.patch.dict(os.environ, {"SHUTTLE_FILES_ROOT": tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def run_lookups(self, jids, answers, interval=0.0, cooldown=0.0):
+        """Queue `jids` on a fresh session; returns the chats WhatsApp was asked about, and events."""
+        asked = []
+
+        class Gowa(FakeGowa):
+            def get(self, path, query=None, **kw):
+                if path != "/user/avatar":
+                    return super().get(path, query, **kw)
+                asked.append(query["phone"])
+                reply = answers[query["phone"]]
+                reply = reply.pop(0) if isinstance(reply, list) else reply
+                return 500, {"message": reply}
+
+        s = make_session(client=Gowa(), AVATAR_INTERVAL_SECONDS=interval, AVATAR_COOLDOWN_SECONDS=cooldown)
+        with Capture() as cap:
+            s._prefetch_avatars(jids)
+            thread = s._avatar_thread
+            if thread:
+                thread.join(10)
+                self.assertFalse(thread.is_alive())
+        return asked, cap.events("avatar.updated")
+
+    def test_no_picture_is_remembered_across_restarts_and_asked_again_later(self):
+        answers = {
+            self.A: "that user or group does not have a profile picture",
+            self.B: "the user has hidden their profile picture from you",
+            self.C: "Error timeout get avatar!",
+        }
+        self.assertEqual(self.run_lookups([self.A, self.B, self.C], answers)[0], [self.A, self.B, self.C])
+        # Only the lookup that failed without an answer is repeated by the next start.
+        self.assertEqual(self.run_lookups([self.A, self.B, self.C], answers)[0], [self.C])
+        old = time.time() - wa.AVATAR_MISS_SECONDS - 60
+        os.utime(wa.avatar_cache_file("acc-a", self.A), (old, old))
+        self.assertEqual(self.run_lookups([self.A, self.B], answers)[0], [self.A])
+
+    def test_a_rate_limit_pauses_and_then_retries_the_same_chat(self):
+        limited = "failed to send usync query: info query returned status 429: rate-overlimit"
+        none = "that user or group does not have a profile picture"
+        started = time.monotonic()
+        asked, _ = self.run_lookups([self.A, self.B], {self.A: [limited, none], self.B: none}, cooldown=0.3)
+        self.assertEqual(asked, [self.A, self.A, self.B])
+        self.assertGreaterEqual(time.monotonic() - started, 0.3)
+
+    def test_a_chat_on_screen_goes_ahead_of_the_background_ones(self):
+        s = make_session()
+        s._avatar_thread = threading.current_thread()  # Alive, so nothing starts draining yet.
+        s._prefetch_avatars([self.A, self.B])
+        s.request_avatar(self.C)
+        self.assertEqual(list(s._avatar_queue), [self.C, self.A, self.B])
+
+    def test_lookups_are_spaced_and_stored_pictures_need_none(self):
+        wa.avatar_cache_file("acc-a", self.C).write_bytes(b"jpg")
+        none = "that user or group does not have a profile picture"
+        started = time.monotonic()
+        asked, events = self.run_lookups(
+            [self.A, self.B, "status@broadcast", self.C], {self.A: none, self.B: none}, interval=0.2
+        )
+        self.assertEqual(asked, [self.A, self.B])
+        self.assertGreaterEqual(time.monotonic() - started, 0.4)
+        # The stored picture shows first, before any lookup.
+        self.assertEqual(events[0]["payload"]["remote_id"], self.C)
+        self.assertTrue(events[0]["payload"]["avatar_data"])
+
+
 class NamesAndIdentityTests(unittest.TestCase):
     def test_valid_names_and_titles(self):
         own = {"My Shop"}
@@ -1268,7 +2069,7 @@ class NamesAndIdentityTests(unittest.TestCase):
     def test_lid_map_reload_is_rate_limited(self):
         s = make_session()
         calls = []
-        with mock.patch.object(wa, "load_lid_map", side_effect=lambda: calls.append(1) or {}):
+        with mock.patch.object(wa, "load_lid_map", side_effect=lambda *_: calls.append(1) or {}):
             s._chat_ref("1@lid")
             s._chat_ref("2@lid")
             s._chat_ref("3@lid")
@@ -1416,81 +2217,184 @@ class WebhookTests(unittest.TestCase):
         )
         self.assertEqual(reads[0]["account_id"], "acc-a")
 
+    def test_contact_receipts_become_message_status(self):
+        def ack(rtype, ids=("M1",)):
+            return {
+                "event": "message.ack",
+                "timestamp": T2,
+                "device_id": SELF_A,
+                "session_id": "acc-a",
+                "payload": {"chat_id": PHONE, "chat_lid": LID, "from": PHONE, "receipt_type": rtype, "ids": list(ids)},
+            }
+
+        with Capture() as cap:
+            self.a._handle_ws(ack("delivered"))
+            self.a._handle_ws(ack("read", ("M1", "M2")))
+            self.a._handle_ws(ack("read", ()))
+        sts = cap.events("message.status")
+        self.assertEqual([s["payload"]["status"] for s in sts], ["delivered", "read"])
+        self.assertEqual(sts[1]["payload"]["message_ids"], ["M1", "M2"])
+        self.assertEqual(sts[0]["payload"]["remote_id"], PHONE)
+        self.assertEqual(cap.events("chat.read"), [])
+
 
 class CallTests(unittest.TestCase):
-    """GOWA's `call.offer` rings in the UI, and a reject reaches GOWA with the caller it needs."""
+    """Native WhatsApp calls: GOWA /shuttle/call/* control and call.state events."""
 
-    def offer(self, account="acc-a", device=SELF_A, call_id="CALL1", frm=PHONE, **extra):
-        payload = {
-            "event": "call.offer",
-            "timestamp": T1,
-            "device_id": device,
-            "payload": {"call_id": call_id, "from": frm, "sender_display_name": "Bob", **extra},
+    @staticmethod
+    def state(call_id="WA1", phase="ringing", account="acc-a", **extra):
+        result = {
+            "device_id": account,
+            "jid": SELF_A,
+            "call_id": call_id,
+            "direction": "inbound" if phase == "ringing" else "outbound",
+            "mode": "audio",
+            "peer": PHONE,
+            "peer_name": "Bob",
+            "phase": phase,
+            "token": "tok-1",
         }
-        return payload
+        result.update(extra)
+        return {"code": "call.state", "message": "call", "result": result}
 
-    def test_an_offer_rings_with_the_caller_and_the_account(self):
+    def test_the_connector_advertises_native_audio_and_video_calls(self):
+        self.assertIn("calls:audio", wa.CAPABILITIES)
+        self.assertIn("calls:video", wa.CAPABILITIES)
+        with Capture() as cap:
+            d = wa.Dispatcher()
+            self.assertTrue(d.dispatch({"type": "handshake"}))
+        handshake = [m for m in cap.out if m.get("type") == "handshake_ok"]
+        self.assertEqual(handshake[0]["capabilities"], wa.CAPABILITIES)
+
+    def test_an_inbound_call_state_event_rings_with_the_caller_and_mode(self):
         s = make_session("acc-a", SELF_A)
         with Capture() as cap:
-            s._handle_ws(self.offer())
+            s._handle_ws(self.state(phase="ringing", mode="video"))
         rings = cap.events("call.ringing")
         self.assertEqual(len(rings), 1)
         self.assertEqual(rings[0]["account_id"], "acc-a")
         payload = rings[0]["payload"]
-        self.assertEqual(payload["call_id"], "CALL1")
-        self.assertEqual(payload["direction"], "inbound")
-        self.assertEqual(payload["status"], "ringing")
+        self.assertEqual(payload["call_id"], "WA1")
+        self.assertEqual(payload["conversation_id"], PHONE)
         self.assertEqual(payload["remote_id"], PHONE)
         self.assertEqual(payload["remote_name"], "Bob")
-        # A call.offer says nothing about audio or video, so the window must not press a button.
-        self.assertEqual(payload["mode"], "none")
-        self.assertEqual(s._incoming_calls, {"CALL1": PHONE})
+        self.assertEqual(payload["direction"], "inbound")
+        self.assertEqual(payload["mode"], "video")
+        self.assertEqual(payload["status"], "ringing")
+        self.assertIn("/shuttle/call/media?call_id=WA1&token=tok-1", payload["media_url"])
+        self.assertTrue(payload["media_url"].startswith("ws://127.0.0.1:1/"))
 
-    def test_an_offer_without_a_call_id_or_caller_is_dropped(self):
+    def test_an_audio_call_ring_carries_media_for_browser_audio(self):
         s = make_session("acc-a", SELF_A)
         with Capture() as cap:
-            s._handle_ws(self.offer(call_id=""))
-            s._handle_ws(self.offer(frm=""))
+            s._handle_ws(self.state(phase="ringing", mode="audio"))
+        payload = cap.events("call.ringing")[0]["payload"]
+        self.assertEqual(payload["mode"], "audio")
+        # Audio and video share the token websocket: the browser captures the mic
+        # with echoCancellation and plays the peer's PCM there.
+        self.assertIn("/shuttle/call/media?call_id=WA1&token=tok-1", payload["media_url"])
+
+    def test_a_call_state_for_another_account_or_device_does_not_ring(self):
+        s = make_session("acc-a", SELF_A)
+        with Capture() as cap:
+            s._handle_ws(self.state(account="acc-b"))
+            s._handle_ws({"code": "call.state", "result": {
+                "device_id": "acc-a", "call_id": "WA9", "phase": "ringing",
+                "direction": "inbound", "mode": "audio", "peer": PHONE,
+            }})
+        # The second event names this device id, so it does ring; the first one must not.
+        self.assertEqual([r["payload"]["call_id"] for r in cap.events("call.ringing")], ["WA9"])
+
+    def test_a_call_state_without_call_id_or_phase_is_ignored(self):
+        s = make_session("acc-a", SELF_A)
+        with Capture() as cap:
+            s._handle_ws({"code": "call.state", "result": {"device_id": "acc-a", "phase": "ringing"}})
+            s._handle_ws({"code": "call.state", "result": {"device_id": "acc-a", "call_id": "WA1"}})
         self.assertEqual(cap.events("call.ringing"), [])
-        self.assertEqual(s._incoming_calls, {})
+        self.assertEqual(s._calls, {})
 
-    def test_an_offer_gowa_already_rejected_does_not_ring(self):
+    def test_the_legacy_call_offer_webhook_no_longer_rings(self):
         s = make_session("acc-a", SELF_A)
         with Capture() as cap:
-            s._handle_ws(self.offer(auto_rejected=True))
+            s._handle_ws({"event": "call.offer", "payload": {"call_id": "OLD1", "from": PHONE}})
         self.assertEqual(cap.events("call.ringing"), [])
-        self.assertEqual(s._incoming_calls, {})
+        self.assertEqual(s._calls, {})
 
-    def test_a_group_offer_names_the_group_so_nothing_is_dialled(self):
-        s = make_session("acc-a", SELF_A)
-        with Capture() as cap:
-            s._handle_ws(self.offer(group_jid="120363000000000000@g.us"))
-        rings = cap.events("call.ringing")
-        self.assertEqual(rings[0]["payload"]["remote_id"], "120363000000000000@g.us")
-        self.assertEqual(s._incoming_calls, {"CALL1": PHONE})
-
-    def test_rejecting_posts_the_caller_and_the_call_id_to_gowa(self):
+    def test_accepting_posts_the_call_id_and_connected_carries_the_video_url(self):
         s = make_session("acc-a", SELF_A)
         g = s.client
         with Capture() as cap:
-            s._handle_ws(self.offer())
-            s.reject_call("CALL1")
-        self.assertIn(
-            ("/call/reject", {"caller_jid": PHONE, "call_id": "CALL1"}),
-            g.posts,
-        )
-        ended = cap.events("call.ended")
-        self.assertEqual(len(ended), 1)
-        self.assertEqual(ended[0]["account_id"], "acc-a")
-        self.assertEqual(ended[0]["payload"]["call_id"], "CALL1")
-        self.assertEqual(ended[0]["payload"]["status"], "rejected")
-        self.assertEqual(s._incoming_calls, {})
+            s._handle_ws(self.state(phase="ringing", mode="video"))
+            s.accept_call("WA1")
+            self.assertEqual(g.posts, [("/shuttle/call/accept", {"call_id": "WA1"})])
+            s._handle_ws(self.state(phase="connected", mode="video", direction="inbound"))
+        connected = cap.events("call.connected")
+        self.assertEqual(len(connected), 1)
+        payload = connected[0]["payload"]
+        self.assertEqual(payload["status"], "connected")
+        self.assertEqual(payload["direction"], "inbound")
+        self.assertEqual(payload["mode"], "video")
+        self.assertEqual(payload["remote_name"], "Bob")
+        self.assertIn("/shuttle/call/media?call_id=WA1&token=tok-1", payload["media_url"])
 
-    def test_rejecting_a_call_that_is_no_longer_ringing_says_so(self):
+    def test_accepting_an_already_connected_call_is_not_sent_twice(self):
         s = make_session("acc-a", SELF_A)
         with Capture() as cap:
+            s._handle_ws(self.state(phase="ringing", mode="audio"))
+            s.accept_call("WA1")
+            s._handle_ws(self.state(phase="connected", mode="audio", direction="inbound"))
+            # A second connected event for the same call is collapsed.
+            s._handle_ws(self.state(phase="connected", mode="audio", direction="inbound"))
+        self.assertEqual(len(cap.events("call.connected")), 1)
+
+    def test_answering_a_call_gowa_refuses_emits_a_call_error(self):
+        s = make_session("acc-a", SELF_A)
+        s.client.call_responses["/shuttle/call/accept"] = (409, {"message": "call is no longer ringing"})
+        with Capture() as cap:
+            s._handle_ws(self.state(phase="ringing"))
+            s.accept_call("WA1")
+        errors = cap.events("call.error")
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["payload"]["call_id"], "WA1")
+        self.assertEqual(errors[0]["payload"]["message"], "call is no longer ringing")
+        self.assertEqual(s._calls, {})
+
+    def test_accepting_a_call_that_is_not_ringing_reports_an_error(self):
+        s = make_session("acc-a", SELF_A)
+        with Capture() as cap:
+            s.accept_call("WA-GONE")
+        errors = cap.events("call.error")
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0]["payload"]["call_id"], "WA-GONE")
+
+    def test_rejecting_posts_the_call_id_and_ends_the_call_once(self):
+        s = make_session("acc-a", SELF_A)
+        g = s.client
+        with Capture() as cap:
+            s._handle_ws(self.state(phase="ringing"))
+            s.reject_call("WA1")
+            self.assertEqual(g.posts, [("/shuttle/call/reject", {"call_id": "WA1"})])
+            s._handle_ws(self.state(phase="ended", reason="rejected", direction="inbound"))
+        ended = cap.events("call.ended")
+        self.assertEqual(len(ended), 1)
+        self.assertEqual(ended[0]["payload"]["status"], "rejected")
+        self.assertEqual(s._calls, {})
+
+    def test_rejecting_when_gowa_refuses_still_drops_the_card(self):
+        s = make_session("acc-a", SELF_A)
+        s.client.call_responses["/shuttle/call/reject"] = (404, {"message": "call not found"})
+        with Capture() as cap:
+            s._handle_ws(self.state(phase="ringing"))
+            s.reject_call("WA1")
+        self.assertEqual([e["payload"]["call_id"] for e in cap.events("call.ended")], ["WA1"])
+        self.assertEqual(s._calls, {})
+
+    def test_rejecting_an_unknown_call_asks_gowa_and_reports_a_refusal(self):
+        s = make_session("acc-a", SELF_A)
+        s.client.call_responses["/shuttle/call/reject"] = (404, {"message": "call not found"})
+        with Capture() as cap:
             s.reject_call("GONE")
-        errors = [m for m in cap.out if m["type"] == "error"]
+        errors = [m for m in cap.out if m.get("type") == "error"]
         self.assertEqual(len(errors), 1)
         self.assertEqual(errors[0]["account_id"], "acc-a")
 
@@ -1498,71 +2402,433 @@ class CallTests(unittest.TestCase):
         s = make_session("acc-a", SELF_A)
         s.client = None
         with Capture() as cap:
-            s._handle_ws(self.offer())
-            s.reject_call("CALL1")
-        errors = [m for m in cap.out if m["type"] == "error"]
+            s.reject_call("WA1")
+        errors = [m for m in cap.out if m.get("type") == "error"]
         self.assertEqual(errors[0]["account_id"], "acc-a")
 
-    def test_the_call_requests_from_rust_no_longer_vanish(self):
+    def test_hanging_up_ends_the_call_once_even_if_gowas_ended_event_is_lost_or_late(self):
+        s = make_session("acc-a", SELF_A)
+        g = s.client
+        with Capture() as cap:
+            s._handle_ws(self.state(phase="ringing"))
+            s._handle_ws(self.state(phase="connected", direction="inbound"))
+            s.hangup_call("WA1")
+            self.assertEqual(g.posts, [("/shuttle/call/hangup", {"call_id": "WA1"})])
+            self.assertEqual(len(cap.events("call.ended")), 1)
+            s._handle_ws(self.state(phase="ended", reason="hangup", direction="inbound"))
+        ended = cap.events("call.ended")
+        self.assertEqual(len(ended), 1)
+        self.assertEqual(ended[0]["payload"]["status"], "ended")
+
+    def test_hangup_that_gowa_refuses_finishes_locally(self):
+        s = make_session("acc-a", SELF_A)
+        s.client.call_responses["/shuttle/call/hangup"] = (500, {"message": "boom"})
+        with Capture() as cap:
+            s._handle_ws(self.state(phase="ringing", direction="inbound"))
+            s._handle_ws(self.state(phase="connected", direction="inbound"))
+            s.hangup_call("WA1")
+        self.assertEqual(len(cap.events("call.ended")), 1)
+        self.assertEqual(s._calls, {})
+
+    def test_muting_posts_to_gowa_and_a_failure_is_reported(self):
+        s = make_session("acc-a", SELF_A)
+        g = s.client
+        with Capture() as cap:
+            s._handle_ws(self.state(phase="ringing", direction="inbound"))
+            s._handle_ws(self.state(phase="connected", direction="inbound"))
+            s.set_call_muted("WA1", True)
+            self.assertEqual(g.posts[-1], ("/shuttle/call/mute", {"call_id": "WA1", "muted": True}))
+            s.set_call_muted("WA1", False)
+            self.assertEqual(g.posts[-1], ("/shuttle/call/mute", {"call_id": "WA1", "muted": False}))
+            g.call_responses["/shuttle/call/mute"] = (410, {"message": "call has ended"})
+            s.set_call_muted("WA1", True)
+        errors = [m for m in cap.out if m.get("type") == "error"]
+        self.assertEqual(errors[0]["message"], "call has ended")
+
+    def test_the_dispatcher_routes_set_call_muted(self):
+        s = make_session("acc-a", SELF_A)
+        d = wa.Dispatcher()
+        d.sessions["acc-a"] = s
+        with Capture():
+            s._handle_ws(self.state(phase="ringing", direction="inbound"))
+            s._handle_ws(self.state(phase="connected", direction="inbound"))
+            d.handle({"type": "set_call_muted", "account_id": "acc-a", "call_id": "WA1", "muted": True}, "acc-a")
+        self.assertIn(("/shuttle/call/mute", {"call_id": "WA1", "muted": True}), s.client.posts)
+
+    def test_video_actions_post_to_gowa_and_mark_the_call_video(self):
+        s = make_session("acc-a", SELF_A)
+        with Capture():
+            s._handle_ws(self.state(phase="ringing", mode="audio"))
+            s._handle_ws(self.state(phase="connected", direction="inbound", mode="audio"))
+            s.set_call_video("WA1", "start")
+            self.assertIn(
+                ("/shuttle/call/video", {"call_id": "WA1", "action": "start"}),
+                s.client.posts,
+            )
+            self.assertEqual(s._calls["WA1"]["mode"], "video")
+            for action in ("accept", "reject", "cancel", "stop", "enable", "disable"):
+                s.set_call_video("WA1", action)
+                self.assertEqual(
+                    s.client.posts[-1],
+                    ("/shuttle/call/video", {"call_id": "WA1", "action": action}),
+                )
+
+    def test_a_video_action_refusal_is_reported_and_unknown_actions_never_post(self):
+        s = make_session("acc-a", SELF_A)
+        s.client.call_responses["/shuttle/call/video"] = (
+            409,
+            {"message": "no pending peer video upgrade"},
+        )
+        with Capture() as cap:
+            s._handle_ws(self.state(phase="connected", direction="inbound"))
+            s.set_call_video("WA1", "accept")
+            s.set_call_video("WA1", "dance")
+        errors = [m for m in cap.out if m.get("type") == "error"]
+        self.assertEqual(errors[0]["message"], "no pending peer video upgrade")
+        self.assertEqual(errors[1]["message"], "unknown call video action")
+        self.assertEqual([p for p, _ in s.client.posts], ["/shuttle/call/video"])
+
+    def test_screen_share_posts_active_and_reports_gowa_errors(self):
+        s = make_session("acc-a", SELF_A)
+        with Capture() as cap:
+            s._handle_ws(self.state(phase="connected", direction="inbound"))
+            s.set_call_screen_share("WA1", True)
+            self.assertEqual(
+                s.client.posts[-1],
+                ("/shuttle/call/screen-share", {"call_id": "WA1", "active": True}),
+            )
+            s.set_call_screen_share("WA1", False)
+            self.assertEqual(
+                s.client.posts[-1],
+                ("/shuttle/call/screen-share", {"call_id": "WA1", "active": False}),
+            )
+            s.client.call_responses["/shuttle/call/screen-share"] = (
+                410,
+                {"message": "that call has ended"},
+            )
+            s.set_call_screen_share("WA1", True)
+        errors = [m for m in cap.out if m.get("type") == "error"]
+        self.assertEqual(errors[-1]["message"], "that call has ended")
+
+    def test_the_dispatcher_routes_video_and_screen_share_requests(self):
+        s = make_session("acc-a", SELF_A)
+        d = wa.Dispatcher()
+        d.sessions["acc-a"] = s
+        with Capture():
+            s._handle_ws(self.state(phase="connected", direction="inbound"))
+            d.handle(
+                {
+                    "type": "set_call_video",
+                    "account_id": "acc-a",
+                    "call_id": "WA1",
+                    "action": "start",
+                },
+                "acc-a",
+            )
+            d.handle(
+                {
+                    "type": "set_call_screen_share",
+                    "account_id": "acc-a",
+                    "call_id": "WA1",
+                    "active": True,
+                },
+                "acc-a",
+            )
+        self.assertIn(("/shuttle/call/video", {"call_id": "WA1", "action": "start"}), s.client.posts)
+        self.assertIn(
+            ("/shuttle/call/screen-share", {"call_id": "WA1", "active": True}),
+            s.client.posts,
+        )
+
+    def test_starting_a_call_posts_the_target_video_flag_and_core_call_id(self):
+        s = make_session("acc-a", SELF_A)
+        g = s.client
+        with Capture() as cap:
+            s.start_call(PHONE, "video", "core-call-1")
+            self.assertIn(
+                ("/shuttle/call/start", {"target": PHONE, "video": True, "call_id": "core-call-1"}),
+                g.posts,
+            )
+            # GOWA reports the peer accepted and media came up under its own id.
+            s._handle_ws(self.state(
+                call_id="WA1", phase="connected", direction="outbound", mode="video",
+                client_call_id="core-call-1", peer=PHONE, peer_name="Bob",
+            ))
+        rings = cap.events("call.ringing")
+        self.assertEqual(len(rings), 1)
+        self.assertEqual(rings[0]["payload"]["direction"], "outbound")
+        self.assertIn("/shuttle/call/media?call_id=WA1&token=tok-1", rings[0]["payload"]["media_url"])
+        connected = cap.events("call.connected")
+        self.assertEqual(len(connected), 1)
+        payload = connected[0]["payload"]
+        self.assertEqual(payload["call_id"], "WA1")
+        self.assertEqual(payload["conversation_id"], PHONE)
+        self.assertEqual(payload["direction"], "outbound")
+        self.assertEqual(payload["mode"], "video")
+        self.assertEqual(payload["status"], "connected")
+        self.assertIn("/shuttle/call/media?call_id=WA1&token=tok-1", payload["media_url"])
+
+    def test_an_outbound_connected_event_that_arrives_before_the_start_reply_still_maps(self):
+        s = make_session("acc-a", SELF_A)
+
+        class RaceGowa(FakeGowa):
+            def post(self, path, **kw):
+                if path == "/shuttle/call/start":
+                    # The event is delivered on the websocket thread while this
+                    # REST request is still waiting for its response.
+                    s._handle_ws(CallTests.state(
+                        call_id="WA7", phase="connected", direction="outbound",
+                        mode="audio", client_call_id="core-7",
+                    ))
+                return super().post(path, **kw)
+
+        s.client = RaceGowa()
+        s.client.call_id = "WA7"
+        with Capture() as cap:
+            s.start_call(PHONE, "audio", "core-7")
+        connected = cap.events("call.connected")
+        self.assertEqual(len(connected), 1)
+        self.assertEqual(connected[0]["payload"]["call_id"], "WA7")
+        self.assertEqual(connected[0]["payload"]["conversation_id"], PHONE)
+        self.assertEqual(s._calls["WA7"]["client_call_id"], "core-7")
+
+    def test_hangup_before_the_start_reply_is_sent_when_the_start_reply_lands(self):
+        s = make_session("acc-a", SELF_A)
+
+        class SlowStartGowa(FakeGowa):
+            def post(self, path, **kw):
+                if path == "/shuttle/call/start":
+                    # The person hangs up while the start request is still waiting
+                    # for GOWA's reply; only the core call id is known so far.
+                    self.posts.append((path, kw.get("json_body")))
+                    s.hangup_call(str((kw.get("json_body") or {}).get("call_id") or ""))
+                    self.call_id = "WA9"
+                    return 200, {"results": {"call_id": "WA9", "token": "tok-9"}}
+                return super().post(path, **kw)
+
+        s.client = SlowStartGowa()
+        with Capture() as cap:
+            s.start_call(PHONE, "audio", "core-9")
+            self.assertIn(("/shuttle/call/hangup", {"call_id": "WA9"}), s.client.posts)
+            s._handle_ws(self.state(call_id="WA9", phase="ended", reason="hangup"))
+        self.assertEqual(len(cap.events("call.ended")), 1)
+        self.assertEqual(s._calls, {})
+
+    def test_a_hangup_that_overtakes_its_own_start_stops_the_call_from_being_placed(self):
+        s = make_session("acc-a", SELF_A)
+        with Capture() as cap:
+            s.hangup_call("core-1")
+            s.start_call(PHONE, "audio", "core-1")
+        self.assertEqual([e["payload"]["call_id"] for e in cap.events("call.ended")], ["core-1"])
+        self.assertNotIn("/shuttle/call/start", [p for p, _ in s.client.posts])
+
+    def test_placing_a_call_waits_longer_than_gowa_does(self):
+        s = make_session("acc-a", SELF_A)
+        seen = {}
+
+        class TimedGowa(FakeGowa):
+            def post(self, path, **kw):
+                seen[path] = kw.get("timeout")
+                return super().post(path, **kw)
+
+        s.client = TimedGowa()
+        with Capture():
+            s.start_call(PHONE, "audio", "core-1")
+        self.assertGreater(seen["/shuttle/call/start"], 27)
+
+    def test_a_gowa_without_call_routes_asks_for_a_restart(self):
+        s = make_session("acc-a", SELF_A)
+        s.client.call_responses["/shuttle/call/start"] = (404, {"message": "Cannot POST"})
+        with Capture() as cap:
+            s.start_call(PHONE, "audio", "core-1")
+        self.assertIn("Restart Shuttle", cap.events("call.error")[0]["payload"]["message"])
+
+    def test_a_reconnect_catches_up_on_calls_that_changed_meanwhile(self):
+        s = make_session("acc-a", SELF_A)
+
+        class ActiveGowa(FakeGowa):
+            active = []
+
+            def get(self, path, query=None, **kw):
+                if path == "/shuttle/call/active":
+                    return 200, {"results": {"calls": self.active}}
+                return super().get(path, query, **kw)
+
+        s.client = ActiveGowa()
+        with Capture() as cap:
+            s._handle_ws(self.state(call_id="WA1", phase="ringing"))
+            s._handle_ws(self.state(call_id="WA2", phase="ringing"))
+            s.client.active = [
+                self.state(call_id="WA2", phase="connected", direction="inbound")["result"],
+                self.state(call_id="WA3", phase="ringing")["result"],
+            ]
+            s._reconcile_calls()
+        self.assertEqual([e["payload"]["call_id"] for e in cap.events("call.ended")], ["WA1"])
+        self.assertEqual([e["payload"]["call_id"] for e in cap.events("call.connected")], ["WA2"])
+        self.assertEqual(
+            [e["payload"]["call_id"] for e in cap.events("call.ringing")], ["WA1", "WA2", "WA3"]
+        )
+
+    def test_a_reconnect_to_a_gowa_that_cannot_say_keeps_the_calls(self):
+        s = make_session("acc-a", SELF_A)
+        with Capture() as cap:
+            s._handle_ws(self.state(phase="ringing"))
+            s._reconcile_calls()
+        self.assertEqual(cap.events("call.ended"), [])
+
+    def test_hanging_up_does_not_wait_for_a_sync_or_a_call_being_placed(self):
+        release = threading.Event()
+        hung_up = threading.Event()
+
+        class SlowSession:
+            _connected = True
+
+            def start_sync(self, force=False):
+                release.wait(5)
+
+            def start_call(self, *a):
+                release.wait(5)
+
+            def hangup_call(self, call_id):
+                hung_up.set()
+
+            def shutdown(self):
+                pass
+
+        d = wa.Dispatcher()
+        d.sessions["acc-a"] = SlowSession()
+        with Capture():
+            d.dispatch({"type": "sync_history", "account_id": "acc-a"})
+            d.dispatch({"type": "start_call", "account_id": "acc-a", "call_id": "c"})
+            d.dispatch({"type": "hangup_call", "account_id": "acc-a", "call_id": "c"})
+            got = hung_up.wait(2)
+            release.set()
+            d.shutdown_all()
+        self.assertTrue(got)
+
+    def test_calls_without_a_session_still_end_for_the_panel(self):
+        d = wa.Dispatcher()
+        with Capture() as cap:
+            d.handle({"type": "start_call", "call_id": "c1", "conversation_id": PHONE}, "acc-a")
+            d.handle({"type": "hangup_call", "call_id": "c2"}, "acc-a")
+        self.assertEqual(cap.events("call.error")[0]["payload"]["call_id"], "c1")
+        self.assertEqual(cap.events("call.ended")[0]["payload"]["call_id"], "c2")
+
+    def test_start_failure_emits_a_call_error_for_the_conversation(self):
+        s = make_session("acc-a", SELF_A)
+        s.client.call_responses["/shuttle/call/start"] = (400, {"message": "peer has no devices"})
+        with Capture() as cap:
+            s.start_call(PHONE, "audio", "core-1")
+        errors = cap.events("call.error")
+        self.assertEqual(len(errors), 1)
+        payload = errors[0]["payload"]
+        self.assertEqual(payload["conversation_id"], PHONE)
+        self.assertEqual(payload["direction"], "outbound")
+        self.assertEqual(payload["mode"], "audio")
+        self.assertEqual(payload["message"], "peer has no devices")
+        self.assertEqual(s._calls_by_core, {})
+
+    def test_start_when_disconnected_emits_a_call_error(self):
+        s = make_session("acc-a", SELF_A)
+        s.client = None
+        with Capture() as cap:
+            s.start_call(PHONE, "audio", "core-1")
+        errors = cap.events("call.error")
+        self.assertEqual(errors[0]["payload"]["conversation_id"], PHONE)
+        self.assertEqual(errors[0]["payload"]["message"], "WhatsApp is not connected")
+
+    def test_ending_reasons_map_to_missed_rejected_and_errors(self):
+        cases = [
+            ("rejected", "ended", "call.ended", "rejected"),
+            ("timeout", "ringing", "call.ended", "missed"),
+            ("missed", "ringing", "call.ended", "missed"),
+            ("media_lost", "connected", "call.error", "error"),
+            ("server:500", "connected", "call.error", "error"),
+            ("answer_failed", "connected", "call.error", "error"),
+        ]
+        for reason, start_phase, event, status in cases:
+            with self.subTest(reason=reason):
+                s = make_session("acc-a", SELF_A)
+                with Capture() as cap:
+                    if start_phase == "ringing":
+                        s._handle_ws(self.state(phase="ringing", direction="inbound"))
+                    elif start_phase == "connected":
+                        s._handle_ws(self.state(phase="ringing", direction="inbound"))
+                        s._handle_ws(self.state(phase="connected", direction="inbound"))
+                    else:
+                        s.start_call(PHONE, "audio", "core-x")
+                    s._handle_ws(self.state(phase="ended", reason=reason, direction="inbound"))
+                emitted = cap.events(event)
+                self.assertEqual(len(emitted), 1)
+                self.assertEqual(emitted[0]["payload"]["status"], status)
+                if status == "error":
+                    self.assertTrue(emitted[0]["payload"].get("message"))
+
+    def test_an_ended_event_for_an_unknown_call_is_ignored(self):
+        s = make_session("acc-a", SELF_A)
+        with Capture() as cap:
+            s._handle_ws(self.state(call_id="GONE", phase="ended", reason="hangup"))
+        self.assertEqual(cap.events("call.ended"), [])
+        self.assertEqual(cap.events("call.error"), [])
+
+    def test_the_call_requests_from_rust_never_vanish(self):
         s = make_session("acc-a", SELF_A)
         d = wa.Dispatcher()
         d.sessions["acc-a"] = s
         with Capture() as cap:
             for req in (
-                {"type": "start_call", "account_id": "acc-a", "conversation_id": PHONE, "mode": "audio"},
-                {"type": "accept_call", "account_id": "acc-a", "call_id": "CALL1"},
-                {"type": "hangup_call", "account_id": "acc-a", "call_id": "CALL1"},
+                {"type": "start_call", "account_id": "acc-a", "conversation_id": PHONE, "mode": "audio", "call_id": "core-1"},
+                {"type": "accept_call", "account_id": "acc-a", "call_id": "WA1"},
+                {"type": "hangup_call", "account_id": "acc-a", "call_id": "core-1"},
             ):
                 d.handle(req, "acc-a")
-        self.assertTrue(cap.out)
-        self.assertTrue(all(m.get("account_id") == "acc-a" for m in cap.out))
-        self.assertEqual(len(cap.events("call.error")), 2)
-        self.assertEqual(len(cap.events("call.ended")), 1)
-        self.assertEqual(cap.events("call.error")[0]["payload"]["conversation_id"], PHONE)
+        self.assertTrue(
+            all(m.get("account_id") == "acc-a" for m in cap.out if m.get("account_id"))
+        )
+        # start placed the call, accept and hangup both reached GOWA; hangup
+        # went out under the resolved GOWA id even though the core sent core-1.
+        self.assertEqual(
+            [p for p, _ in s.client.posts],
+            ["/shuttle/call/start", "/shuttle/call/accept", "/shuttle/call/hangup"],
+        )
+        self.assertEqual(
+            s.client.posts[1][1], {"call_id": "WA1"}
+        )
+        self.assertEqual(
+            s.client.posts[2][1], {"call_id": "WA1"}
+        )
 
-    def test_a_ring_no_event_ends_is_dropped_after_the_ring_timeout(self):
-        s = make_session("acc-a", SELF_A)
-        s.CALL_RING_SECONDS = 0.05
-        with Capture() as cap:
-            s._handle_ws(self.offer())
-            deadline = time.monotonic() + 5
-            while not cap.events("call.ended") and time.monotonic() < deadline:
-                time.sleep(0.02)
-        ended = cap.events("call.ended")
-        self.assertEqual(len(ended), 1)
-        self.assertEqual(ended[0]["account_id"], "acc-a")
-        self.assertEqual(ended[0]["payload"]["call_id"], "CALL1")
-        self.assertEqual(ended[0]["payload"]["status"], "missed")
-        self.assertEqual(s._incoming_calls, {})
-
-    def test_a_rejected_call_ends_once_and_its_timeout_never_fires(self):
-        s = make_session("acc-a", SELF_A)
-        s.CALL_RING_SECONDS = 0.3
-        with Capture() as cap:
-            s._handle_ws(self.offer())
-            s.reject_call("CALL1")
-            time.sleep(0.5)
-        ended = cap.events("call.ended")
-        self.assertEqual([m["payload"]["status"] for m in ended], ["rejected"])
-
-    def test_a_second_offer_for_the_same_call_rings_once(self):
+    def test_a_call_state_by_jid_matches_when_the_device_id_is_absent(self):
         s = make_session("acc-a", SELF_A)
         with Capture() as cap:
-            s._handle_ws(self.offer())
-            s._handle_ws(self.offer())
-        self.assertEqual(len(cap.events("call.ringing")), 1)
-        self.assertEqual(s._incoming_calls, {"CALL1": PHONE})
+            s._handle_ws({"code": "call.state", "result": {
+                "jid": SELF_A, "call_id": "WA5", "phase": "ringing",
+                "direction": "inbound", "mode": "audio", "peer": PHONE,
+            }})
+        rings = cap.events("call.ringing")
+        self.assertEqual(len(rings), 1)
+        self.assertEqual(rings[0]["payload"]["call_id"], "WA5")
 
-    def test_a_reject_gowa_refuses_still_drops_the_card(self):
+    def test_a_video_call_event_can_come_by_jid_only_and_still_has_media_url(self):
         s = make_session("acc-a", SELF_A)
-        s.client.post_code = 500
         with Capture() as cap:
-            s._handle_ws(self.offer())
-            s.reject_call("CALL1")
-        self.assertEqual(len(cap.events("call.ended")), 1)
-        errors = [m for m in cap.out if m["type"] == "error"]
-        self.assertEqual(len(errors), 1)
-        self.assertEqual(s._incoming_calls, {})
+            s._handle_ws({"code": "call.state", "result": {
+                "jid": SELF_A, "call_id": "WA6", "phase": "ringing", "mode": "video",
+                "direction": "inbound", "peer": LID, "peer_name": "Bob", "token": "tok-6",
+            }})
+        payload = cap.events("call.ringing")[0]["payload"]
+        self.assertEqual(payload["remote_id"], LID)
+        self.assertIn("call_id=WA6&token=tok-6", payload["media_url"])
+
+    def test_warning_from_gowa_is_carried_on_the_connected_event(self):
+        s = make_session("acc-a", SELF_A)
+        with Capture() as cap:
+            s._handle_ws(self.state(phase="ringing", direction="inbound"))
+            s._handle_ws(self.state(
+                phase="connected", direction="inbound", message="Microphone unavailable: no device"
+            ))
+        connected = cap.events("call.connected")[0]["payload"]
+        self.assertEqual(connected["message"], "Microphone unavailable: no device")
 
 
 class CatchUpTests(unittest.TestCase):
@@ -1795,7 +3061,7 @@ class ProtocolTests(unittest.TestCase):
             client = object()
             _connected = True
 
-            def emit_avatar(self, jid):
+            def request_avatar(self, jid):
                 wa.send({"type": "event", "event": "avatar.updated", "account_id": "fast", "payload": {}})
 
             def shutdown(self):
@@ -2994,3 +4260,284 @@ class PollTests(unittest.TestCase):
         poll = poll_payload("creation", "POLL2", "Lunch?", (("Pizza", ""), ("Sushi", "")))
         definition = wa.poll_definition(poll)
         self.assertEqual([o["id"] for o in definition["options"]], ["Pizza", "Sushi"])
+
+
+class SharedContactTests(unittest.TestCase):
+    VCARD = (
+        "BEGIN:VCARD\nVERSION:3.0\nN:;Ershad Dhawangare;;;\nFN:Ershad Dhawangare\n"
+        "TEL;type=CELL;waid=966502906638:+966 50 290 6638\nEND:VCARD"
+    )
+
+    def test_a_live_contact_keeps_its_number_and_vcard(self):
+        row = {"contact": {"displayName": "Ershad Dhawangare", "vcard": self.VCARD}}
+        text, extra = wa.message_body_and_media(row)
+        self.assertEqual(text, "Contact: Ershad Dhawangare (+966 50 290 6638)")
+        self.assertEqual(extra["contact"]["name"], "Ershad Dhawangare")
+        self.assertEqual(extra["contact"]["phones"], ["+966 50 290 6638"])
+        self.assertIn("BEGIN:VCARD", extra["contact"]["vcard"])
+
+    def test_several_contacts_are_all_reported(self):
+        row = {"contacts_array": [{"displayName": "A", "vcard": self.VCARD}, {"displayName": "B"}]}
+        text, extra = wa.message_body_and_media(row)
+        self.assertTrue(text.startswith("Contacts: A ("))
+        self.assertEqual([c["name"] for c in extra["contacts"]], ["A", "B"])
+
+    def test_a_history_dump_contact_is_read_from_the_proto(self):
+        wrap = {
+            "message": {
+                "key": {"ID": "C1", "fromMe": False},
+                "message": {"contactMessage": {"displayName": "Pat", "vcard": self.VCARD}},
+                "messageTimestamp": 1,
+            }
+        }
+        fields = wa.history_message_fields(wrap)
+        self.assertEqual(fields["text"], "Contact: Pat (+966 50 290 6638)")
+        self.assertEqual(fields["contacts"][0]["name"], "Pat")
+
+class RevokeTests(unittest.TestCase):
+    """Sign out everywhere: unlink on WhatsApp's side, then drop the device from the store."""
+
+    def run_revoke(self, session):
+        with Capture() as cap:
+            session.revoke_session()
+        # The wire shape helper lives in shuttle_ipc, so its send is collected too.
+        replies = [m for m in cap.out if m.get("type") == "session_revoked"]
+        self.assertEqual(len(replies), 1, cap.out)
+        return cap, replies[0]
+
+    def test_a_confirmed_unlink_reports_revoked_and_drops_the_device(self):
+        client = FakeGowa()
+        session = make_session(client=client)
+        cap, reply = self.run_revoke(session)
+        self.assertEqual(reply["status"], "revoked")
+        self.assertEqual(reply["account_id"], "acc-a")
+        self.assertEqual([p for p, _ in client.posts], ["/devices/acc-a/logout"])
+        self.assertIn(("DELETE", "/devices/acc-a", None), client.calls)
+
+    def test_a_refused_unlink_is_reported_honestly_and_the_device_still_goes(self):
+        client = FakeGowa()
+        client.post_code = 500
+        session = make_session(client=client)
+        _, reply = self.run_revoke(session)
+        self.assertEqual(reply["status"], "failed")
+        self.assertIn("did not confirm", reply["message"])
+        self.assertIn("removed", reply["message"])
+        self.assertIn(("DELETE", "/devices/acc-a", None), client.calls)
+
+    def test_an_unlink_that_worked_with_a_failed_store_drop_still_says_revoked(self):
+        client = FakeGowa()
+        client.delete_code = 500
+        session = make_session(client=client)
+        _, reply = self.run_revoke(session)
+        self.assertEqual(reply["status"], "revoked")
+        self.assertIn("local key files could not be removed", reply["message"])
+
+    def test_a_session_that_never_connected_cannot_claim_anything(self):
+        session = make_session()
+        session.client = None
+        _, reply = self.run_revoke(session)
+        self.assertEqual(reply["status"], "failed")
+        self.assertIn("not connected", reply["message"])
+
+    def _call_profile(self, present: bool):
+        profile = Path(os.environ["SHUTTLE_DATA_DIR"]) / "whatsapp-web" / "acc-a"
+        if present:
+            profile.mkdir(parents=True, exist_ok=True)
+            self.addCleanup(shutil.rmtree, profile.parent, True)
+        return profile
+
+    def test_a_clean_unlink_with_no_call_profile_says_so(self):
+        self._call_profile(False)
+        _, reply = self.run_revoke(make_session(client=FakeGowa()))
+        self.assertEqual((reply["status"], reply["call_device"]), ("revoked", "none"))
+        self.assertNotIn("Calls use", reply["message"])
+
+    def test_an_unlink_cannot_claim_a_clean_revoke_while_a_call_device_may_stay_linked(self):
+        self._call_profile(True)
+        _, reply = self.run_revoke(make_session(client=FakeGowa()))
+        self.assertEqual(reply["status"], "requested")
+        self.assertEqual(reply["call_device"], "may_remain_linked")
+        self.assertIn("separate WhatsApp Web session", reply["message"])
+        self.assertIn("Linked devices", reply["message"])
+
+    def test_a_failed_unlink_stays_failed_and_still_names_the_call_device(self):
+        self._call_profile(True)
+        client = FakeGowa()
+        client.post_code = 500
+        _, reply = self.run_revoke(make_session(client=client))
+        self.assertEqual((reply["status"], reply["call_device"]), ("failed", "may_remain_linked"))
+
+    def test_macos_cannot_look_inside_its_webkit_store_so_it_says_unknown(self):
+        with mock.patch.object(wa.sys, "platform", "darwin"):
+            _, reply = self.run_revoke(make_session(client=FakeGowa()))
+        self.assertEqual((reply["status"], reply["call_device"]), ("requested", "unknown"))
+        self.assertIn("could not check", reply["message"])
+
+
+class SessionAlertTests(unittest.TestCase):
+    """A reconnect storm gives one warning; an alert our own sign-out caused gives none."""
+
+    def test_a_stream_replaced_names_the_risk_and_one_debounce_covers_the_storm(self):
+        session = make_session()
+        with Capture() as cap:
+            for _ in range(5):
+                session._handle_ws({
+                    "code": "DEVICE_STREAM_REPLACED",
+                    "result": {"device_id": "acc-a"},
+                })
+        events = cap.events("account.session.alert")
+        self.assertEqual(len(events), 1, events)
+        payload = events[0]["payload"]
+        self.assertEqual(events[0]["account_id"], "acc-a")
+        self.assertEqual(payload["kind"], "whatsapp_stream_replaced")
+        self.assertIn("opened somewhere else", payload["message"])
+        self.assertIn("sign out everywhere", payload["message"])
+
+    def test_another_accounts_broadcast_is_ignored(self):
+        session = make_session()
+        with Capture() as cap:
+            session._handle_ws({
+                "code": "DEVICE_STREAM_REPLACED",
+                "result": {"device_id": "someone-else"},
+            })
+        self.assertEqual(cap.events("account.session.alert"), [])
+
+    def test_a_remote_logout_is_its_own_alert(self):
+        session = make_session()
+        with Capture() as cap:
+            session._handle_ws({
+                "event": "device.logged_out",
+                "payload": {"reason": "logged out"},
+            })
+        events = cap.events("account.session.alert")
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["payload"]["kind"], "whatsapp_logged_out")
+
+    def test_our_own_sign_out_does_not_warn_about_itself(self):
+        session = make_session()
+        session._suppress_alerts_until = time.time() + 60
+        with Capture() as cap:
+            session._handle_ws({
+                "code": "DEVICE_STREAM_REPLACED",
+                "result": {"device_id": "acc-a"},
+            })
+        self.assertEqual(cap.events("account.session.alert"), [])
+
+    def test_the_two_kinds_do_not_mask_each_other(self):
+        session = make_session()
+        with Capture() as cap:
+            session._handle_ws({"code": "DEVICE_STREAM_REPLACED", "result": {"device_id": "acc-a"}})
+            session._handle_ws({"event": "device.logged_out", "payload": {}})
+        kinds = [e["payload"]["kind"] for e in cap.events("account.session.alert")]
+        self.assertEqual(kinds, ["whatsapp_stream_replaced", "whatsapp_logged_out"])
+
+
+class SessionPollTests(unittest.TestCase):
+    """A connection dip is not a logout: only a cleared linked session warns."""
+
+    def test_a_transient_disconnect_keeps_the_account_connected(self):
+        s = make_session(_poll_logged_in=True, _connected=True)
+        with Capture() as cap, \
+                mock.patch.object(s, "device_status", return_value={"is_logged_in": False, "is_connected": False}), \
+                mock.patch.object(s, "device_has_session", return_value=True) as has_session, \
+                mock.patch.object(s, "_on_connected") as on_connected, \
+                mock.patch.object(s, "_refresh_qr_if_needed") as refresh_qr:
+            s._poll_step(0.0)
+            self.assertTrue(s._connected)
+            self.assertFalse(s._poll_logged_in)
+            has_session.assert_called_once()
+            self.assertEqual(cap.events("account.session.alert"), [])
+            self.assertEqual([m for m in cap.out if m.get("type") == "status"], [])
+            refresh_qr.assert_not_called()
+            # It reconnects: the account is marked logged in again without a warning.
+            s.device_status.return_value = {"is_logged_in": True, "is_connected": True}
+            s._poll_step(0.0)
+            self.assertTrue(s._connected)
+            self.assertTrue(s._poll_logged_in)
+            on_connected.assert_called_once()
+            self.assertEqual(cap.events("account.session.alert"), [])
+
+    def test_a_cleared_session_warns_once_and_waits_for_a_new_login(self):
+        s = make_session(_poll_logged_in=True, _connected=True)
+        with Capture() as cap, \
+                mock.patch.object(s, "device_status", return_value={"is_logged_in": False, "is_connected": False}), \
+                mock.patch.object(s, "device_has_session", return_value=False), \
+                mock.patch.object(s, "_refresh_qr_if_needed") as refresh_qr:
+            s._poll_step(0.0)
+            alerts = cap.events("account.session.alert")
+            self.assertEqual(len(alerts), 1, alerts)
+            self.assertEqual(alerts[0]["payload"]["kind"], "whatsapp_logged_out")
+            self.assertFalse(s._connected)
+            statuses = [m for m in cap.out if m.get("type") == "status"]
+            self.assertEqual(len(statuses), 1)
+            self.assertEqual(statuses[0]["status"], "awaiting_auth")
+            refresh_qr.assert_called_once()
+            s._poll_step(0.0)
+            self.assertEqual(len(cap.events("account.session.alert")), 1)
+            self.assertEqual(len([m for m in cap.out if m.get("type") == "status"]), 1)
+
+    def test_a_failed_status_or_unknown_device_lookup_does_not_warn(self):
+        s = make_session(_poll_logged_in=True, _connected=True)
+        with Capture() as cap, \
+                mock.patch.object(s, "device_status", return_value={}), \
+                mock.patch.object(s, "device_has_session") as has_session:
+            s._poll_step(0.0)
+            self.assertTrue(s._connected)
+            self.assertTrue(s._poll_logged_in)
+            has_session.assert_not_called()
+            self.assertEqual(cap.events("account.session.alert"), [])
+            # A false status with no answer from the device lookup is not proof of logout.
+            s.device_status.return_value = {"is_logged_in": False, "is_connected": False}
+            has_session.return_value = None
+            s._poll_step(0.0)
+            self.assertTrue(s._connected)
+            self.assertEqual(cap.events("account.session.alert"), [])
+
+    def test_device_has_session_reads_the_gowa_device_record(self):
+        g = FakeGowa()
+        s = make_session(client=g)
+        self.assertTrue(s.device_has_session())
+        g.device_jid = ""
+        self.assertFalse(s.device_has_session())
+        g.device_info_code = 404
+        self.assertFalse(s.device_has_session())
+        g.device_info_code = 500
+        self.assertIsNone(s.device_has_session())
+
+    def test_wait_does_not_call_login_while_a_saved_session_reconnects(self):
+        s = make_session()
+        s._connected = False
+        s.device_status = mock.Mock(return_value={"is_logged_in": False, "is_connected": False})
+        s.device_has_session = mock.Mock(return_value=True)
+        s.client = mock.Mock()
+        times = iter([0.0, 0.1, 0.2, 100.0])
+        with mock.patch.object(wa.time, "time", side_effect=lambda: next(times)), \
+                mock.patch.object(wa.time, "sleep"):
+            last = s._wait_until_logged_in(timeout=1.0)
+        self.assertFalse(s._status_logged_in(last))
+        s.client.get.assert_not_called()
+
+    def test_wait_returns_for_a_device_with_no_saved_session(self):
+        s = make_session()
+        s._connected = False
+        s.device_status = mock.Mock(return_value={"is_logged_in": False, "is_connected": False})
+        s.device_has_session = mock.Mock(return_value=False)
+        s.client = mock.Mock()
+        times = iter([0.0, 0.1, 0.2])
+        with mock.patch.object(wa.time, "time", side_effect=lambda: next(times)), \
+                mock.patch.object(wa.time, "sleep"):
+            last = s._wait_until_logged_in(timeout=30.0)
+        self.assertFalse(s._status_logged_in(last))
+        s.client.get.assert_not_called()
+
+    def test_a_saved_session_retry_is_not_reported_as_connected_or_qr(self):
+        g = FakeGowa()
+        g.login_response = (409, {"code": "SESSION_SAVED_ERROR",
+                                  "message": "your session have been saved, please wait to connect 2 second and refresh again"})
+        s = make_session(client=g, _connected=False)
+        with Capture() as cap, \
+                mock.patch.object(s, "device_status", return_value={"is_logged_in": False, "is_connected": False}):
+            s.start_qr_login()
+        self.assertFalse(s._connected)
+        self.assertEqual(cap.out, [])
+        self.assertEqual([p for _, p, _ in g.calls], ["/devices/acc-a/login"])

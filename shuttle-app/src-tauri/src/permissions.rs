@@ -1,12 +1,12 @@
 //! Webview permissions Shuttle answers for itself.
 //!
-//! The voice-note recorder calls `navigator.mediaDevices.getUserMedia`. Every webview engine
-//! treats that as a permission request and, left alone, denies it: WebKitGTK waits for the
-//! `permission-request` signal and denies when nothing handles it, and WebView2 leaves the
-//! answer to a browser prompt a desktop app cannot draw. Shuttle grants its own UI the
-//! microphone so recording starts without a settings trip, grants the embedded WhatsApp Web
-//! call window the microphone and the camera, and keeps every other request on the engine's
-//! default.
+//! The voice-note recorder and video calls call `navigator.mediaDevices.getUserMedia`. Every
+//! webview engine treats that as a permission request and, left alone, denies it: WebKitGTK
+//! waits for the `permission-request` signal and denies when nothing handles it, and WebView2
+//! leaves the answer to a browser prompt a desktop app cannot draw. Shuttle grants its own UI
+//! the microphone and camera (voice notes and native WhatsApp video calls), grants the legacy
+//! embedded WhatsApp Web call window the same two on web.whatsapp.com, and keeps every other
+//! request on the engine's default.
 
 use crate::whatsapp_call;
 
@@ -43,13 +43,16 @@ impl Surface {
 
 /// Whether a request may be granted.
 ///
-/// The app UI gets audio capture, so recording works. The WhatsApp call window gets audio and
-/// video, because that is what a call is. Camera never reaches the app UI, and no surface gets
-/// capture from a URL it should not be on. Location, notifications and everything else keep
-/// the webview's default answer.
+/// The app UI gets audio and camera capture: voice notes record audio and native video calls
+/// (WhatsApp through the connector, not a web window) use the microphone and camera. The
+/// legacy WhatsApp Web call window, kept as a fallback for an older connector, gets the same
+/// grants on web.whatsapp.com. No surface gets capture from a URL it should not be on, and
+/// location, notifications and everything else keep the webview's default answer.
 pub fn allows(capability: Capability, request_url: Option<&str>, surface: Surface) -> bool {
     match (surface, capability) {
-        (Surface::Main, Capability::Microphone) => request_url.is_some_and(is_app_url),
+        (Surface::Main, Capability::Microphone | Capability::Camera) => {
+            request_url.is_some_and(is_app_url)
+        }
         (Surface::WhatsAppCall, Capability::Microphone | Capability::Camera) => {
             request_url.is_some_and(is_whatsapp_web_url)
         }
@@ -249,21 +252,24 @@ mod tests {
     }
 
     #[test]
-    fn audio_capture_is_allowed_for_the_app_ui() {
-        assert!(allows(Capability::Microphone, Some("tauri://localhost/"), Surface::Main));
-        assert!(allows(Capability::Microphone, Some("http://localhost:1420/"), Surface::Main));
+    fn audio_and_camera_capture_are_allowed_for_the_app_ui() {
+        for capability in [Capability::Microphone, Capability::Camera] {
+            assert!(allows(capability, Some("tauri://localhost/"), Surface::Main));
+            assert!(allows(capability, Some("http://localhost:1420/"), Surface::Main));
+        }
     }
 
     #[test]
-    fn the_microphone_is_denied_to_any_other_page() {
-        assert!(!allows(Capability::Microphone, Some(CALL), Surface::Main));
-        assert!(!allows(Capability::Microphone, None, Surface::Main));
-        assert!(!allows(Capability::Microphone, Some(CALL), Surface::Other));
+    fn capture_is_denied_to_any_other_page() {
+        for capability in [Capability::Microphone, Capability::Camera] {
+            assert!(!allows(capability, Some(CALL), Surface::Main));
+            assert!(!allows(capability, None, Surface::Main));
+            assert!(!allows(capability, Some(CALL), Surface::Other));
+        }
     }
 
     #[test]
-    fn video_and_unrelated_requests_are_denied_even_from_the_app_ui() {
-        assert!(!allows(Capability::Camera, Some("tauri://localhost/"), Surface::Main));
+    fn unrelated_requests_are_denied_even_from_the_app_ui() {
         assert!(!allows(Capability::Other, Some("tauri://localhost/"), Surface::Main));
     }
 
@@ -426,10 +432,6 @@ mod live {
         assert!(
             with.starts_with("audio=allowed"),
             "audio capture was not granted: {with}"
-        );
-        assert!(
-            with.contains("video=NotAllowedError"),
-            "video capture was not denied: {with}"
         );
     }
 }

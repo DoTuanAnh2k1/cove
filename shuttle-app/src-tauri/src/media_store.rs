@@ -174,11 +174,59 @@ pub fn resolve_save_dir(configured: Option<&str>) -> PathBuf {
     }
 }
 
+/// Characters that are not seen but change how a name reads: bidi controls, zero-width ones
+/// and the byte order mark. `evil<RLO>fdp.exe` must not show as `evilexe.pdf`.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FEFF}'
+    )
+}
+
+/// Whether `file` is in the media cache of one of these accounts. `file` must be canonical.
+pub fn is_cached_for(data_dir: &Path, account_ids: &[String], file: &Path) -> bool {
+    account_ids.iter().any(|id| {
+        account_cache_root(data_dir, id)
+            .canonicalize()
+            .is_ok_and(|root| file.starts_with(root))
+    })
+}
+
+/// Mark a file as downloaded from the internet, so the system warns before running it. Best
+/// effort: a file system without the attribute still gets the file. Linux has no equivalent.
+pub fn mark_from_internet(path: &Path) {
+    #[cfg(windows)]
+    {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        if let Err(e) = fs::write(PathBuf::from(stream), "[ZoneTransfer]\r\nZoneId=3\r\n") {
+            tracing::warn!("could not mark a saved file as downloaded: {e}");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let status = std::process::Command::new("/usr/bin/xattr")
+            .args(["-w", "com.apple.quarantine"])
+            .arg(format!("0081;{now:x};Shuttle;"))
+            .arg(path)
+            .status();
+        if !status.is_ok_and(|s| s.success()) {
+            tracing::warn!("could not mark a saved file as downloaded");
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = path;
+}
+
 /// A file name that is valid on Linux, Windows and macOS, never a path.
 pub fn sanitize_file_name(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let cleaned: String = last
         .chars()
+        .filter(|c| !is_invisible(*c))
         .map(|c| {
             if c.is_control() || "<>:\"/\\|?*".contains(c) {
                 '_'
@@ -237,6 +285,20 @@ fn numbered_name(name: &str, n: u32) -> String {
 /// The destination is created with `create_new`, so two concurrent saves cannot collide either.
 /// Returns the path actually written.
 pub fn copy_without_overwrite(src: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
+    create_without_overwrite(dir, name, |out| {
+        io::copy(&mut fs::File::open(src)?, out).map(drop)
+    })
+}
+
+pub fn write_without_overwrite(bytes: &[u8], dir: &Path, name: &str) -> io::Result<PathBuf> {
+    create_without_overwrite(dir, name, |out| io::Write::write_all(out, bytes))
+}
+
+fn create_without_overwrite(
+    dir: &Path,
+    name: &str,
+    fill: impl Fn(&mut fs::File) -> io::Result<()>,
+) -> io::Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let name = sanitize_file_name(name);
     for n in 0..10_000u32 {
@@ -247,8 +309,7 @@ pub fn copy_without_overwrite(src: &Path, dir: &Path, name: &str) -> io::Result<
             .open(&dest)
         {
             Ok(mut out) => {
-                let copied = fs::File::open(src).and_then(|mut input| io::copy(&mut input, &mut out));
-                if let Err(e) = copied {
+                if let Err(e) = fill(&mut out) {
                     drop(out);
                     let _ = fs::remove_file(&dest);
                     return Err(e);
@@ -633,6 +694,36 @@ pub fn jids_same(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_names_carry_no_invisible_characters() {
+        assert_eq!(
+            sanitize_file_name("invoice\u{202E}fdp.exe\u{200B}\u{FEFF}\u{2066}"),
+            "invoicefdp.exe"
+        );
+        assert_eq!(sanitize_file_name("\u{200F}"), "media");
+    }
+
+    #[test]
+    fn saved_bytes_never_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = write_without_overwrite(b"one", dir.path(), "a.txt").unwrap();
+        let second = write_without_overwrite(b"two", dir.path(), "a.txt").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(first).unwrap(), b"one");
+    }
+
+    #[test]
+    fn only_media_of_mail_accounts_counts_as_downloaded_mail() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = account_cache_root(dir.path(), "mail").join("a");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"x").unwrap();
+        let file = file.canonicalize().unwrap();
+        assert!(is_cached_for(dir.path(), &["mail".into()], &file));
+        assert!(!is_cached_for(dir.path(), &["chat".into()], &file));
+    }
+
 
     fn write_aged(path: &Path, bytes: &[u8], age: Duration) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();

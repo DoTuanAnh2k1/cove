@@ -4,6 +4,7 @@
 
 use crate::db::{is_revoked, Database};
 use crate::models::{Message, ScheduleMessageDraft};
+use chrono::{DateTime, Utc};
 use std::future::Future;
 use std::path::Path;
 
@@ -18,7 +19,30 @@ pub struct ForwardTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ForwardItem {
     Text(String),
+    Email(ForwardEmail),
     Media(ForwardMedia),
+}
+
+/// A stored email message resolved for forwarding. Rendering happens per destination network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardAttachment {
+    pub index: usize,
+    pub filename: String,
+    pub mime: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForwardEmail {
+    pub conversation_id: String,
+    pub remote_id: Option<String>,
+    pub subject: String,
+    pub from: String,
+    pub to: String,
+    pub cc: String,
+    pub date: DateTime<Utc>,
+    pub html: Option<String>,
+    pub text: String,
+    pub attachments: Vec<ForwardAttachment>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -105,9 +129,339 @@ fn caption_of(msg: &Message) -> Option<String> {
 }
 
 /// How a stored message can be forwarded, or why it cannot.
+fn meta_addresses(msg: &Message, key: &str) -> String {
+    let Some(list) = msg.metadata.get(key).and_then(|v| v.as_array()) else {
+        return String::new();
+    };
+    let mut out = Vec::new();
+    for item in list {
+        let Some(object) = item.as_object() else {
+            if let Some(address) = item.as_str() {
+                out.push(address.to_string());
+            }
+            continue;
+        };
+        let email = object
+            .get("email")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let name = object
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if email.is_empty() && name.is_empty() {
+            continue;
+        }
+        let label = if !name.is_empty() && name.to_lowercase() != email.to_lowercase() {
+            format!("{name} <{email}>")
+        } else {
+            email.to_string()
+        };
+        if !out.iter().any(|existing| existing == &label) {
+            out.push(label);
+        }
+    }
+    out.join(", ")
+}
+
+fn forward_email(msg: &Message) -> ForwardEmail {
+    let subject = str_meta(msg, "email_subject")
+        .unwrap_or("")
+        .to_string();
+    let attachments = msg
+        .metadata
+        .get("email_attachments")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .enumerate()
+                .filter_map(|(position, item)| {
+                    let filename = item
+                        .get("filename")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())?
+                        .to_string();
+                    let index = item
+                        .get("index")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize)
+                        .unwrap_or(position);
+                    let mime = item
+                        .get("mime")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("application/octet-stream")
+                        .to_string();
+                    Some(ForwardAttachment {
+                        index,
+                        filename,
+                        mime,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ForwardEmail {
+        conversation_id: msg.conversation_id.clone(),
+        remote_id: msg.remote_id.clone(),
+        subject,
+        from: meta_addresses(msg, "email_from"),
+        to: meta_addresses(msg, "email_to"),
+        cc: meta_addresses(msg, "email_cc"),
+        date: msg.timestamp,
+        html: str_meta(msg, "email_html").map(str::to_string),
+        text: msg.body.clone(),
+        attachments,
+    }
+}
+
+fn html_to_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut chars = html.chars().peekable();
+    let mut in_tag = false;
+    let mut skip_tag = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '<' {
+            let mut tag = String::new();
+            for next in chars.by_ref() {
+                if next == '>' {
+                    break;
+                }
+                tag.push(next);
+            }
+            let lower = tag.trim().trim_start_matches('/').to_lowercase();
+            let name = lower.split_whitespace().next().unwrap_or("");
+            if matches!(name, "script" | "style" | "head") {
+                skip_tag = name.to_string();
+            } else if !skip_tag.is_empty() && skip_tag == name {
+                skip_tag.clear();
+            } else if matches!(name, "br") {
+                out.push('\n');
+            } else if matches!(name, "p" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "blockquote") {
+                if !out.ends_with('\n') && !out.is_empty() {
+                    out.push('\n');
+                }
+                if name == "li" {
+                    out.push_str("• ");
+                }
+            }
+            in_tag = false;
+        } else if !in_tag && skip_tag.is_empty() {
+            out.push(ch);
+        }
+    }
+    let decoded = out
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'");
+    decoded
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn clean_email_body(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let mut line = line.trim().to_string();
+            loop {
+                // ASCII-only folding keeps byte offsets valid for Unicode text around the marker.
+                let lower = line.to_ascii_lowercase();
+                let Some(start) = lower.find("[image:") else { break };
+                let Some(rel_end) = lower[start..].find(']') else { break };
+                let end = start + rel_end + 1;
+                line.replace_range(start..end, "");
+                line = line.trim().to_string();
+            }
+            line
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// Render an email for a chat network. WhatsApp gets its native emphasis markers; the other
+/// networks get clean plain text sized to their practical message limits.
+pub fn format_email_for_chat(mail: &ForwardEmail, connector_id: &str) -> String {
+    let subject = if mail.subject.trim().is_empty() {
+        "(no subject)".to_string()
+    } else {
+        mail.subject.trim().to_string()
+    };
+    let body = if !mail.text.trim().is_empty() {
+        clean_email_body(&mail.text)
+    } else {
+        mail.html.as_deref().map(html_to_text).unwrap_or_default()
+    };
+    let date = mail.date.format("%Y-%m-%d %H:%M UTC").to_string();
+    let attachment_names: Vec<&str> = mail
+        .attachments
+        .iter()
+        .map(|a| a.filename.as_str())
+        .collect();
+    let attachments = if attachment_names.is_empty() {
+        String::new()
+    } else {
+        format!("Attachments: {}", attachment_names.join(", "))
+    };
+    let (text, limit) = match connector_id {
+        "whatsapp" => {
+            let mut lines = vec![format!("*Fwd: {subject}*")];
+            if !mail.from.is_empty() {
+                lines.push(format!("_From:_ {}", mail.from));
+            }
+            if !mail.to.is_empty() {
+                lines.push(format!("_To:_ {}", mail.to));
+            }
+            lines.push(format!("_Date:_ {date}"));
+            lines.push(String::new());
+            lines.push(body);
+            if !attachments.is_empty() {
+                lines.push(String::new());
+                lines.push(attachments);
+            }
+            (lines.join("\n"), 60000usize)
+        }
+        "telegram" => {
+            let mut lines = vec![
+                "Forwarded email".to_string(),
+                format!("Subject: {subject}"),
+            ];
+            if !mail.from.is_empty() {
+                lines.push(format!("From: {}", mail.from));
+            }
+            if !mail.to.is_empty() {
+                lines.push(format!("To: {}", mail.to));
+            }
+            lines.push(format!("Date: {date}"));
+            lines.push(String::new());
+            lines.push(body);
+            if !attachments.is_empty() {
+                lines.push(String::new());
+                lines.push(attachments);
+            }
+            (lines.join("\n"), 4096usize)
+        }
+        "signal" => {
+            let mut lines = vec![format!("Fwd: {subject}")];
+            if !mail.from.is_empty() {
+                lines.push(format!("From: {}", mail.from));
+            }
+            lines.push(String::new());
+            lines.push(body);
+            if !attachments.is_empty() {
+                lines.push(String::new());
+                lines.push(attachments);
+            }
+            (lines.join("\n"), 2000usize)
+        }
+        "messenger" | "instagram" => {
+            let mut lines = vec![format!("Fwd: {subject}")];
+            if !mail.from.is_empty() {
+                lines.push(format!("From: {}", mail.from));
+            }
+            lines.push(String::new());
+            lines.push(body);
+            (lines.join("\n"), if connector_id == "instagram" { 1000 } else { 2000 })
+        }
+        _ => {
+            let mut lines = vec![format!("Fwd: {subject}")];
+            if !mail.from.is_empty() {
+                lines.push(format!("From: {}", mail.from));
+            }
+            lines.push(String::new());
+            lines.push(body);
+            if !attachments.is_empty() {
+                lines.push(String::new());
+                lines.push(attachments);
+            }
+            (lines.join("\n"), 8000usize)
+        }
+    };
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= limit {
+        return text;
+    }
+    let mut cut: String = chars.into_iter().take(limit.saturating_sub(18)).collect();
+    cut.push_str("\n… (truncated)");
+    cut
+}
+
+fn escape_text(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// HTML body for forwarding to another email address.
+pub fn forward_email_html(mail: &ForwardEmail) -> String {
+    let subject = if mail.subject.trim().is_empty() {
+        "(no subject)"
+    } else {
+        mail.subject.trim()
+    };
+    let body = if let Some(html) = mail.html.as_deref().filter(|h| !h.trim().is_empty()) {
+        html.to_string()
+    } else {
+        let escaped = escape_text(&clean_email_body(&mail.text)).replace('\n', "<br>");
+        format!("<p>{escaped}</p>")
+    };
+    let attachments = if mail.attachments.is_empty() {
+        String::new()
+    } else {
+        let names = mail
+            .attachments
+            .iter()
+            .map(|a| escape_text(&a.filename))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("<p><strong>Attachments:</strong> {names}</p>")
+    };
+    format!(
+        "<p><strong>---------- Forwarded message ----------</strong></p><p><strong>From:</strong> {}<br><strong>To:</strong> {}<br><strong>Subject:</strong> {}<br><strong>Date:</strong> {}</p>{}<blockquote>{}</blockquote>",
+        escape_text(&mail.from),
+        escape_text(&mail.to),
+        escape_text(subject),
+        mail.date.format("%Y-%m-%d %H:%M UTC"),
+        attachments,
+        body
+    )
+}
+
+pub fn forward_subject(mail: &ForwardEmail) -> String {
+    let subject = mail.subject.trim();
+    if subject.is_empty() {
+        "Fwd: (no subject)".to_string()
+    } else if subject.to_lowercase().starts_with("fwd:") {
+        subject.to_string()
+    } else {
+        format!("Fwd: {subject}")
+    }
+}
+
 pub fn forward_item(msg: &Message) -> Result<ForwardItem, String> {
     if is_revoked(&msg.metadata) {
         return Err("The message was deleted".into());
+    }
+    if msg
+        .metadata
+        .get("email")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        return Ok(ForwardItem::Email(forward_email(msg)));
     }
     match str_meta(msg, "media_type").map(str::to_lowercase).as_deref() {
         None | Some("text") => {
@@ -623,5 +977,60 @@ mod tests {
         }
         let ForwardItem::Media(m) = forward_item(&make("signed copy / v2")).unwrap() else { panic!() };
         assert_eq!(m.caption.as_deref(), Some("signed copy / v2"));
+    }
+
+    #[test]
+    fn email_forwards_are_formatted_per_destination_network() {
+        let mut mail_msg = message("E1", "Hello team,\nSee https://example.org", 10, json!({
+            "email": true,
+            "email_subject": "Quarterly update",
+            "email_from": [{"name": "Alice", "email": "alice@example.org"}],
+            "email_to": [{"name": "Sam", "email": "sam@example.org"}],
+            "email_attachments": [{"index": 2, "filename": "report.pdf", "mime": "application/pdf"}],
+            "email_html": "<p>Hello team</p>"
+        }));
+        mail_msg.sender_name = Some("Alice".into());
+        let ForwardItem::Email(mail) = forward_item(&mail_msg).unwrap() else {
+            panic!("expected an email forward item");
+        };
+        assert_eq!(forward_subject(&mail), "Fwd: Quarterly update");
+        assert_eq!(mail.conversation_id, mail_msg.conversation_id);
+        assert_eq!(mail.attachments.len(), 1);
+        assert_eq!(mail.attachments[0].index, 2);
+        assert_eq!(mail.attachments[0].mime, "application/pdf");
+        let whatsapp = format_email_for_chat(&mail, "whatsapp");
+        assert!(whatsapp.contains("*Fwd: Quarterly update*"), "{whatsapp}");
+        assert!(whatsapp.contains("_From:_ Alice <alice@example.org>"));
+        assert!(whatsapp.contains("Attachments: report.pdf"));
+        let telegram = format_email_for_chat(&mail, "telegram");
+        assert!(telegram.contains("Forwarded email"));
+        assert!(telegram.contains("Subject: Quarterly update"));
+        assert!(!telegram.contains("*Fwd:"));
+        assert!(telegram.contains("https://example.org"));
+        let instagram = format_email_for_chat(&mail, "instagram");
+        assert!(instagram.starts_with("Fwd: Quarterly update"));
+        assert!(!instagram.contains("Q3 internal"));
+        let html = forward_email_html(&mail);
+        assert!(html.contains("Forwarded message"));
+        assert!(html.contains("Attachments:</strong> report.pdf"));
+        assert!(html.contains("<p>Hello team</p>"));
+
+        let mut unicode = message(
+            "E2",
+            "Grüße İ [image: cid:logo] see you",
+            10,
+            json!({
+                "email": true,
+                "email_subject": "Unicode",
+                "email_from": [{"name": "Alice", "email": "alice@example.org"}]
+            }),
+        );
+        unicode.sender_name = Some("Alice".into());
+        let ForwardItem::Email(mail) = forward_item(&unicode).unwrap() else {
+            panic!("expected an email forward item");
+        };
+        let rendered = format_email_for_chat(&mail, "whatsapp");
+        assert!(rendered.contains("Grüße İ") && rendered.contains("see you"), "{rendered}");
+        assert!(!rendered.contains("[image:"), "{rendered}");
     }
 }

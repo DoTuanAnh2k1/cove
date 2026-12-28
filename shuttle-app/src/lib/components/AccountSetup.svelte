@@ -6,6 +6,7 @@
     ensureConnectorComponents,
     formatBytes,
     getConnectorRequirements,
+    getEmailSharedMailbox,
     onComponentInstallProgress,
   } from '$lib/api';
   import { CONNECTOR_COLORS, type ConnectorInfo, type ConnectorRequirements } from '$lib/types';
@@ -16,12 +17,12 @@
     open: boolean;
     connectors: ConnectorInfo[];
     onclose: () => void;
-    oncreate: (connectorId: string, name: string, credentials: Record<string, string>, accentColor: string) => void;
+    oncreate: (connectorId: string, name: string, credentials: Record<string, string>, accentColor: string, mailSyncMonths?: number) => void;
     onsubmit?: (credentials: Record<string, string>) => void;
     /** Setup was cancelled or abandoned before the login succeeded. */
     oncancel?: () => void;
     /** Log an existing account in again (QR code or phone) instead of adding a new one. */
-    relogin?: { accountId: string; connectorId: string; name: string } | null;
+    relogin?: { accountId: string; connectorId: string; name: string; mailProvider?: string } | null;
     onrelogin?: (accountId: string, credentials: Record<string, string>) => void;
     qrData?: string | null;
     /** Text to draw as a QR code, for logins that hand out a link (Telegram). */
@@ -59,9 +60,19 @@
   let verificationCode = $state('');
   let username = $state('');
   let password = $state('');
+  let mailSyncMonths = $state<number | undefined>(12);
+  let allHistory = $state(false);
+  let sharedMailbox = $state('');
+  let sharedShown = $state(false);
+  let mailProvider = $state('gmail');
+  let clientId = $state('');
+  let clientSecret = $state('');
+  let setupGeneration = 0;
   let emailAddress = $state('');
   let imapHost = $state('');
   let smtpHost = $state('');
+  let imapPort = $state('');
+  let smtpPort = $state('');
   /** Telegram: scan a code from the phone's Devices screen, or type the phone number. */
   let telegramMethod = $state<'qr' | 'phone'>('qr');
   let qrReady = $state(false);
@@ -72,6 +83,7 @@
   let downloadDone = $state(0);
   let downloadTotal = $state(0);
   let signalAcknowledged = $state(false);
+  let emailInstalled = $state(false);
   let installError = $state<string | null>(null);
   let progressUnlisten: UnlistenFn | null = null;
 
@@ -111,7 +123,7 @@
     },
     email: {
       gradient: 'linear-gradient(135deg, #EA4335 0%, #C5221F 100%)',
-      tagline: 'Connect IMAP and SMTP',
+      tagline: 'Gmail, Microsoft 365 or IMAP and SMTP',
     },
     slack: {
       gradient: 'linear-gradient(135deg, #4A154B 0%, #611f69 100%)',
@@ -174,6 +186,9 @@
   }
 
   async function startSetup(c: ConnectorInfo) {
+    const generation = ++setupGeneration;
+    emailInstalled = false;
+    downloading = c.id === 'email';
     selectedConnector = c;
     accountName = c.name;
     accentColor = CONNECTOR_COLORS[c.id] ?? '#888888';
@@ -184,9 +199,23 @@
     requirements = null;
     view = 'setup';
     try {
-      requirements = await getConnectorRequirements(c.id);
+      const needed = await getConnectorRequirements(c.id);
+      if (generation !== setupGeneration) return;
+      requirements = needed;
+      if (c.id === 'email') {
+        downloadLabel = 'email connector';
+        downloadTotal = needed.total_download_bytes;
+        downloadDone = 0;
+        await ensureConnectorComponents(c.id);
+        if (generation === setupGeneration) {
+          emailInstalled = true;
+          requirements = null;
+        }
+      }
     } catch (e) {
-      installError = e instanceof Error ? e.message : String(e);
+      if (generation === setupGeneration) installError = e instanceof Error ? e.message : String(e);
+    } finally {
+      if (generation === setupGeneration) downloading = false;
     }
   }
 
@@ -206,10 +235,24 @@
       if (password) out.password = password;
     }
     if (kind === 'email') {
+      out.provider = mailProvider;
+      // Logging in again sends an empty field to clear it, but only once it showed what is stored:
+      // a field left out keeps the stored mailbox.
+      if (mailProvider === 'graph' && (sharedMailbox.trim() || (relogin && sharedShown))) {
+        out.shared_mailbox = sharedMailbox.trim();
+      }
+      if (mailProvider !== 'imap') {
+        if (clientId.trim()) out.client_id = clientId.trim();
+        if (mailProvider === 'gmail' && clientId.trim() && clientSecret) out.client_secret = clientSecret;
+        return out;
+      }
+      if (username.trim()) out.username = username.trim();
       if (emailAddress.trim()) out.email = emailAddress.trim();
       if (password) out.password = password;
       if (imapHost.trim()) out.imap_host = imapHost.trim();
       if (smtpHost.trim()) out.smtp_host = smtpHost.trim();
+      if (imapPort.trim()) out.imap_port = imapPort.trim();
+      if (smtpPort.trim()) out.smtp_port = smtpPort.trim();
     }
     return out;
   }
@@ -217,12 +260,32 @@
   async function beginAuth() {
     if (!selectedConnector || !accountName.trim()) return;
     installError = null;
+    if (selectedConnector.id === 'email' && !allHistory && mailSyncMonths != null &&
+      (!Number.isInteger(mailSyncMonths) || mailSyncMonths < 1 || mailSyncMonths > 1200)) {
+      installError = 'Enter 1–1200 whole months, or choose All history.';
+      return;
+    }
+    if (selectedConnector.id === 'email' && mailProvider === 'imap' &&
+      (!/^[^@\s]+@[^@\s]+$/.test(emailAddress.trim()) || !password ||
+        [imapPort, smtpPort].some(port => port && (!/^\d+$/.test(port) || +port < 1 || +port > 65535)))) {
+      installError = 'Enter an email address, password and valid ports (1–65535).';
+      return;
+    }
     if (selectedConnector.id === 'signal' && !signalAcknowledged) {
       installError = 'Please acknowledge the Signal GPL notice before continuing.';
       return;
     }
     try {
-      if (requirements && requirements.total_download_bytes > 0) {
+      if (selectedConnector.id === 'email' && !emailInstalled) {
+        const generation = setupGeneration;
+        downloading = true;
+        downloadLabel = 'email connector';
+        downloadDone = 0;
+        await ensureConnectorComponents('email');
+        if (generation !== setupGeneration) return;
+        emailInstalled = true;
+        requirements = null;
+      } else if (requirements && requirements.total_download_bytes > 0) {
         downloading = true;
         downloadDone = 0;
         downloadTotal = requirements.total_download_bytes;
@@ -239,7 +302,9 @@
     if (relogin) {
       onrelogin?.(relogin.accountId, collectCredentials());
     } else {
-      oncreate(selectedConnector.id, accountName.trim(), collectCredentials(), accentColor);
+      oncreate(selectedConnector.id, accountName.trim(), collectCredentials(), accentColor,
+        // 0 asks for everything; an emptied field keeps the 12-month default.
+        selectedConnector.id === 'email' ? (allHistory ? 0 : (mailSyncMonths ?? 12)) : undefined);
     }
     authStarted = true;
     qrReady = false;
@@ -260,9 +325,18 @@
     verificationCode = '';
     username = '';
     password = '';
+    ++setupGeneration;
+    mailSyncMonths = 12;
+    allHistory = false;
+    sharedMailbox = '';
+    sharedShown = false;
+    mailProvider = 'gmail';
+    clientId = clientSecret = '';
     emailAddress = '';
     imapHost = '';
     smtpHost = '';
+    imapPort = '';
+    smtpPort = '';
     telegramMethod = 'qr';
     qrReady = false;
     authStarted = false;
@@ -287,6 +361,9 @@
       return;
     }
     if (view === 'setup') {
+      ++setupGeneration;
+      if (downloading) cancelComponentInstall();
+      downloading = false;
       oncancel?.();
       view = 'list';
       selectedConnector = null;
@@ -376,6 +453,17 @@
     if (!connector) return;
     void startSetup(connector).then(() => {
       accountName = target.name;
+      if (target.connectorId === 'email' && target.mailProvider) {
+        mailProvider = target.mailProvider;
+      }
+      if (target.connectorId === 'email') {
+        void getEmailSharedMailbox(target.accountId)
+          .then((stored) => {
+            sharedMailbox ||= stored ?? '';
+            sharedShown = true;
+          })
+          .catch((e) => console.warn('Could not read the shared mailbox', e));
+      }
     });
   });
 </script>
@@ -441,7 +529,11 @@
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
           </svg>
-          <span>Your messages are stored locally on this device.</span>
+          <span>
+            Your messages are stored locally on this device.
+            If this computer is ever compromised, use “Sign out everywhere” on the account to
+            invalidate its login.
+          </span>
         </div>
 
         <header>
@@ -564,14 +656,50 @@
             <label for="password">Password</label>
             <input id="password" type="password" bind:value={password} autocomplete="current-password" />
           {:else if selectedConnector.auth_type === 'email'}
+            <label for="mail-provider">Email service</label>
+            <select id="mail-provider" bind:value={mailProvider} disabled={authStarted}>
+              <option value="gmail">Gmail or Google Workspace</option>
+              <option value="graph">Outlook.com or Microsoft 365 (Exchange Online)</option>
+              <option value="imap">Other provider (IMAP and SMTP)</option>
+            </select>
+            {#if !relogin}
+              <label for="mail-months">Sync the last (months)</label>
+              <input id="mail-months" type="number" min="1" max="1200" step="1" placeholder="12" bind:value={mailSyncMonths} disabled={authStarted || allHistory} />
+              <label class="check-row"><input type="checkbox" bind:checked={allHistory} disabled={authStarted} /> All history</label>
+              <p class="hint">The past year by default. Older mail can be added later in Settings.</p>
+            {/if}
+            {#if mailProvider === 'graph'}
+              <label for="mail-shared">Shared mailbox (optional)</label>
+              <input id="mail-shared" type="email" bind:value={sharedMailbox} placeholder="team@example.com" disabled={authStarted} />
+              <p class="hint">{relogin ? 'Leave empty to open your own mailbox.' : 'Opens this mailbox instead of your own, using your sign-in.'}</p>
+            {/if}
+            {#if mailProvider !== 'imap'}
+              <p class="hint">Continue in your browser to allow Shuttle to read, organize and send mail, and use your account name and photo.</p>
+              <details>
+                <summary>Use your own OAuth application</summary>
+                <label for="mail-client">Desktop application client ID</label>
+                <input id="mail-client" bind:value={clientId} />
+                {#if mailProvider === 'gmail'}
+                  <label for="mail-secret">Google client secret</label>
+                  <input id="mail-secret" type="password" bind:value={clientSecret} />
+                {/if}
+              </details>
+            {:else}
             <label for="email-address">Email address</label>
             <input id="email-address" type="email" bind:value={emailAddress} placeholder="you@example.com" />
+            <label for="mail-user">Login name (defaults to email address)</label>
+            <input id="mail-user" bind:value={username} />
             <label for="email-password">Password or app password</label>
             <input id="email-password" type="password" bind:value={password} />
             <label for="imap-host">IMAP host (optional)</label>
             <input id="imap-host" bind:value={imapHost} placeholder="imap.example.com" />
             <label for="smtp-host">SMTP host (optional)</label>
             <input id="smtp-host" bind:value={smtpHost} placeholder="smtp.example.com" />
+            <label for="imap-port">IMAP TLS port (optional)</label>
+            <input id="imap-port" type="text" inputmode="numeric" pattern="[0-9]*" bind:value={imapPort} placeholder="993" />
+            <label for="smtp-port">SMTP port (optional)</label>
+            <input id="smtp-port" type="text" inputmode="numeric" pattern="[0-9]*" bind:value={smtpPort} placeholder="587" />
+            {/if}
           {/if}
 
           {#if !authStarted}
@@ -580,7 +708,7 @@
               onclick={beginAuth}
               disabled={!accountName.trim() || downloading || (selectedConnector.id === 'signal' && !signalAcknowledged)}
             >
-              {downloading ? 'Downloading…' : 'Connect'}
+              {downloading ? 'Downloading…' : selectedConnector.id === 'email' && mailProvider !== 'imap' ? 'Sign in with ' + (mailProvider === 'gmail' ? 'Google' : 'Microsoft') : 'Connect'}
             </button>
           {:else}
             <div class="auth-section">
@@ -830,6 +958,19 @@
   .setup-body {
     padding: 16px 20px 24px;
     overflow-y: auto;
+  }
+
+  label.check-row {
+    align-items: center;
+    display: flex;
+    gap: 8px;
+    margin-top: 8px;
+  }
+
+  .check-row input {
+    width: auto;
+    flex: none;
+    margin: 0;
   }
 
   label {

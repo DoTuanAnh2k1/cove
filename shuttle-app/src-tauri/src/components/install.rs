@@ -171,6 +171,10 @@ pub fn install_path_for_component(components_root: &Path, component_id: &str) ->
 }
 
 pub fn finalize_native_layout(component_id: &str, dest: &Path) -> Result<PathBuf, String> {
+    if component_id == "native:email" {
+        let name = format!("shuttle-email-connector{}", std::env::consts::EXE_SUFFIX);
+        return finalize_binary(dest, &[&name]);
+    }
     if component_id == "native:gowa" {
         return finalize_binary(dest, &["whatsapp", "whatsapp.exe"]);
     }
@@ -219,6 +223,64 @@ fn find_file_recursive(root: &Path, filename: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// The binary a native component would use when it was installed without a registry record,
+/// which is how a GOWA from before installs were tracked ends up on disk.
+pub fn find_installed_native(components_root: &Path, component_id: &str) -> Option<PathBuf> {
+    let dir = install_path_for_component(components_root, component_id);
+    if !dir.exists() {
+        return None;
+    }
+    finalize_native_layout(component_id, &dir)
+        .ok()
+        .filter(|path| path.exists())
+}
+
+/// Replaces `dest` with a verified install staged beside it. The previous directory is renamed
+/// aside first, so a failed swap puts it back instead of leaving a half-written component.
+pub fn swap_in_dir(staged: &Path, dest: &Path) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| format!("No parent directory for {}", dest.display()))?;
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("component");
+    let previous = parent.join(format!(".{name}.previous"));
+    if previous.exists() {
+        remove_path(&previous)?;
+    }
+    let replacing = dest.exists();
+    if replacing {
+        fs::rename(dest, &previous).map_err(|e| {
+            format!(
+                "Could not replace {} with a new build while it is in use; quit and reopen Shuttle to retry: {e}",
+                dest.display()
+            )
+        })?;
+    }
+    if let Err(e) = fs::rename(staged, dest) {
+        if replacing {
+            fs::rename(&previous, dest).ok();
+        }
+        return Err(format!("Could not install {}: {e}", dest.display()));
+    }
+    // A leftover copy is harmless and the next install clears it, so a failed cleanup must not
+    // report the install itself as failed.
+    if replacing {
+        remove_path(&previous).ok();
+    }
+    Ok(())
+}
+
+pub fn remove_path(path: &Path) -> Result<(), String> {
+    if path.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+    .map_err(|e| format!("Could not remove {}: {e}", path.display()))
 }
 
 pub fn normalize_python_runtime(root: &Path) -> Result<(), String> {

@@ -5,6 +5,8 @@ export interface ContactPayload {
   name: string;
   phones: string[];
   vcard?: string;
+  /** The other contacts of a message that shares several. */
+  more?: ContactPayload[];
 }
 
 export interface LocationPayload {
@@ -30,14 +32,20 @@ function validCoords(lat: number, lng: number): boolean {
   return Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
 }
 
+function contactFrom(raw: unknown): ContactPayload | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const c = raw as Record<string, unknown>;
+  const phones = Array.isArray(c.phones) ? c.phones.map(str).filter((p): p is string => !!p) : [];
+  const name = str(c.name) ?? phones[0];
+  return name ? { kind: 'contact', name, phones, vcard: str(c.vcard) } : null;
+}
+
 function fromMetadata(meta: Record<string, unknown> | undefined): RichPayload | null {
-  const contact = meta?.contact as Record<string, unknown> | undefined;
-  if (contact && typeof contact === 'object') {
-    const phones = Array.isArray(contact.phones)
-      ? contact.phones.map(str).filter((p): p is string => !!p)
-      : [];
-    const name = str(contact.name) ?? phones[0];
-    if (name) return { kind: 'contact', name, phones, vcard: str(contact.vcard) };
+  const contact = contactFrom(meta?.contact);
+  if (contact) {
+    const rest = Array.isArray(meta?.contacts) ? meta.contacts.slice(1) : [];
+    const more = rest.map(contactFrom).filter((c): c is ContactPayload => !!c);
+    return more.length ? { ...contact, more } : contact;
   }
   const loc = meta?.location as Record<string, unknown> | undefined;
   if (loc && typeof loc === 'object') {
@@ -71,14 +79,19 @@ export function richPayload(msg: Pick<Message, 'body' | 'metadata'>): RichPayloa
     return null;
   }
   const body = (msg.body || '').trim();
+  // Messages stored while the live webhook gave only the name keep the full line in the
+  // connector's own `text`.
+  const contactLine = [body, str(meta?.text), str(meta?.preview)].find(
+    (t) => t && !t.includes('\n') && CONTACT_BODY.test(t),
+  );
   const loc = body.match(MAPS_BODY);
   if (loc) {
     const lat = Number(loc[1]);
     const lng = Number(loc[2]);
     if (validCoords(lat, lng)) return { kind: 'location', lat, lng };
   }
-  const contact = body.match(CONTACT_BODY);
-  if (contact && !body.includes('\n')) {
+  const contact = contactLine?.match(CONTACT_BODY);
+  if (contact && contactLine) {
     const name = contact[1].trim();
     const phone = contact[2]?.trim();
     if (name) return { kind: 'contact', name, phones: phone ? [phone] : [] };

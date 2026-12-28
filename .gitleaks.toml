@@ -1,0 +1,15 @@
+# CI secret scan (.github/workflows/ci.yml). Only made-up keys used by tests are listed here, by exact value.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Fixed fake keys in unit tests"
+regexTarget = "line"
+regexes = [
+  '''00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff''',
+  '''4f1c2a9e8d7b6c5a4f1c2a9e8d7b6c5a4f1c2a9e8d7b6c5a4f1c2a9e8d7b6c5a''',
+  '''c2VhbGVkLWtleQ==''',
+  '''sk-or-v1-abcdef123456''',
+  '''GIPHYKEY1234567''',
+  '''api_key=abc123456789012345678901234567890123456 path''',
+]

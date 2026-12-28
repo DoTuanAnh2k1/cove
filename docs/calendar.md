@@ -26,7 +26,7 @@ Your own events, tasks and reminders, and Google calendars from any number of ac
 
 ## Setting up Google sign-in
 
-Shuttle needs a Google OAuth client. Release builds can carry one; otherwise each person enters their own.
+Shuttle needs a Google OAuth client (the full API and scope list, including what Meet, Keep and Maps will need, is in [google-cloud.md](google-cloud.md)). Release builds can carry one; otherwise each person enters their own.
 
 1. In the [Google Cloud console](https://console.cloud.google.com/), create a project and enable the **Google Calendar API**.
 2. Configure the OAuth consent screen (External) and add yourself as a test user.

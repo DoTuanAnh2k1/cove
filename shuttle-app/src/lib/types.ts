@@ -100,6 +100,16 @@ export interface Conversation {
   auto_download?: AutoDownloadPrefs;
 }
 
+export interface MailFolder {
+  id: string;
+  name: string;
+  role: string;
+  parent_id?: string | null;
+  selectable?: boolean;
+  unread?: number;
+  total?: number;
+}
+
 export interface Contact {
   id: string;
   account_id: string;
@@ -126,27 +136,27 @@ export interface ContactProfileBundle {
   starred: Message[];
 }
 
-export type SearchScope = 'global' | 'account' | 'conversation';
-
 export interface SearchMessageHit {
   message: Message;
   conversation: Conversation;
   matched_filename: string | null;
+  /** Matched only by allowing a one-letter slip. */
+  typo: boolean;
 }
 
 export type SearchNameHit = { conversation: Conversation } | { contact: Contact };
 
-export interface SearchResults {
-  names: SearchNameHit[];
-  messages: SearchMessageHit[];
-}
+/** What an inbox search sends while it runs: names first, then messages as they are found. */
+export type SearchEvent =
+  | { kind: 'found'; names: SearchNameHit[]; messages: SearchMessageHit[] }
+  | { kind: 'local_done'; mail: boolean };
 
 /**
- * Where a message page starts. Every anchor but `newest` names a message the caller already
- * holds, so history and the live end are read from the same total order.
+ * Where a message page starts. Opening uses the stored read marker to find the first unread row.
  */
 export type MessageAnchor =
   | { kind: 'newest' }
+  | { kind: 'open' }
   | { kind: 'before' | 'after' | 'from' | 'around'; message_id: string };
 
 /** One contiguous page of a chat, oldest first, and whether the chat goes on each side. */
@@ -154,6 +164,7 @@ export interface MessagePage {
   messages: Message[];
   has_older: boolean;
   has_newer: boolean;
+  first_unread_message_id?: string;
 }
 
 export interface CallState {
@@ -166,6 +177,10 @@ export interface CallState {
   remote_name?: string | null;
   /** The caller's or callee's JID, so an inbound call can open that chat. */
   remote_id?: string | null;
+  /** Why a call could not start or continue, on `call.error`. */
+  message?: string | null;
+  /** Loopback websocket carrying a call's browser audio PCM and H.264 video (WhatsApp calls). */
+  media_url?: string | null;
 }
 
 export interface Message {
@@ -272,6 +287,61 @@ export interface AttachmentPayload {
   reply_to_message_id?: string;
 }
 
+export interface EmailAttachmentPayload {
+  filename: string;
+  mime?: string | null;
+  data_base64: string;
+}
+
+export interface EmailSendPayload {
+  text: string;
+  html?: string | null;
+  subject?: string | null;
+  to?: string[];
+  cc?: string[];
+  bcc?: string[];
+  delivery_receipt?: boolean;
+  read_receipt?: boolean;
+  reply_to_message_id?: string | null;
+  /** In a provider draft, null means unchanged since the last save. */
+  attachments?: EmailAttachmentPayload[] | null;
+  /** An alias or shared mailbox to send as; the account address when unset. */
+  from_address?: string | null;
+  /** Display names keyed by lowercase address. */
+  recipient_names?: Record<string, string>;
+  /** The original being forwarded; the core attaches its files. */
+  forward_message_id?: string;
+  /** `email_attachments[].index` values removed from the forward. */
+  forward_skip_attachments?: number[];
+  /** The id the sent row gets (a UUID), so a send repeated with it goes out once. */
+  client_message_id?: string;
+}
+
+export interface EmailAccountSettings {
+  display_name: string;
+  signature_html: string;
+  signature_on_reply: boolean;
+  aliases: string[];
+}
+
+export interface EmailContact {
+  name: string;
+  email: string;
+}
+
+export type MailAction =
+  | 'archive'
+  | 'trash'
+  | 'delete'
+  | 'spam'
+  | 'move'
+  | 'read'
+  | 'unread'
+  | 'star'
+  | 'unstar'
+  | 'add_label'
+  | 'remove_label';
+
 export interface ConnectorInfo {
   id: string;
   name: string;
@@ -376,6 +446,135 @@ export interface AppInfo {
   platform: string;
 }
 
+export interface DiagnosticsAppReport {
+  version: string;
+  build_channel: string;
+  git_commit: string | null;
+  platform: string;
+  uptime_seconds: number;
+  process_cpu_percent: number;
+  process_memory_bytes: number;
+  sidecar_count: number;
+  sidecar_cpu_percent: number;
+  sidecar_memory_bytes: number;
+}
+
+export interface DiagnosticsOsReport {
+  name: string;
+  family: string;
+  version: string | null;
+  kernel: string | null;
+  architecture: string;
+  distribution: string | null;
+  session_type: string | null;
+}
+
+export interface DiagnosticsCpuReport {
+  brand: string;
+  vendor: string | null;
+  physical_cores: number | null;
+  logical_cores: number;
+  usage_percent: number;
+  per_core_percent: number[];
+  frequency_mhz: number | null;
+}
+
+export interface DiagnosticsMemoryReport {
+  total_bytes: number;
+  used_bytes: number;
+  available_bytes: number;
+  free_bytes: number;
+  swap_total_bytes: number;
+  swap_used_bytes: number;
+  swap_free_bytes: number;
+}
+
+export interface DiagnosticsDiskReport {
+  name: string;
+  mount: string;
+  file_system: string;
+  total_bytes: number;
+  available_bytes: number;
+  used_bytes: number;
+  removable: boolean;
+}
+
+export interface DiagnosticsStorageReport {
+  app_data_bytes: number;
+  media_cache_bytes: number;
+  media_cache_files: number;
+  disks: DiagnosticsDiskReport[];
+}
+
+export interface DiagnosticsNetworkAccounts {
+  connector_id: string;
+  label: string;
+  total: number;
+  connected: number;
+  awaiting_auth: number;
+  error: number;
+  sleeping: number;
+  disconnected: number;
+  connecting: number;
+  disabled: number;
+}
+
+export interface DiagnosticsAccountsReport {
+  total: number;
+  connected: number;
+  awaiting_auth: number;
+  error: number;
+  sleeping: number;
+  disconnected: number;
+  connecting: number;
+  disabled: number;
+  networks: DiagnosticsNetworkAccounts[];
+}
+
+export interface DiagnosticsDataReport {
+  conversations: number;
+  messages: number;
+}
+
+export interface DiagnosticsComponent {
+  id: string;
+  version: string | null;
+  source: string;
+}
+
+export interface DiagnosticsLogSummary {
+  last_30m: number;
+  last_60m: number;
+  oldest: string | null;
+  newest: string | null;
+}
+
+export interface DiagnosticsReport {
+  generated_at: string;
+  app: DiagnosticsAppReport;
+  os: DiagnosticsOsReport;
+  cpu: DiagnosticsCpuReport;
+  memory: DiagnosticsMemoryReport;
+  storage: DiagnosticsStorageReport;
+  accounts: DiagnosticsAccountsReport;
+  data: DiagnosticsDataReport;
+  components: DiagnosticsComponent[];
+  logs: DiagnosticsLogSummary;
+}
+
+export interface DiagnosticsLogEntry {
+  at: string;
+  level: string;
+  target: string;
+  message: string;
+}
+
+export interface DiagnosticsLogs {
+  window_minutes: number;
+  total: number;
+  entries: DiagnosticsLogEntry[];
+}
+
 /** One component row of the About page; `size` stays null when the manifest is out of reach. */
 export interface ComponentStatus {
   id: string;
@@ -448,6 +647,28 @@ export type ShuttleEventKind =
 export interface ShuttleEvent {
   kind: ShuttleEventKind;
   payload: Record<string, unknown>;
+}
+
+/**
+ * What "sign out everywhere" got out of the network. Only `revoked` means the network confirmed
+ * the session is invalid; `requested` means the call was accepted but a copied session might
+ * still work; `failed` is reported as it came back, never rounded up. `unsupported` is a network
+ * with no session to end (Email).
+ */
+export type SessionRevokeStatus = 'revoked' | 'requested' | 'failed' | 'unsupported';
+
+export interface SessionRevokeOutcome {
+  status: SessionRevokeStatus;
+  /** The sentence to show. Written by the connector so no provider's wording is invented here. */
+  message: string;
+}
+
+/** A warning that another client used this account's session, or the network ended it. */
+export interface SessionAlert {
+  accountId: string;
+  /** `whatsapp_stream_replaced`, `whatsapp_logged_out`, `telegram_session_ended`. */
+  alert: string;
+  message: string;
 }
 
 export interface Workspace {
@@ -642,7 +863,13 @@ export interface AppConfig {
     link_previews?: boolean;
     /** Fetch a small OpenStreetMap image for shared locations (default on). */
     map_tiles?: boolean;
+    /** Load remote images inside HTML emails (default off). */
+    email_remote_images?: boolean;
+    /** Senders whose images always load, unless the mail fails DMARC. */
+    email_image_senders?: string[];
   };
+  /** Seconds a sent email is held so it can be taken back; 0 sends at once. */
+  email_undo_send_seconds?: number;
   sleep: {
     enabled: boolean;
     after_minutes: number;
@@ -665,6 +892,7 @@ export interface AppConfig {
 }
 
 export interface AccountPatch {
+  mail_sync_months?: number;
   accent_color?: string;
   name?: string;
   muted?: boolean;

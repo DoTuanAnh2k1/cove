@@ -24,6 +24,7 @@ Shuttle integrates with separate connector backends (GOWA, TDLib, signal-cli, Py
 | Embedded CPython (python-build-standalone) | MPL-2.0 / PSF | downloaded on demand when needed |
 | GOWA / TDLib | MIT / BSL-1.0 | downloaded on demand when adding WhatsApp / Telegram |
 | fbchat, instagrapi | BSD-3-Clause / MIT | downloaded on demand (Messenger / Instagram) |
+| ntgcalls | LGPL-3.0 | downloaded on demand when adding Telegram; loaded by the connector process, not linked into the app |
 
 Full credits: [ATTRIBUTION.md](../ATTRIBUTION.md) and **Settings → Attributions** in the app.
 
@@ -36,6 +37,16 @@ There is no better maintained open option for Signal in a local sidecar today, s
 Shuttle's own GitHub releases host the signal-cli component, so the project is a distributor and must meet GPL-3.0: keep the license text and copyright notices, and make the corresponding source for the exact version shipped available. Upstream source: [github.com/AsamK/signal-cli](https://github.com/AsamK/signal-cli). License text is included in the Shuttle installer under `licenses/signal-cli-GPL-3.0.txt`. Anyone who re-hosts the component takes on the same duties.
 
 Shuttle and the GPL signal-cli sidecar stay separate programs that talk over JSON-RPC; each license applies to its own program.
+
+## WhatsApp calls (GOWA patch 0004)
+
+The patched GOWA binary links **meowcaller** (MIT, [purpshell/meowcaller](https://github.com/purpshell/meowcaller)), a pure-Go WhatsApp VoIP library, on **hypermeow** (MPL-2.0 fork of whatsmeow with MIT additions, [polymorfa/hypermeow](https://github.com/polymorfa/hypermeow)). Its transitive dependencies include pion RTP/DTLS/SCTP/Opus packages (MIT), `go-mp3` (MIT), `zerolog` (MIT), `protobuf` (BSD-3-Clause), `edwards25519` (BSD-3-Clause) and the libsignal-protocol-go fork (GPL-3.0, the same Signal protocol library GOWA already linked through `go.mau.fi/libsignal`). It is built from source into the same MIT-licensed GOWA component; the GOWA binary is distributed separately from Shuttle, like TDLib and signal-cli. The build copies meowcaller locally and applies Shuttle's small MIT-licensed patch `connectors/gowa/meowcaller-video-nal.patch` (RFC 6184 per-NAL H.264 packetization and explicit video-upgrade reject/cancel methods). Audio capture/playback and video encoding/decoding happen in the Shuttle webview with standard browser APIs, not a linked native audio library. Screen-sharing fallback runs `ffmpeg` as a separate downloaded/installed helper process, not linked into Shuttle or GOWA. See `connectors/gowa/patches/0004-shuttle-calls.patch`.
+
+## ntgcalls (LGPL-3.0)
+
+Telegram audio and video calls use **ntgcalls** (LGPL-3.0, [pytgcalls/ntgcalls](https://github.com/pytgcalls/ntgcalls)). It is a compiled Python extension module, so it cannot be linked into the Rust binary, and it is not: it ships as its own component (`python:deps:telegram-calls`), is downloaded on demand for the platform and CPython version that needs it, and is loaded inside the connector process. That process is a separate program that talks to the core over a stdin/stdout JSON protocol.
+
+LGPL-3.0 permits this because the library stays a separate, replaceable file in `components/python-deps/telegram-calls/` with its own license text, and upstream source for the exact version is public. The commercial license does not cover it; whoever redistributes that component keeps the LGPL-3.0 duties. Details and the redistribution checklist are in [ATTRIBUTION.md](../ATTRIBUTION.md#telegram-calls--ntgcalls).
 
 ## Contributing
 

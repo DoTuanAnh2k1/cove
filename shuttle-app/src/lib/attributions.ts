@@ -67,6 +67,18 @@ export const ATTRIBUTION_SECTIONS: AttributionSection[] = [
         url: 'https://github.com/kazuhikoarase/qrcode-generator',
       },
       {
+        name: 'libphonenumber-js',
+        role: 'Parses international phone numbers for the chat header country',
+        license: 'MIT',
+        url: 'https://github.com/catamphetamine/libphonenumber-js',
+      },
+      {
+        name: 'countries-and-timezones',
+        role: 'Country names and IANA timezones for the chat header local time',
+        license: 'MIT',
+        url: 'https://github.com/manuelmhtr/countries-and-timezones',
+      },
+      {
         name: 'Rust ecosystem',
         role: 'Core app (rusqlite, tokio, serde, keyring, age, notify-rust, …)',
         license: 'MIT, Apache-2.0, BSD, ISC, Zlib, MPL-2.0 and others (per crate)',
@@ -119,10 +131,10 @@ export const ATTRIBUTION_SECTIONS: AttributionSection[] = [
         notes: 'Unofficial Meta API — use at your own risk',
       },
       {
-        name: 'Python standard library',
-        role: 'Email IMAP/SMTP connector',
-        license: 'PSF License',
-        url: 'https://docs.python.org/3/license.html',
+        name: 'Pimalaya IO',
+        role: 'Email via IMAP, SMTP, Gmail and Microsoft Graph',
+        license: 'MIT OR Apache-2.0',
+        url: 'https://github.com/pimalaya/io-email',
       },
     ],
   },

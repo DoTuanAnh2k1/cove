@@ -1,0 +1,2151 @@
+diff --git a/src/cmd/rest.go b/src/cmd/rest.go
+index b080674..3e2c920 100644
+--- a/src/cmd/rest.go
++++ b/src/cmd/rest.go
+@@ -102,6 +102,12 @@ func restServer(_ *cobra.Command, _ []string) {
+ 		return c.Status(http.StatusServiceUnavailable).SendString("Service Unavailable")
+ 	})
+ 
++	// Shuttle call media websocket: a browser WebSocket cannot send the REST
++	// Basic Auth header, so it authenticates with the random per-call token in
++	// the call event. It must precede both the global Basic Auth middleware and
++	// the browser origin guard (the Tauri webview's origin is not a GOWA UI).
++	app.Get("/shuttle/call/media", rest.ShuttleCallMediaSocket)
++
+ 	// Chatwoot webhook - registered BEFORE basic auth middleware so Chatwoot can
+ 	// reach it. The handler rejects an empty effective secret unless
+ 	// CHATWOOT_WEBHOOK_ALLOW_UNSIGNED is set. It is shared with the
+@@ -179,6 +185,7 @@ func restServer(_ *cobra.Command, _ []string) {
+ 		rest.InitRestGroup(r, groupUsecase)
+ 		rest.InitRestNewsletter(r, newsletterUsecase)
+ 		rest.InitRestShuttleStore(r)
++		rest.InitRestShuttleCall(r)
+ 		websocket.RegisterRoutes(r, appUsecase)
+ 	}
+ 
+diff --git a/src/go.mod b/src/go.mod
+index 345fb77..5893de8 100644
+--- a/src/go.mod
++++ b/src/go.mod
+@@ -23,21 +23,29 @@ require (
+ 	github.com/spf13/viper v1.21.0
+ 	github.com/stretchr/testify v1.12.1
+ 	github.com/valyala/fasthttp v1.81.0
+-	go.mau.fi/libsignal v0.2.3
+-	go.mau.fi/whatsmeow v0.0.0-20261202155347-f9f3b1a41006
+ 	golang.org/x/image v0.48.0
+ 	golang.org/x/net v0.63.0
+ 	google.golang.org/protobuf v1.36.12
+ 	modernc.org/sqlite v1.64.0
+ )
+ 
++require (
++	github.com/cloudflare/circl v1.6.5 // indirect
++	github.com/hajimehoshi/go-mp3 v0.3.4 // indirect
++	github.com/pion/datachannel v1.6.0 // indirect
++	github.com/pion/dtls/v3 v3.1.2 // indirect
++	github.com/pion/logging v0.2.4 // indirect
++	github.com/pion/opus v0.1.0 // indirect
++	github.com/pion/randutil v0.1.0 // indirect
++	github.com/pion/sctp v1.9.4 // indirect
++	github.com/pion/transport/v4 v4.0.1 // indirect
++)
++
+ require (
+ 	filippo.io/edwards25519 v1.2.0 // indirect
+ 	github.com/andybalholm/cascadia v1.3.5 // indirect
+ 	github.com/asaskevich/govalidator v0.0.0-20230301143203-a9d515a09cc2 // indirect
+-	github.com/beeper/argo-go v1.1.2 // indirect
+ 	github.com/coder/websocket v1.8.15 // indirect
+-	github.com/elliotchance/orderedmap/v3 v3.2.0 // indirect
+ 	github.com/fsnotify/fsnotify v1.10.1 // indirect
+ 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
+ 	github.com/gofiber/schema v1.11.1 // indirect
+@@ -51,6 +59,9 @@ require (
+ 	github.com/pelletier/go-toml/v2 v2.4.3 // indirect
+ 	github.com/petermattis/goid v0.0.0-20261202000921-637b57f4e54c // indirect
+ 	github.com/philhofer/fwd v1.2.1 // indirect
++	github.com/polymorfa/hypermeow v0.0.0-20261221141218-16af0ec7cff6
++	github.com/polymorfa/libsignal-protocol-go v0.2.3-0.20261204115741-f1acc0eb51ba
++	github.com/purpshell/meowcaller v0.0.0-20261208073839-59cb69003f2b
+ 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
+ 	github.com/rs/zerolog v1.35.1 // indirect
+ 	github.com/sagikazarmark/locafero v0.12.0 // indirect
+@@ -61,7 +72,6 @@ require (
+ 	github.com/subosito/gotenv v1.6.0 // indirect
+ 	github.com/tinylib/msgp v1.6.5 // indirect
+ 	github.com/valyala/bytebufferpool v1.0.0 // indirect
+-	github.com/vektah/gqlparser/v2 v2.5.64 // indirect
+ 	github.com/yosida95/uritemplate/v3 v3.0.2 // indirect
+ 	go.mau.fi/util v0.11.1 // indirect
+ 	go.yaml.in/yaml/v3 v3.0.6 // indirect
+diff --git a/src/go.sum b/src/go.sum
+index 3f23db8..fab60c2 100644
+--- a/src/go.sum
++++ b/src/go.sum
+@@ -4,14 +4,12 @@ github.com/DATA-DOG/go-sqlmock v1.5.2 h1:OcvFkGmslmlZibjAjaHm3L//6LiuBgolP7Oputl
+ github.com/DATA-DOG/go-sqlmock v1.5.2/go.mod h1:88MAG/4G7SMwSE3CeA0ZKzrT5CiOU3OJ+JlNzwDqpNU=
+ github.com/PuerkitoBio/goquery v1.14.0 h1:kfHPaR71dOh6TD4SS4g2bjN1MTYx8nUdLzb1xcJbiTU=
+ github.com/PuerkitoBio/goquery v1.14.0/go.mod h1:XUxFiysSccNd2XFo0qKyhEzGlshiP21eN+7JgWvXWQc=
+-github.com/agnivade/levenshtein v1.2.2 h1:fI8RgiztYX1Nn5pBHHqQ9EMCCklhrmXqPRIedFmx5M4=
+-github.com/agnivade/levenshtein v1.2.2/go.mod h1:QVVI16kDrtSuwcpd0p1+xMC6Z/VfhtCyDIjcwga4/DU=
+ github.com/andybalholm/cascadia v1.3.5 h1:RLjq12WJy58dN6eCIQrz0bAGZkztHWsEPFxP53Y7Ms8=
+ github.com/andybalholm/cascadia v1.3.5/go.mod h1:BLRmbRjpEtNKieZOCCvYj4RqN+KRA41GBe/5O+G93kM=
+ github.com/asaskevich/govalidator v0.0.0-20230301143203-a9d515a09cc2 h1:DklsrG3dyBCFEj5IhUbnKptjxatkF07cF2ak3yi77so=
+ github.com/asaskevich/govalidator v0.0.0-20230301143203-a9d515a09cc2/go.mod h1:WaHUgvxTVq04UNunO+XhnAqY/wQc+bxr74GqbsZ/Jqw=
+-github.com/beeper/argo-go v1.1.2 h1:UQI2G8F+NLfGTOmTUI0254pGKx/HUU/etbUGTJv91Fs=
+-github.com/beeper/argo-go v1.1.2/go.mod h1:M+LJAnyowKVQ6Rdj6XYGEn+qcVFkb3R/MUpqkGR0hM4=
++github.com/cloudflare/circl v1.6.5 h1:O64F26HEqNhznd/hrC5KZXVKYuKM2rx4deZDTc4ihQA=
++github.com/cloudflare/circl v1.6.5/go.mod h1:h5LNyxAc5nTue9DS5jT+48en2PSDYt3zdGnz5OstK6c=
+ github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNUA=
+ github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
+ github.com/cpuguy83/go-md2man/v2 v2.0.6/go.mod h1:oOW0eioCTA6cOiMLiUPZOpcVxMig6NIQQ7OS05n1F4g=
+@@ -21,8 +19,6 @@ github.com/dlclark/regexp2 v1.11.0 h1:G/nrcoOa7ZXlpoa/91N3X7mM3r8eIlMBBJZvsz/mxK
+ github.com/dlclark/regexp2 v1.11.0/go.mod h1:DHkYz0B9wPfa6wondMfaivmHpzrQ3v9q8cnmRbL6yW8=
+ github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2xWg=
+ github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
+-github.com/elliotchance/orderedmap/v3 v3.2.0 h1:yP5YEA2rjNF8SZUBinTRRGbRzTTohdCEG0TdMXjk/sc=
+-github.com/elliotchance/orderedmap/v3 v3.2.0/go.mod h1:G+Hc2RwaZvJMcS4JpGCOyViCnGeKf0bTYCGTO4uhjSo=
+ github.com/fasthttp/websocket v1.5.12 h1:e4RGPpWW2HTbL3zV0Y/t7g0ub294LkiuXXUuTOUInlE=
+ github.com/fasthttp/websocket v1.5.12/go.mod h1:I+liyL7/4moHojiOgUOIKEWm9EIxHqxZChS+aMFltyg=
+ github.com/frankban/quicktest v1.14.6 h1:7Xjx+VpznH+oBnejlPUj8oUpdxnVs4f8XU8WnHkI4W8=
+@@ -51,6 +47,9 @@ github.com/google/pprof v0.0.0-20261016150608-1facf8f91b50 h1:PlNWJRxu5APSV0pWqf
+ github.com/google/pprof v0.0.0-20261016150608-1facf8f91b50/go.mod h1:yUo1AMMpsPIDFGuwDK8nLcf8+vvAd5l2O6JDZ6hpwrM=
+ github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
+ github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
++github.com/hajimehoshi/go-mp3 v0.3.4 h1:NUP7pBYH8OguP4diaTZ9wJbUbk3tC0KlfzsEpWmYj68=
++github.com/hajimehoshi/go-mp3 v0.3.4/go.mod h1:fRtZraRFcWb0pu7ok0LqyFhCUrPeMsGRSVop0eemFmo=
++github.com/hajimehoshi/oto/v2 v2.3.1/go.mod h1:seWLbgHH7AyUMYKfKYT9pg7PhUu9/SisyJvNTT+ASQo=
+ github.com/hashicorp/golang-lru/v2 v2.0.7 h1:a+bsQ5rvGLjzHuww6tVxozPZFVghXaHOwFs4luLUK2k=
+ github.com/hashicorp/golang-lru/v2 v2.0.7/go.mod h1:QeFd9opnmA6QUJc5vARoKUSoFhyfM2/ZepoAG6RGpeM=
+ github.com/inconshreveable/mousetrap v1.1.0 h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2s0bqwp9tc8=
+@@ -82,6 +81,26 @@ github.com/petermattis/goid v0.0.0-20261202000921-637b57f4e54c h1:HW1O8Wud46Uasq
+ github.com/petermattis/goid v0.0.0-20261202000921-637b57f4e54c/go.mod h1:pxMtw7cyUw6B2bRH0ZBANSPg+AoSud1I1iyJHI69jH4=
+ github.com/philhofer/fwd v1.2.1 h1:UtpS73q8bFgy/yH3gCq8LSNvj5gv/FowNOiWZa7uKwQ=
+ github.com/philhofer/fwd v1.2.1/go.mod h1:RqIHx9QI14HlwKwm98g9Re5prTQ6LdeRQn+gXJFxsJM=
++github.com/pion/datachannel v1.6.0 h1:XecBlj+cvsxhAMZWFfFcPyUaDZtd7IJvrXqlXD/53i0=
++github.com/pion/datachannel v1.6.0/go.mod h1:ur+wzYF8mWdC+Mkis5Thosk+u/VOL287apDNEbFpsIk=
++github.com/pion/dtls/v3 v3.1.2 h1:gqEdOUXLtCGW+afsBLO0LtDD8GnuBBjEy6HRtyofZTc=
++github.com/pion/dtls/v3 v3.1.2/go.mod h1:Hw/igcX4pdY69z1Hgv5x7wJFrUkdgHwAn/Q/uo7YHRo=
++github.com/pion/logging v0.2.4 h1:tTew+7cmQ+Mc1pTBLKH2puKsOvhm32dROumOZ655zB8=
++github.com/pion/logging v0.2.4/go.mod h1:DffhXTKYdNZU+KtJ5pyQDjvOAh/GsNSyv1lbkFbe3so=
++github.com/pion/opus v0.1.0 h1:GgK/a3DNDrffKjUFsK39rZKqfv7bQ2S2eqRKt0BnqAE=
++github.com/pion/opus v0.1.0/go.mod h1:t5Xog2n682JnawoykACE6nKVmupFvmJvkpM7x6bTv6g=
++github.com/pion/randutil v0.1.0 h1:CFG1UdESneORglEsnimhUjf33Rwjubwj6xfiOXBa3mA=
++github.com/pion/randutil v0.1.0/go.mod h1:XcJrSMMbbMRhASFVOlj/5hQial/Y8oH/HVo7TBZq+j8=
++github.com/pion/sctp v1.9.4 h1:cMxEu0F5tbP4qH07bKf1Zjf4rUih9LIo0qQt424e258=
++github.com/pion/sctp v1.9.4/go.mod h1:N20Dq6LY+JvJDAh9VVh1JELngb2rQ8dPgds5yBWiPgw=
++github.com/pion/transport/v4 v4.0.1 h1:sdROELU6BZ63Ab7FrOLn13M6YdJLY20wldXW2Cu2k8o=
++github.com/pion/transport/v4 v4.0.1/go.mod h1:nEuEA4AD5lPdcIegQDpVLgNoDGreqM/YqmEx3ovP4jM=
++github.com/polymorfa/hypermeow v0.0.0-20261221141218-16af0ec7cff6 h1:08QMWy5pJ3uLeh6wsEr/eBZnzGEBbb39l8LNW588JSE=
++github.com/polymorfa/hypermeow v0.0.0-20261221141218-16af0ec7cff6/go.mod h1:r81vcwszwwwFxJKWi+3iiEk2Gy+rLYaZ96S/R5uxho4=
++github.com/polymorfa/libsignal-protocol-go v0.2.3-0.20261204115741-f1acc0eb51ba h1:RRca66tUEYSoczu9tHcpBux+VUum8IaeykyKoi6++Vo=
++github.com/polymorfa/libsignal-protocol-go v0.2.3-0.20261204115741-f1acc0eb51ba/go.mod h1:B5KZPsgswdf1eCvC+PZ7z45g5OECgqy6Zb0o7I5CcNQ=
++github.com/purpshell/meowcaller v0.0.0-20261208073839-59cb69003f2b h1:0YCUN+jg9LLzsQDqrxUPogiO3WCAWLdNacQu8hrP1yM=
++github.com/purpshell/meowcaller v0.0.0-20261208073839-59cb69003f2b/go.mod h1:f6pCb0y+awhe7ZsbB+3uisWL0RVSqGn08VpXT4a8ZI4=
+ github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec h1:W09IVJc94icq4NjY3clb7Lk8O1qJ8BdBEF8z0ibU0rE=
+ github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec/go.mod h1:qqbHyh8v60DhA7CoWK5oRCqLrMHRGoxYCSS9EjAz6Eo=
+ github.com/rogpeppe/go-internal v1.14.1 h1:UQB4HGPB6osV0SQTLymcB4TgvyWu6ZyliaW0tI/otEQ=
+@@ -122,18 +141,12 @@ github.com/valyala/bytebufferpool v1.0.0 h1:GqA5TC/0021Y/b9FG4Oi9Mr3q7XYx6Kllzaw
+ github.com/valyala/bytebufferpool v1.0.0/go.mod h1:6bBcMArwyJ5K/AmCkWv1jt77kVWyCJ6HpOuEn7z0Csc=
+ github.com/valyala/fasthttp v1.81.0 h1:/mTcnzriVgu17nQU2yKQp0Z53EQcmP6mmH4DNuUC0Eo=
+ github.com/valyala/fasthttp v1.81.0/go.mod h1:dP2CcfIhdN6jmScbPXp6gQvSky6pe0gPT5Lybo9SBIE=
+-github.com/vektah/gqlparser/v2 v2.5.64 h1:N32yM6hQ6Kd5RdjCCEJsUrbCebVoA9yLLMOIa88Mkk0=
+-github.com/vektah/gqlparser/v2 v2.5.64/go.mod h1:nILRSUbsWDTuf8hSmAgFxuYh0SaMZdkvl6JSEbkJX8g=
+ github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
+ github.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=
+ github.com/yosida95/uritemplate/v3 v3.0.2 h1:Ed3Oyj9yrmi9087+NczuL5BwkIc4wvTb5zIM+UJPGz4=
+ github.com/yosida95/uritemplate/v3 v3.0.2/go.mod h1:ILOh0sOhIJR3+L/8afwt/kE++YT040gmv5BQTMR2HP4=
+-go.mau.fi/libsignal v0.2.3 h1:kSN5CEcW0DhKWqAo/bsBcQvlv0+MRz/x1tYbA+kuA8w=
+-go.mau.fi/libsignal v0.2.3/go.mod h1:FyLu6+l3LSljimq16QFkLnC6PHsPYtn+B80R6JkTH70=
+ go.mau.fi/util v0.11.1 h1:TOxiPZ0XLkpp3CBItIocTnW6rBsGv4fVLa70iBMTXh0=
+ go.mau.fi/util v0.11.1/go.mod h1:663DkAQb9DjC+SBu+IPK73RgFg0QwLy/R9dN3IAvSI8=
+-go.mau.fi/whatsmeow v0.0.0-20261202155347-f9f3b1a41006 h1:qm8dH3ppx3H6ZdqooLaFd+Kdq7g/8F9lOErR3ljph2k=
+-go.mau.fi/whatsmeow v0.0.0-20261202155347-f9f3b1a41006/go.mod h1:UKPKm+xfnWFYwiLWl+P23/D7gJhTdhmu4JxN21nV9vA=
+ go.yaml.in/yaml/v3 v3.0.4/go.mod h1:DhzuOOF2ATzADvBadXxruRBLzYTpT36CKvDb3+aBEFg=
+ go.yaml.in/yaml/v3 v3.0.6 h1:zcDfvjXEqTQmpjniUBLc91xYJMB2c4QOFxEF/LCEckM=
+ go.yaml.in/yaml/v3 v3.0.6/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
+@@ -150,11 +163,14 @@ golang.org/x/net v0.63.0 h1:HCoTmNh9EpD1PpK8gBNFY4gcTY4N+KQEO8ylfIKqFJ0=
+ golang.org/x/net v0.63.0/go.mod h1:15JLg3IX1bLjHK264EZQEbIpTiR/KVLuo9CTRWd0pig=
+ golang.org/x/sync v0.25.0 h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=
+ golang.org/x/sync v0.25.0/go.mod h1:sUUOizhqBxiL6pEWpqNLUiaJn1ShEbZ6BBqskPbjZm0=
++golang.org/x/sys v0.0.0-20220712014510-0a85c31ab51e/go.mod h1:oPkhp1MJrh7nUepCBck5+mAzfO9JrbApNNgaTdGDITg=
+ golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
+ golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=
+ golang.org/x/text v0.3.0/go.mod h1:NqM8EUOU14njkJ3fqMW+pc6Ldnwhi/IjpwHt7yyuwOQ=
+ golang.org/x/text v0.44.0 h1:YItdp/mQNGnsmrgpcdA5yQ3bnRxCfo/Tj/iByGW9GGo=
+ golang.org/x/text v0.44.0/go.mod h1:S4FR1waQ9LbjQTls97SyRjDaUUVkaM+cXwwuG/G+MwY=
++golang.org/x/time v0.10.0 h1:3usCWA8tQn0L8+hFJQNgzpWbd89begxN66o1Ojdn5L4=
++golang.org/x/time v0.10.0/go.mod h1:3BpzKBy/shNhVucY/MWOyx10tF3SFh9QdLuxbVysPQM=
+ golang.org/x/tools v0.53.1-0.20261126161324-9b1bd87ef490 h1:jMAfiKuKkjb76e+fWcp/g6N9v8qK4dyzRSZVVkt+8Fg=
+ golang.org/x/tools v0.53.1-0.20261126161324-9b1bd87ef490/go.mod h1:vg+Vrb7y5mTTtxZLTdbTK8G745wcaLcsCtgCWgQONCI=
+ google.golang.org/protobuf v1.36.12 h1:pJOKDDOyeXErUroCihFAd5LQuwXBSpVnKGrj5o/fwxc=
+diff --git a/src/infrastructure/whatsapp/client_events.go b/src/infrastructure/whatsapp/client_events.go
+index 307a80a..e25dc31 100644
+--- a/src/infrastructure/whatsapp/client_events.go
++++ b/src/infrastructure/whatsapp/client_events.go
+@@ -51,6 +51,11 @@ func (m *DeviceManager) attachClientLocked(instance *DeviceInstance, client *wha
+ 		instance.SetClient(client)
+ 		instance.UpdateStateFromClient()
+ 	}
++	if client != nil {
++		// A client created for the global/default slot can move into a named
++		// device slot; refresh the device id Shuttle call events carry.
++		RefreshShuttleCallDeviceID(instance.ID(), client)
++	}
+ 	instance.SetOnLoggedOut(func(deviceID string) {
+ 		if deviceID == "" {
+ 			m.mu.Lock()
+diff --git a/src/infrastructure/whatsapp/device_manager.go b/src/infrastructure/whatsapp/device_manager.go
+index 219b4c1..6caeb96 100644
+--- a/src/infrastructure/whatsapp/device_manager.go
++++ b/src/infrastructure/whatsapp/device_manager.go
+@@ -855,6 +855,9 @@ func (m *DeviceManager) EnsureClient(ctx context.Context, deviceID string) (*Dev
+ 	}
+ 
+ 	client.AddEventHandler(m.eventHandler(client))
++	// Install Shuttle's call engine before this client is connected. Calls run on
++	// the account's existing linked device, not a second WhatsApp Web login.
++	AttachShuttleCalls(deviceID, client)
+ 	m.mu.Lock()
+ 	m.attachClientLocked(inst, client)
+ 	m.mu.Unlock()
+diff --git a/src/infrastructure/whatsapp/event_call.go b/src/infrastructure/whatsapp/event_call.go
+index 9b8cd2a..b97e39a 100644
+--- a/src/infrastructure/whatsapp/event_call.go
++++ b/src/infrastructure/whatsapp/event_call.go
+@@ -14,6 +14,14 @@ import (
+ 
+ // handleCallOffer handles incoming call events and optionally auto-rejects them
+ func handleCallOffer(ctx context.Context, evt *events.CallOffer, chatStorageRepo domainChatStorage.IChatStorageRepository, deviceID string, client *whatsmeow.Client) {
++	// When Shuttle's call engine is attached it owns the offer: it answers or
++	// declines the call and emits call.state events to the connector. The old
++	// webhook only reported the ring and could never accept or carry media.
++	if shuttleCallEngineAttached(client) {
++		logrus.WithField("call_id", evt.CallID).WithField("device_id", deviceID).
++			Debug("Offer handled by Shuttle's call engine; legacy call.offer webhook skipped")
++		return
++	}
+ 	logrus.Infof("Incoming call from %s (CallID: %s)", evt.CallCreator.String(), evt.CallID)
+ 
+ 	// Auto-reject call if configured
+diff --git a/src/infrastructure/whatsapp/init.go b/src/infrastructure/whatsapp/init.go
+index a50ecf4..97eef67 100644
+--- a/src/infrastructure/whatsapp/init.go
++++ b/src/infrastructure/whatsapp/init.go
+@@ -123,6 +123,9 @@ func InitWaCLI(ctx context.Context, storeContainer, keysStoreContainer *sqlstore
+ 	dm := InitializeDeviceManager(storeContainer, keysStoreContainer, chatStorageRepo)
+ 	dm.EnsureDefault(instance)
+ 	client.AddEventHandler(dm.eventHandler(client))
++	// Install Shuttle's call engine before the client connects: meowcaller
++	// intercepts raw call/ack nodes as the socket starts receiving them.
++	AttachShuttleCalls(instanceID, client)
+ 
+ 	globalStateMu.Lock()
+ 	cli = client
+diff --git a/src/infrastructure/whatsapp/newsletter_live_updates_test.go b/src/infrastructure/whatsapp/newsletter_live_updates_test.go
+index 176f03d..298f2f0 100644
+--- a/src/infrastructure/whatsapp/newsletter_live_updates_test.go
++++ b/src/infrastructure/whatsapp/newsletter_live_updates_test.go
+@@ -326,7 +326,9 @@ func registeredNewsletterEventHandler(t *testing.T, client *whatsmeow.Client) fu
+ 	t.Helper()
+ 	handlers := reflect.ValueOf(client).Elem().FieldByName("eventHandlers")
+ 	require.True(t, handlers.IsValid())
+-	require.Equal(t, 1, handlers.Len(), "client must register exactly one event handler")
++	// The first handler is GOWA's device event handler; AttachShuttleCalls adds
++	// a second one for the native call engine.
++	require.Equal(t, 2, handlers.Len(), "client must register GOWA and Shuttle call handlers")
+ 	field := handlers.Index(0).FieldByName("fn")
+ 	require.True(t, field.IsValid())
+ 	require.Equal(t, reflect.TypeOf((whatsmeow.EventHandlerWithSuccessStatus)(nil)), field.Type())
+diff --git a/src/infrastructure/whatsapp/shuttle_call_media.go b/src/infrastructure/whatsapp/shuttle_call_media.go
+new file mode 100644
+index 0000000..825a120
+--- /dev/null
++++ b/src/infrastructure/whatsapp/shuttle_call_media.go
+@@ -0,0 +1,415 @@
++package whatsapp
++
++// Broadcast hub and browser media bridge for a WhatsApp call. GOWA owns the
++// call and codecs; the Shuttle webview owns the OS audio and camera devices:
++//
++//   - binary tag 0x01: 16 kHz mono signed-16-bit PCM in 60 ms (960-sample) frames
++//   - binary tag 0x02: Annex-B H.264 access units
++//
++// Control messages are JSON text. Audio is captured with browser
++// echoCancellation and played through the same AudioContext, so the browser's
++// echo canceller has the playback reference it needs. Video is encoded and
++// decoded by WebCodecs in the webview. GOWA never opens an audio device.
++
++import (
++	"crypto/subtle"
++	"encoding/binary"
++	"encoding/json"
++	"errors"
++	"io"
++	"sync"
++	"time"
++
++	meowcaller "github.com/purpshell/meowcaller"
++)
++
++const (
++	// ShuttleCallMediaTagAudio marks a 16 kHz mono s16le PCM frame in either direction.
++	ShuttleCallMediaTagAudio byte = 0x01
++	// ShuttleCallMediaTagVideo marks an Annex-B H.264 access unit in either direction.
++	ShuttleCallMediaTagVideo byte = 0x02
++
++	// One encoded 640x480 keyframe is tens of KiB. Four MiB leaves room for an
++	// unusually large IDR without letting a client submit an unbounded frame.
++	shuttleCallMaxVideoUnit = 4 << 20
++	// A 60 ms audio frame is 1920 bytes; 16 KiB allows for a generous sender.
++	shuttleCallMaxAudioUnit = 16 << 10
++	// The UI encodes at 15 fps, matching meowcaller's browser example. The
++	// duration advances the outgoing RTP timestamp; meowcaller uses it for the
++	// video sender's pacing.
++	shuttleCallVideoFrameStep = time.Second / 15
++)
++
++// Microphone frames waiting for the engine. Both sides run at one frame per
++// 60 ms, so whatever queues up stays as delay for the rest of the call.
++const shuttleCallMaxQueuedAudio = 3
++
++// shuttleBrowserAudioSource feeds the browser's microphone frames into
++// meowcaller's Player. When no frame is queued, returning an empty slice makes
++// the Player send silence while keeping the call alive.
++type shuttleBrowserAudioSource struct {
++	mu      sync.Mutex
++	frames  [][]float32
++	started bool
++	closed  bool
++}
++
++func newShuttleBrowserAudioSource() *shuttleBrowserAudioSource {
++	return &shuttleBrowserAudioSource{}
++}
++
++func (s *shuttleBrowserAudioSource) ReadFrame() ([]float32, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.closed {
++		return nil, io.EOF
++	}
++	if !s.started {
++		// What the microphone picked up before the media path opened is not part of the call.
++		s.started = true
++		s.frames = nil
++	}
++	if len(s.frames) == 0 {
++		return []float32{}, nil
++	}
++	frame := s.frames[0]
++	s.frames = s.frames[1:]
++	return frame, nil
++}
++
++func (s *shuttleBrowserAudioSource) push(frame []float32) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.closed {
++		return
++	}
++	if len(s.frames) >= shuttleCallMaxQueuedAudio {
++		s.frames = s.frames[1:]
++	}
++	s.frames = append(s.frames, frame)
++}
++
++func (s *shuttleBrowserAudioSource) Close() error {
++	s.mu.Lock()
++	s.closed = true
++	s.mu.Unlock()
++	return nil
++}
++
++type shuttleVideoHub struct {
++	mu       sync.Mutex
++	subs     map[*ShuttleCallMediaSession]struct{}
++	state    meowcaller.VideoState
++	hasState bool
++	closed   bool
++}
++
++func newShuttleVideoHub() *shuttleVideoHub {
++	return &shuttleVideoHub{subs: make(map[*ShuttleCallMediaSession]struct{})}
++}
++
++func (h *shuttleVideoHub) add(s *ShuttleCallMediaSession) bool {
++	if h == nil || s == nil {
++		return false
++	}
++	var snapshot [][]byte
++	h.mu.Lock()
++	if h.closed {
++		h.mu.Unlock()
++		return false
++	}
++	h.subs[s] = struct{}{}
++	// A reconnecting or newly opened webview gets the current peer camera
++	// state and is asked to produce a fresh keyframe right away.
++	if h.hasState {
++		if b, err := json.Marshal(shuttleVideoStateControl(h.state)); err == nil {
++			snapshot = append(snapshot, b)
++		}
++	}
++	if b, err := json.Marshal(shuttleVideoControl{Type: "video.keyframe"}); err == nil {
++		snapshot = append(snapshot, b)
++	}
++	h.mu.Unlock()
++	for _, payload := range snapshot {
++		s.enqueueControl(payload)
++	}
++	return true
++}
++
++func (h *shuttleVideoHub) remove(s *ShuttleCallMediaSession) {
++	if h == nil || s == nil {
++		return
++	}
++	h.mu.Lock()
++	delete(h.subs, s)
++	h.mu.Unlock()
++}
++
++func (h *shuttleVideoHub) setState(state meowcaller.VideoState) {
++	if h == nil {
++		return
++	}
++	h.mu.Lock()
++	h.state = state
++	h.hasState = true
++	h.mu.Unlock()
++}
++
++// clearUpgrade drops a pending incoming video-upgrade request after the local
++// side answers it (accept or reject), so the browser prompt disappears even
++// before the peer's next video stanza arrives.
++func (h *shuttleVideoHub) clearUpgrade() {
++	if h == nil {
++		return
++	}
++	h.mu.Lock()
++	if !h.hasState || !h.state.Upgrade {
++		h.mu.Unlock()
++		return
++	}
++	h.state.Upgrade = false
++	h.state.Raw = 0
++	raw, err := json.Marshal(shuttleVideoStateControl(h.state))
++	if err != nil {
++		h.mu.Unlock()
++		return
++	}
++	subs := make([]*ShuttleCallMediaSession, 0, len(h.subs))
++	for s := range h.subs {
++		subs = append(subs, s)
++	}
++	h.mu.Unlock()
++	for _, s := range subs {
++		s.enqueueControl(raw)
++	}
++}
++
++// deliver copies one peer H.264 access unit to every attached webview. A slow
++// client drops the frame rather than delaying the call.
++func (h *shuttleVideoHub) deliver(accessUnit []byte) {
++	if h == nil || len(accessUnit) == 0 {
++		return
++	}
++	packet := make([]byte, 1+len(accessUnit))
++	packet[0] = ShuttleCallMediaTagVideo
++	copy(packet[1:], accessUnit)
++	h.sendPacket(packet)
++}
++
++// deliverAudio sends one decoded 60 ms peer audio frame to every attached
++// webview as s16le PCM behind the audio tag.
++func (h *shuttleVideoHub) deliverAudio(frame []float32) {
++	if h == nil || len(frame) == 0 {
++		return
++	}
++	packet := make([]byte, 1+len(frame)*2)
++	packet[0] = ShuttleCallMediaTagAudio
++	for i, sample := range frame {
++		v := sample * 32768
++		switch {
++		case v > 32767:
++			v = 32767
++		case v < -32768:
++			v = -32768
++		}
++		binary.LittleEndian.PutUint16(packet[1+i*2:], uint16(int16(v)))
++	}
++	h.sendPacket(packet)
++}
++
++func (h *shuttleVideoHub) sendPacket(packet []byte) {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	if h.closed {
++		return
++	}
++	for s := range h.subs {
++		select {
++		case s.frames <- packet:
++		default:
++		}
++	}
++}
++
++func (h *shuttleVideoHub) broadcastControl(payload any) {
++	if h == nil {
++		return
++	}
++	raw, err := json.Marshal(payload)
++	if err != nil {
++		return
++	}
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	if h.closed {
++		return
++	}
++	for s := range h.subs {
++		s.enqueueControl(raw)
++	}
++}
++
++func (h *shuttleVideoHub) closeAll() {
++	if h == nil {
++		return
++	}
++	h.mu.Lock()
++	if h.closed {
++		h.mu.Unlock()
++		return
++	}
++	h.closed = true
++	subs := make([]*ShuttleCallMediaSession, 0, len(h.subs))
++	for s := range h.subs {
++		subs = append(subs, s)
++	}
++	h.subs = make(map[*ShuttleCallMediaSession]struct{})
++	h.mu.Unlock()
++	for _, s := range subs {
++		s.signalClosed()
++	}
++}
++
++type shuttleVideoControl struct {
++	Type        string `json:"type"`
++	State       int    `json:"state,omitempty"`
++	Active      bool   `json:"active,omitempty"`
++	Upgrade     bool   `json:"upgrade,omitempty"`
++	Orientation int    `json:"orientation,omitempty"`
++}
++
++func shuttleVideoStateControl(state meowcaller.VideoState) shuttleVideoControl {
++	return shuttleVideoControl{
++		Type:        "video.state",
++		State:       state.Raw,
++		Active:      state.Active,
++		Upgrade:     state.Upgrade,
++		Orientation: state.Orientation,
++	}
++}
++
++// ShuttleCallMediaSession is one browser WebSocket attached to a call. Frames
++// and Control are read by the WebSocket writer; WriteMedia feeds the browser's
++// audio PCM or encoded camera frames into meowcaller.
++type ShuttleCallMediaSession struct {
++	call      *shuttleCall
++	hub       *shuttleVideoHub
++	frames    chan []byte
++	control   chan []byte
++	closed    chan struct{}
++	closeOnce sync.Once
++}
++
++func newShuttleCallMediaSession(call *shuttleCall) *ShuttleCallMediaSession {
++	return &ShuttleCallMediaSession{
++		call:    call,
++		hub:     call.hub,
++		frames:  make(chan []byte, 128),
++		control: make(chan []byte, 16),
++		closed:  make(chan struct{}),
++	}
++}
++
++func (s *ShuttleCallMediaSession) enqueueControl(payload []byte) {
++	select {
++	case s.control <- payload:
++	default:
++		// Video state is a latest-wins hint; the next event refreshes it.
++	}
++}
++
++// Frames delivers tagged audio and video binary messages.
++func (s *ShuttleCallMediaSession) Frames() <-chan []byte { return s.frames }
++
++// Control delivers JSON video state and keyframe requests.
++func (s *ShuttleCallMediaSession) Control() <-chan []byte { return s.control }
++
++// Closed is closed when the call ends or the session is removed.
++func (s *ShuttleCallMediaSession) Closed() <-chan struct{} { return s.closed }
++
++func (s *ShuttleCallMediaSession) signalClosed() {
++	s.closeOnce.Do(func() { close(s.closed) })
++}
++
++// Close detaches this webview from the call's media hub.
++func (s *ShuttleCallMediaSession) Close() {
++	if s == nil {
++		return
++	}
++	s.hub.remove(s)
++	s.signalClosed()
++}
++
++// WriteAudio submits one s16le mono 16 kHz PCM frame from the browser microphone.
++func (s *ShuttleCallMediaSession) WriteAudio(pcm []byte) error {
++	if s == nil || s.call == nil {
++		return errors.New("call is not active")
++	}
++	if len(pcm) == 0 || len(pcm)%2 != 0 || len(pcm) > shuttleCallMaxAudioUnit {
++		return errors.New("invalid audio frame")
++	}
++	select {
++	case <-s.closed:
++		return errors.New("call has ended")
++	default:
++	}
++	s.call.mu.Lock()
++	source := s.call.audioSource
++	s.call.mu.Unlock()
++	if source == nil {
++		return errors.New("call audio is not ready")
++	}
++	frame := make([]float32, len(pcm)/2)
++	for i := range frame {
++		frame[i] = float32(int16(binary.LittleEndian.Uint16(pcm[i*2:]))) / 32768
++	}
++	source.push(frame)
++	return nil
++}
++
++// WriteVideo submits one browser-encoded Annex-B H.264 access unit.
++func (s *ShuttleCallMediaSession) WriteVideo(frame []byte) error {
++	if s == nil || s.call == nil || s.call.call == nil {
++		return errors.New("call is not active")
++	}
++	if len(frame) == 0 {
++		return errors.New("empty video frame")
++	}
++	if len(frame) > shuttleCallMaxVideoUnit {
++		return errors.New("video frame is too large")
++	}
++	select {
++	case <-s.closed:
++		return errors.New("call has ended")
++	default:
++	}
++	return s.call.call.SendVideoWithDuration(frame, shuttleCallVideoFrameStep)
++}
++
++// SubscribeShuttleCallMedia validates the per-call token and attaches one
++// browser WebSocket to that call's media hub.
++func SubscribeShuttleCallMedia(callID, token string) (*ShuttleCallMediaSession, bool) {
++	if callID == "" || token == "" {
++		return nil, false
++	}
++	shuttleCallsMu.Lock()
++	call := shuttleCallsByToken[token]
++	shuttleCallsMu.Unlock()
++	if call == nil || call.id != callID {
++		return nil, false
++	}
++	if subtle.ConstantTimeCompare([]byte(call.token), []byte(token)) != 1 {
++		return nil, false
++	}
++	call.mu.Lock()
++	ended := call.ended
++	call.mu.Unlock()
++	if ended || call.hub == nil {
++		return nil, false
++	}
++	session := newShuttleCallMediaSession(call)
++	if !call.hub.add(session) {
++		return nil, false
++	}
++	return session, true
++}
+diff --git a/src/infrastructure/whatsapp/shuttle_calls.go b/src/infrastructure/whatsapp/shuttle_calls.go
+new file mode 100644
+index 0000000..6f82d0c
+--- /dev/null
++++ b/src/infrastructure/whatsapp/shuttle_calls.go
+@@ -0,0 +1,1020 @@
++package whatsapp
++
++// Native WhatsApp audio and video calls for Shuttle. Meowcaller runs the
++// WhatsApp VoIP stack on the whatsmeow client GOWA already owns, so a call
++// uses the account's existing linked device instead of a second WhatsApp Web
++// login. GOWA exposes call control over /shuttle/call/* (device-scoped, like
++// /shuttle/store) and publishes call.state events over its websocket hub.
++// Control and codecs stay here; the camera and microphone belong to the
++// Shuttle webview, connected to the per-call /shuttle/call/media websocket
++// with a token. That lets the browser apply echo cancellation and WebCodecs.
++
++import (
++	"context"
++	"crypto/rand"
++	"encoding/base64"
++	"errors"
++	"fmt"
++	"os"
++	"strings"
++	"sync"
++	"time"
++
++	whatsmeow "github.com/polymorfa/hypermeow"
++	waBinary "github.com/polymorfa/hypermeow/binary"
++	"github.com/polymorfa/hypermeow/types"
++	"github.com/polymorfa/hypermeow/types/events"
++	meowcaller "github.com/purpshell/meowcaller"
++	"github.com/rs/zerolog"
++	"github.com/sirupsen/logrus"
++
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/ui/websocket"
++)
++
++const (
++	shuttleCallModeAudio = "audio"
++	shuttleCallModeVideo = "video"
++
++	shuttleCallDirectionInbound  = "inbound"
++	shuttleCallDirectionOutbound = "outbound"
++
++	shuttleCallPhaseRinging    = "ringing"
++	shuttleCallPhaseConnecting = "connecting"
++	shuttleCallPhaseConnected  = "connected"
++	shuttleCallPhaseEnded      = "ended"
++
++	// WhatsApp calls ring for about 45 seconds. An unanswered inbound call is
++	// declined on this timer so the caller is not left ringing if the person
++	// never touches the card and the caller's app does not cancel it.
++	shuttleCallRingTimeout = 45 * time.Second
++	// An unanswered outgoing call hangs up on its own; meowcaller has no such timer.
++	shuttleCallAnswerTimeout = 60 * time.Second
++	// How long a start/accept request may wait for the WhatsApp servers.
++	shuttleCallRequestTimeout = 25 * time.Second
++	// Per-call token lifetime is the call's lifetime; tokens are 24 random bytes.
++	shuttleCallTokenBytes = 24
++)
++
++// Call-state events go to every connected GOWA websocket client tagged with
++// the owning device id and JID; the Shuttle connector filters to its account.
++const shuttleCallEventCode = "call.state"
++
++type shuttleCallStateEvent struct {
++	DeviceID     string `json:"device_id"`
++	JID          string `json:"jid,omitempty"`
++	CallID       string `json:"call_id"`
++	ClientCallID string `json:"client_call_id,omitempty"`
++	Direction    string `json:"direction"`
++	Mode         string `json:"mode"`
++	Peer         string `json:"peer"`
++	PeerName     string `json:"peer_name,omitempty"`
++	Phase        string `json:"phase"`
++	Reason       string `json:"reason,omitempty"`
++	Message      string `json:"message,omitempty"`
++	Token        string `json:"token,omitempty"`
++	Video        bool   `json:"video,omitempty"`
++}
++
++var (
++	shuttleCallsMu       sync.Mutex
++	shuttleCallsByClient = make(map[*whatsmeow.Client]*shuttleCallManager)
++	shuttleCallsByToken  = make(map[string]*shuttleCall)
++)
++
++type shuttleCallManager struct {
++	mu       sync.Mutex
++	deviceID string
++	client   *whatsmeow.Client
++	mc       *meowcaller.Client
++	hookErr  error
++	calls    map[string]*shuttleCall
++	tokens   map[string]*shuttleCall
++}
++
++// shuttleEngineCall is the part of *meowcaller.Call the manager drives. Tests
++// substitute a fake to replay the engine's callbacks in any order.
++type shuttleEngineCall interface {
++	ID() string
++	State() meowcaller.CallPhase
++	IsVideo() bool
++	Answer() error
++	Reject() error
++	Hangup() error
++	SetMuted(muted bool) error
++	StartVideo() error
++	AcceptVideo() error
++	RejectVideo() error
++	CancelVideo() error
++	StopVideo() error
++	SetVideoEnabled(enabled bool) error
++	StartScreenShare(screenShareID *uint32) error
++	StopScreenShare() error
++	Play(src meowcaller.AudioSource) *meowcaller.Player
++	Receive(sink meowcaller.AudioSink)
++	ReceiveVideo(sink meowcaller.VideoSink)
++	SendVideoWithDuration(accessUnit []byte, duration time.Duration) error
++	OnReady(fn func())
++	OnEnd(fn func(reason string))
++	OnStateChange(fn func(meowcaller.CallPhase))
++	OnPeerAccept(fn func())
++	OnVideoState(fn func(meowcaller.VideoState))
++	OnVideoKeyframeRequest(fn func())
++}
++
++type shuttleCall struct {
++	mgr          *shuttleCallManager
++	call         shuttleEngineCall
++	id           string
++	direction    string
++	mode         string
++	peer         string
++	peerName     string
++	token        string
++	clientCallID string
++	hub          *shuttleVideoHub
++
++	mu sync.Mutex
++	// eventMu orders state events with the call's lifecycle, so an ended
++	// event can never be followed by a late connected event, and a ringing
++	// publish can never land after the call already ended.
++	eventMu     sync.Mutex
++	phase       string
++	ended       bool
++	reason      string
++	endOverride string
++	message     string
++	ringTimer   *time.Timer
++	audioSource *shuttleBrowserAudioSource
++	answered    bool
++	muted       bool
++	mediaOnce   sync.Once
++}
++
++// ShuttleCallStartResult is the REST response of POST /shuttle/call/start.
++type ShuttleCallStartResult struct {
++	CallID string `json:"call_id"`
++	Token  string `json:"token"`
++}
++
++// AttachShuttleCalls installs Shuttle's call engine on a whatsmeow client.
++// Call it before client.Connect: meowcaller intercepts the raw call/ack nodes
++// while the client is still disconnected. Calling it again for the same client
++// is safe and refreshes the device id.
++func AttachShuttleCalls(deviceID string, client *whatsmeow.Client) *shuttleCallManager {
++	if client == nil {
++		return nil
++	}
++	shuttleCallsMu.Lock()
++	if existing := shuttleCallsByClient[client]; existing != nil {
++		shuttleCallsMu.Unlock()
++		existing.setDeviceID(deviceID)
++		return existing
++	}
++	mgr := &shuttleCallManager{
++		deviceID: deviceID,
++		client:   client,
++		calls:    make(map[string]*shuttleCall),
++		tokens:   make(map[string]*shuttleCall),
++	}
++	mc := meowcaller.NewClient(client, meowcaller.WithLogger(shuttleCallLogger()))
++	mgr.mc = mc
++	mgr.hookErr = mc.HookError()
++	shuttleCallsByClient[client] = mgr
++	shuttleCallsMu.Unlock()
++	client.AddEventHandler(logShuttleCallEvent)
++
++	if mgr.hookErr != nil {
++		logrus.WithError(mgr.hookErr).WithField("device_id", deviceID).
++			Error("[SHUTTLE_CALL] WhatsApp calls are unavailable: the call adapter could not be installed")
++	} else {
++		logrus.WithField("device_id", deviceID).Info("[SHUTTLE_CALL] WhatsApp call engine attached")
++	}
++	mc.OnIncomingCall(mgr.onIncomingCall)
++	return mgr
++}
++
++// shuttleCallLogger surfaces meowcaller's sanitized lifecycle logs (offer,
++// accepted, relay allocation, media start, first RTP) in GOWA's stderr log.
++// Without it meowcaller is silent, and a call stuck before media has no trail.
++func shuttleCallLogger() zerolog.Logger {
++	return zerolog.New(os.Stderr).With().Timestamp().Str("component", "meowcaller").Logger().Level(zerolog.InfoLevel)
++}
++
++// logShuttleCallEvent records call signaling shapes that meowcaller does not
++// log, especially whether an inbound offer carried a relay block.
++func logShuttleCallEvent(evt any) {
++	switch ev := evt.(type) {
++	case *events.CallOffer:
++		if ev == nil {
++			return
++		}
++		logrus.WithFields(logrus.Fields{
++			"call_id":   ev.CallID,
++			"from":      ev.From.String(),
++			"creator":   ev.CallCreator.String(),
++			"group":     !ev.GroupJID.IsEmpty(),
++			"video":     shuttleNodeHasTag(ev.Data, "video"),
++			"has_relay": shuttleNodeHasTag(ev.Data, "relay"),
++			"children":  shuttleNodeChildTags(ev.Data),
++		}).Info("[SHUTTLE_CALL] inbound offer")
++	case *events.CallRelayLatency:
++		if ev == nil {
++			return
++		}
++		logrus.WithFields(logrus.Fields{
++			"call_id":   ev.CallID,
++			"has_relay": shuttleNodeHasTag(ev.Data, "relay"),
++			"children":  shuttleNodeChildTags(ev.Data),
++		}).Info("[SHUTTLE_CALL] relay latency")
++	case *events.CallTransport:
++		if ev == nil {
++			return
++		}
++		logrus.WithFields(logrus.Fields{
++			"call_id":   ev.CallID,
++			"has_relay": shuttleNodeHasTag(ev.Data, "relay"),
++			"children":  shuttleNodeChildTags(ev.Data),
++		}).Info("[SHUTTLE_CALL] transport")
++	case *events.CallAccept:
++		if ev == nil {
++			return
++		}
++		logrus.WithFields(logrus.Fields{
++			"call_id":   ev.CallID,
++			"has_relay": shuttleNodeHasTag(ev.Data, "relay"),
++			"children":  shuttleNodeChildTags(ev.Data),
++		}).Info("[SHUTTLE_CALL] accept received")
++	case *events.CallTerminate:
++		if ev == nil {
++			return
++		}
++		logrus.WithFields(logrus.Fields{
++			"call_id": ev.CallID,
++			"reason":  ev.Reason,
++		}).Info("[SHUTTLE_CALL] terminate received")
++	}
++}
++
++func shuttleNodeHasTag(node *waBinary.Node, tag string) bool {
++	if node == nil {
++		return false
++	}
++	if node.Tag == tag {
++		return true
++	}
++	kids := node.GetChildren()
++	for i := range kids {
++		if shuttleNodeHasTag(&kids[i], tag) {
++			return true
++		}
++	}
++	return false
++}
++
++func shuttleNodeChildTags(node *waBinary.Node) string {
++	if node == nil {
++		return ""
++	}
++	kids := node.GetChildren()
++	var tags []string
++	for i := range kids {
++		tags = append(tags, kids[i].Tag)
++	}
++	return strings.Join(tags, ",")
++}
++
++func shuttleCallManagerFor(client *whatsmeow.Client, deviceID string) *shuttleCallManager {
++	if client == nil {
++		return nil
++	}
++	shuttleCallsMu.Lock()
++	mgr := shuttleCallsByClient[client]
++	shuttleCallsMu.Unlock()
++	if mgr != nil {
++		mgr.setDeviceID(deviceID)
++		return mgr
++	}
++	return AttachShuttleCalls(deviceID, client)
++}
++
++func (m *shuttleCallManager) setDeviceID(deviceID string) {
++	if m == nil || deviceID == "" {
++		return
++	}
++	m.mu.Lock()
++	m.deviceID = deviceID
++	m.mu.Unlock()
++}
++
++// RefreshShuttleCallDeviceID updates the device id on an already attached call
++// engine when a connected client moves to a named device slot.
++func RefreshShuttleCallDeviceID(deviceID string, client *whatsmeow.Client) {
++	if client == nil || deviceID == "" {
++		return
++	}
++	shuttleCallsMu.Lock()
++	mgr := shuttleCallsByClient[client]
++	shuttleCallsMu.Unlock()
++	if mgr != nil {
++		mgr.setDeviceID(deviceID)
++	}
++}
++
++func (m *shuttleCallManager) currentDeviceID() string {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	return m.deviceID
++}
++
++func (m *shuttleCallManager) selfJID() string {
++	if m == nil || m.client == nil || m.client.Store == nil || m.client.Store.ID == nil {
++		return ""
++	}
++	return m.client.Store.ID.ToNonAD().String()
++}
++
++// ShuttleCallStart places a 1:1 call on the account's existing WhatsApp device.
++// clientCallID is Shuttle's own call id (optional); it is echoed in events so
++// the connector can tie an event to the request before its HTTP response lands.
++func ShuttleCallStart(
++	ctx context.Context,
++	deviceID string,
++	client *whatsmeow.Client,
++	target string,
++	video bool,
++	clientCallID string,
++) (*ShuttleCallStartResult, error) {
++	target = strings.TrimSpace(target)
++	if target == "" || len(target) > 200 || strings.ContainsAny(target, "\r\n\t ") {
++		return nil, errors.New("that chat has no WhatsApp number to call")
++	}
++	mgr := shuttleCallManagerFor(client, deviceID)
++	if mgr == nil {
++		return nil, errors.New("WhatsApp is not connected")
++	}
++	if mgr.hookErr != nil {
++		return nil, fmt.Errorf("WhatsApp calls are unavailable in this build: %w", mgr.hookErr)
++	}
++	if client == nil || !client.IsLoggedIn() {
++		return nil, errors.New("WhatsApp is not logged in")
++	}
++
++	requestCtx, cancel := context.WithTimeout(ctx, shuttleCallRequestTimeout)
++	defer cancel()
++	mode := shuttleCallModeAudio
++	if video {
++		mode = shuttleCallModeVideo
++	}
++	call, err := mgr.mc.CallWithOptions(requestCtx, target, meowcaller.CallOptions{Video: video})
++	if err != nil {
++		return nil, fmt.Errorf("could not start the call: %w", err)
++	}
++
++	peerJID := call.Peer()
++	nameCtx, nameCancel := context.WithTimeout(context.Background(), 2*time.Second)
++	peer := shuttleResolvePeer(nameCtx, client, peerJID)
++	name := shuttleContactName(nameCtx, client, peer)
++	nameCancel()
++	peerString := peer.String()
++	if peerString == "" {
++		peerString = target
++	}
++
++	rec, err := mgr.registerCall(call, shuttleCallDirectionOutbound, mode, peerString, name, clientCallID)
++	if err != nil {
++		_ = call.Hangup()
++		return nil, err
++	}
++	rec.prepareMedia()
++	rec.armAnswerTimer(shuttleCallAnswerTimeout)
++	logrus.WithFields(logrus.Fields{
++		"call_id": rec.id,
++		"mode":    mode,
++		"peer":    peerString,
++	}).Info("[SHUTTLE_CALL] outgoing call started")
++	return &ShuttleCallStartResult{CallID: rec.id, Token: rec.token}, nil
++}
++
++// ShuttleCallAccept answers a ringing inbound call.
++func ShuttleCallAccept(_ context.Context, deviceID string, client *whatsmeow.Client, callID string) error {
++	logrus.WithField("call_id", callID).Info("[SHUTTLE_CALL] accept requested")
++	mgr := shuttleCallManagerFor(client, deviceID)
++	if mgr == nil {
++		return errors.New("WhatsApp is not connected")
++	}
++	rec := mgr.lookupCall(callID)
++	if rec == nil {
++		return errors.New("that call is no longer ringing")
++	}
++	rec.mu.Lock()
++	if rec.ended {
++		rec.mu.Unlock()
++		return errors.New("that call is no longer ringing")
++	}
++	if rec.phase == shuttleCallPhaseConnecting || rec.phase == shuttleCallPhaseConnected {
++		rec.mu.Unlock()
++		return nil // already being answered; a double click is harmless
++	}
++	if rec.phase != shuttleCallPhaseRinging || rec.direction != shuttleCallDirectionInbound {
++		rec.mu.Unlock()
++		return errors.New("that call is no longer ringing")
++	}
++	rec.phase = shuttleCallPhaseConnecting
++	rec.cancelRingLocked()
++	rec.mu.Unlock()
++
++	// Attach the microphone/speaker before sending <accept> so the media loop
++	// has a player and sink when it comes up.
++	rec.prepareMedia()
++	if err := rec.call.Answer(); err != nil {
++		logrus.WithError(err).WithField("call_id", rec.id).Warn("[SHUTTLE_CALL] answer failed")
++		mgr.endCall(rec, "answer_failed")
++		return fmt.Errorf("could not answer the call: %w", err)
++	}
++	logrus.WithField("call_id", rec.id).Info("[SHUTTLE_CALL] accept sent")
++	return nil
++}
++
++// ShuttleCallReject declines a ringing inbound call.
++func ShuttleCallReject(_ context.Context, deviceID string, client *whatsmeow.Client, callID string) error {
++	logrus.WithField("call_id", callID).Info("[SHUTTLE_CALL] reject requested")
++	mgr := shuttleCallManagerFor(client, deviceID)
++	if mgr == nil {
++		return errors.New("WhatsApp is not connected")
++	}
++	rec := mgr.lookupCall(callID)
++	if rec == nil {
++		return errors.New("that call is no longer ringing")
++	}
++	rec.mu.Lock()
++	if rec.ended {
++		rec.mu.Unlock()
++		return nil
++	}
++	if rec.phase != shuttleCallPhaseRinging {
++		rec.mu.Unlock()
++		return errors.New("that call is no longer ringing")
++	}
++	rec.phase = shuttleCallPhaseConnecting // stop a second accept/reject racing in
++	rec.cancelRingLocked()
++	rec.mu.Unlock()
++
++	if err := rec.call.Reject(); err != nil {
++		logrus.WithError(err).WithField("call_id", rec.id).Warn("[SHUTTLE_CALL] reject signalling failed")
++	}
++	// The engine reports the end from finishCall; this is a no-op when it did.
++	mgr.endCall(rec, "rejected")
++	return nil
++}
++
++// ShuttleCallHangup ends an active or ringing call from either side.
++func ShuttleCallHangup(_ context.Context, deviceID string, client *whatsmeow.Client, callID string) error {
++	logrus.WithField("call_id", callID).Info("[SHUTTLE_CALL] hangup requested")
++	mgr := shuttleCallManagerFor(client, deviceID)
++	if mgr == nil {
++		return errors.New("WhatsApp is not connected")
++	}
++	rec := mgr.lookupCall(callID)
++	if rec == nil {
++		return nil // already gone
++	}
++	rec.mu.Lock()
++	rec.cancelRingLocked()
++	ended := rec.ended
++	rec.mu.Unlock()
++	if ended {
++		return nil
++	}
++	if err := rec.call.Hangup(); err != nil {
++		logrus.WithError(err).WithField("call_id", rec.id).Warn("[SHUTTLE_CALL] hangup signalling failed")
++	}
++	mgr.endCall(rec, "hangup")
++	return nil
++}
++
++// ShuttleCallMute mutes or unmutes the call's microphone. Meowcaller sends
++// silence while muted and announces the state to the peer.
++func ShuttleCallMute(_ context.Context, deviceID string, client *whatsmeow.Client, callID string, muted bool) error {
++	mgr := shuttleCallManagerFor(client, deviceID)
++	if mgr == nil {
++		return errors.New("WhatsApp is not connected")
++	}
++	rec := mgr.lookupCall(callID)
++	if rec == nil {
++		return errors.New("that call has ended")
++	}
++	rec.mu.Lock()
++	rec.muted = muted
++	ended := rec.ended
++	rec.mu.Unlock()
++	if ended {
++		return errors.New("that call has ended")
++	}
++	if err := rec.call.SetMuted(muted); err != nil {
++		return fmt.Errorf("could not change the microphone state: %w", err)
++	}
++	return nil
++}
++
++// ShuttleCallVideo changes the call's camera/video state. Actions:
++// start (request an audio→video upgrade), accept, reject, cancel, stop, enable, disable.
++func ShuttleCallVideo(_ context.Context, deviceID string, client *whatsmeow.Client, callID, action string) error {
++	action = strings.ToLower(strings.TrimSpace(action))
++	logrus.WithFields(logrus.Fields{"call_id": callID, "action": action}).
++		Info("[SHUTTLE_CALL] video action requested")
++	mgr := shuttleCallManagerFor(client, deviceID)
++	if mgr == nil {
++		return errors.New("WhatsApp is not connected")
++	}
++	rec := mgr.lookupCall(callID)
++	if rec == nil {
++		return errors.New("that call has ended")
++	}
++	rec.mu.Lock()
++	ended := rec.ended
++	rec.mu.Unlock()
++	if ended {
++		return errors.New("that call has ended")
++	}
++	var err error
++	switch action {
++	case "start":
++		err = rec.call.StartVideo()
++	case "accept":
++		err = rec.call.AcceptVideo()
++	case "reject":
++		err = rec.call.RejectVideo()
++	case "cancel":
++		err = rec.call.CancelVideo()
++	case "stop":
++		err = rec.call.StopVideo()
++	case "enable":
++		err = rec.call.SetVideoEnabled(true)
++	case "disable":
++		err = rec.call.SetVideoEnabled(false)
++	default:
++		return errors.New("unknown call video action")
++	}
++	if err != nil {
++		logrus.WithError(err).WithFields(logrus.Fields{
++			"call_id": rec.id,
++			"action":  action,
++		}).Warn("[SHUTTLE_CALL] video action failed")
++		return fmt.Errorf("could not update the call video: %w", err)
++	}
++	if action == "start" || action == "accept" || action == "enable" {
++		rec.mu.Lock()
++		rec.mode = shuttleCallModeVideo
++		rec.mu.Unlock()
++	}
++	if action == "reject" || action == "cancel" {
++		rec.mu.Lock()
++		if !rec.call.IsVideo() && rec.mode == shuttleCallModeVideo {
++			rec.mode = shuttleCallModeAudio
++		}
++		rec.mu.Unlock()
++	}
++	if action == "accept" || action == "reject" {
++		rec.hub.clearUpgrade()
++	}
++	return nil
++}
++
++// ShuttleCallScreenShare announces that this device started or stopped sharing
++// its screen on the call. The screen frames themselves travel as video frames
++// from the browser; the announcement is best-effort for 1:1 clients.
++func ShuttleCallScreenShare(_ context.Context, deviceID string, client *whatsmeow.Client, callID string, active bool) error {
++	logrus.WithFields(logrus.Fields{"call_id": callID, "active": active}).
++		Info("[SHUTTLE_CALL] screen share requested")
++	mgr := shuttleCallManagerFor(client, deviceID)
++	if mgr == nil {
++		return errors.New("WhatsApp is not connected")
++	}
++	rec := mgr.lookupCall(callID)
++	if rec == nil {
++		return errors.New("that call has ended")
++	}
++	rec.mu.Lock()
++	ended := rec.ended
++	rec.mu.Unlock()
++	if ended {
++		return errors.New("that call has ended")
++	}
++	var err error
++	if active {
++		err = rec.call.StartScreenShare(nil)
++	} else {
++		err = rec.call.StopScreenShare()
++	}
++	if err != nil {
++		// Screen-share signalling is advisory for 1:1 calls; the video track still
++		// carries the shared screen, so keep the session running.
++		logrus.WithError(err).WithField("call_id", rec.id).
++			Warn("[SHUTTLE_CALL] screen share announcement failed")
++	}
++	return nil
++}
++
++// ShuttleCallsActive lists the device's live calls in the shape of call.state
++// events. The connector reads it after its websocket reconnects, because events
++// published while it was away are lost.
++func ShuttleCallsActive(deviceID string, client *whatsmeow.Client) []shuttleCallStateEvent {
++	mgr := shuttleCallManagerFor(client, deviceID)
++	if mgr == nil {
++		return []shuttleCallStateEvent{}
++	}
++	return mgr.activeCalls()
++}
++
++func (m *shuttleCallManager) activeCalls() []shuttleCallStateEvent {
++	m.mu.Lock()
++	calls := make([]*shuttleCall, 0, len(m.calls))
++	for _, rec := range m.calls {
++		calls = append(calls, rec)
++	}
++	m.mu.Unlock()
++	active := make([]shuttleCallStateEvent, 0, len(calls))
++	for _, rec := range calls {
++		rec.mu.Lock()
++		phase := rec.phase
++		rec.mu.Unlock()
++		if phase != shuttleCallPhaseEnded {
++			active = append(active, m.stateEvent(rec, phase))
++		}
++	}
++	return active
++}
++
++func (m *shuttleCallManager) lookupCall(callID string) *shuttleCall {
++	callID = strings.TrimSpace(callID)
++	if callID == "" {
++		return nil
++	}
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	return m.calls[callID]
++}
++
++func (m *shuttleCallManager) registerCall(
++	call shuttleEngineCall,
++	direction string,
++	mode string,
++	peer string,
++	peerName string,
++	clientCallID string,
++) (*shuttleCall, error) {
++	if call == nil || call.ID() == "" {
++		return nil, errors.New("the call engine returned no call")
++	}
++	token, err := newShuttleCallToken()
++	if err != nil {
++		return nil, fmt.Errorf("could not create the call media token: %w", err)
++	}
++	rec := &shuttleCall{
++		mgr:          m,
++		call:         call,
++		id:           call.ID(),
++		direction:    direction,
++		mode:         mode,
++		peer:         peer,
++		peerName:     peerName,
++		token:        token,
++		clientCallID: clientCallID,
++		hub:          newShuttleVideoHub(),
++		phase:        shuttleCallPhaseConnecting,
++	}
++	if direction == shuttleCallDirectionInbound {
++		rec.phase = shuttleCallPhaseRinging
++	}
++
++	m.mu.Lock()
++	if existing := m.calls[rec.id]; existing != nil {
++		m.mu.Unlock()
++		return nil, errors.New("that call is already active")
++	}
++	m.calls[rec.id] = rec
++	m.tokens[rec.token] = rec
++	m.mu.Unlock()
++
++	shuttleCallsMu.Lock()
++	shuttleCallsByToken[rec.token] = rec
++	shuttleCallsMu.Unlock()
++
++	m.installCallbacks(rec)
++	// The engine runs while the call is being registered and does not replay these
++	// callbacks, so a call that already ended or connected is caught up from its state.
++	switch call.State() {
++	case meowcaller.CallPhaseEnded:
++		m.endCall(rec, "ended")
++	case meowcaller.CallPhaseActive:
++		m.markConnected(rec)
++	}
++	return rec, nil
++}
++
++func (m *shuttleCallManager) installCallbacks(rec *shuttleCall) {
++	call := rec.call
++	call.OnEnd(func(reason string) { m.endCall(rec, reason) })
++	call.OnStateChange(func(phase meowcaller.CallPhase) {
++		if phase == meowcaller.CallPhaseActive {
++			m.markConnected(rec)
++		}
++	})
++	call.OnReady(func() { m.markConnected(rec) })
++	call.OnPeerAccept(func() {
++		rec.mu.Lock()
++		rec.answered = true
++		rec.cancelRingLocked()
++		rec.mu.Unlock()
++		if rec.isVideo() {
++			rec.hub.broadcastControl(shuttleVideoControl{Type: "video.keyframe"})
++		}
++	})
++	call.OnVideoKeyframeRequest(func() {
++		rec.hub.broadcastControl(shuttleVideoControl{Type: "video.keyframe"})
++	})
++	call.OnVideoState(func(state meowcaller.VideoState) {
++		isVideo := rec.call.IsVideo()
++		rec.mu.Lock()
++		if state.Active {
++			rec.mode = shuttleCallModeVideo
++		} else if (state.Raw == 5 || state.Raw == 8) && !isVideo {
++			rec.mode = shuttleCallModeAudio
++		}
++		rec.mu.Unlock()
++		rec.hub.setState(state)
++		rec.hub.broadcastControl(shuttleVideoStateControl(state))
++	})
++}
++
++// prepareMedia attaches the browser microphone source and playback sink plus
++// the video sink to this call, once. The connected browser socket feeds PCM
++// into the source and plays decoded audio; while no browser is attached the
++// engine sends silence, so the call stays alive without opening OS audio here.
++func (rec *shuttleCall) prepareMedia() {
++	if rec == nil || rec.call == nil {
++		return
++	}
++	rec.mediaOnce.Do(func() {
++		rec.mu.Lock()
++		if rec.ended {
++			rec.mu.Unlock()
++			return
++		}
++		source := newShuttleBrowserAudioSource()
++		rec.audioSource = source
++		rec.mu.Unlock()
++		rec.call.Play(source)
++		hub := rec.hub
++		rec.call.Receive(meowcaller.SinkFunc(func(frame []float32) {
++			hub.deliverAudio(frame)
++		}))
++		rec.call.ReceiveVideo(meowcaller.VideoSinkFunc(func(accessUnit []byte) {
++			hub.deliver(accessUnit)
++		}))
++	})
++}
++
++func (rec *shuttleCall) armRingTimer() {
++	rec.mu.Lock()
++	if rec.ended || rec.ringTimer != nil {
++		rec.mu.Unlock()
++		return
++	}
++	rec.ringTimer = time.AfterFunc(shuttleCallRingTimeout, func() {
++		rec.mu.Lock()
++		if rec.ended || rec.phase != shuttleCallPhaseRinging {
++			rec.mu.Unlock()
++			return
++		}
++		rec.endOverride = "missed"
++		rec.mu.Unlock()
++		_ = rec.call.Reject()
++		// finishCall inside Reject already invoked OnEnd; this is a fallback.
++		rec.mgr.endCall(rec, "missed")
++	})
++	rec.mu.Unlock()
++}
++
++// armAnswerTimer hangs up an outgoing call nobody answers.
++func (rec *shuttleCall) armAnswerTimer(timeout time.Duration) {
++	rec.mu.Lock()
++	defer rec.mu.Unlock()
++	if rec.ended || rec.answered || rec.phase == shuttleCallPhaseConnected || rec.ringTimer != nil {
++		return
++	}
++	rec.ringTimer = time.AfterFunc(timeout, func() {
++		rec.mu.Lock()
++		if rec.ended || rec.answered || rec.phase == shuttleCallPhaseConnected {
++			rec.mu.Unlock()
++			return
++		}
++		rec.endOverride = "timeout"
++		rec.mu.Unlock()
++		_ = rec.call.Hangup()
++		rec.mgr.endCall(rec, "timeout")
++	})
++}
++
++func (rec *shuttleCall) isVideo() bool {
++	rec.mu.Lock()
++	defer rec.mu.Unlock()
++	return rec.mode == shuttleCallModeVideo
++}
++
++// cancelRingLocked stops the ring or answer timer. Caller must hold rec.mu.
++func (rec *shuttleCall) cancelRingLocked() {
++	if rec.ringTimer != nil {
++		rec.ringTimer.Stop()
++		rec.ringTimer = nil
++	}
++}
++
++func (m *shuttleCallManager) markConnected(rec *shuttleCall) {
++	rec.eventMu.Lock()
++	rec.mu.Lock()
++	if rec.ended || rec.phase == shuttleCallPhaseConnected {
++		rec.mu.Unlock()
++		rec.eventMu.Unlock()
++		return
++	}
++	rec.phase = shuttleCallPhaseConnected
++	rec.cancelRingLocked()
++	mode := rec.mode
++	rec.mu.Unlock()
++	logrus.WithFields(logrus.Fields{
++		"call_id": rec.id,
++		"mode":    mode,
++	}).Info("[SHUTTLE_CALL] media connected")
++	m.publishPhaseNow(rec, shuttleCallPhaseConnected)
++	rec.eventMu.Unlock()
++	if mode == shuttleCallModeVideo {
++		rec.hub.broadcastControl(shuttleVideoControl{Type: "video.keyframe"})
++	}
++}
++
++func (m *shuttleCallManager) publishRinging(rec *shuttleCall) {
++	rec.eventMu.Lock()
++	rec.mu.Lock()
++	ended := rec.ended || rec.phase != shuttleCallPhaseRinging
++	rec.mu.Unlock()
++	if !ended {
++		m.publishPhaseNow(rec, shuttleCallPhaseRinging)
++	}
++	rec.eventMu.Unlock()
++}
++
++func (m *shuttleCallManager) endCall(rec *shuttleCall, reason string) {
++	if rec == nil {
++		return
++	}
++	rec.mu.Lock()
++	if rec.ended {
++		rec.mu.Unlock()
++		return
++	}
++	rec.ended = true
++	rec.phase = shuttleCallPhaseEnded
++	rec.cancelRingLocked()
++	if rec.endOverride != "" {
++		reason = rec.endOverride
++	}
++	rec.reason = reason
++	rec.mu.Unlock()
++
++	m.mu.Lock()
++	if m.calls[rec.id] == rec {
++		delete(m.calls, rec.id)
++	}
++	if m.tokens[rec.token] == rec {
++		delete(m.tokens, rec.token)
++	}
++	m.mu.Unlock()
++	shuttleCallsMu.Lock()
++	if shuttleCallsByToken[rec.token] == rec {
++		delete(shuttleCallsByToken, rec.token)
++	}
++	shuttleCallsMu.Unlock()
++
++	logrus.WithFields(logrus.Fields{
++		"call_id": rec.id,
++		"reason":  reason,
++	}).Info("[SHUTTLE_CALL] call ended")
++	rec.eventMu.Lock()
++	m.publishPhaseNow(rec, shuttleCallPhaseEnded)
++	rec.eventMu.Unlock()
++	rec.hub.closeAll()
++}
++
++// publishPhaseNow sends one call state event. Callers serialize publication
++// through rec.eventMu.
++func (m *shuttleCallManager) publishPhaseNow(rec *shuttleCall, phase string) {
++	event := m.stateEvent(rec, phase)
++	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
++	defer cancel()
++	if !websocket.Publish(ctx, websocket.BroadcastMessage{
++		Code:    shuttleCallEventCode,
++		Message: "Shuttle WhatsApp call state",
++		Result:  event,
++	}) {
++		logrus.WithField("call_id", rec.id).WithField("phase", phase).
++			Warn("[SHUTTLE_CALL] call event was not published to the websocket hub in time")
++	}
++}
++
++func (m *shuttleCallManager) stateEvent(rec *shuttleCall, phase string) shuttleCallStateEvent {
++	m.mu.Lock()
++	deviceID := m.deviceID
++	m.mu.Unlock()
++	event := shuttleCallStateEvent{
++		DeviceID:     deviceID,
++		JID:          m.selfJID(),
++		CallID:       rec.id,
++		ClientCallID: rec.clientCallID,
++		Direction:    rec.direction,
++		Peer:         rec.peer,
++		PeerName:     rec.peerName,
++		Phase:        phase,
++		Token:        rec.token,
++	}
++	rec.mu.Lock()
++	event.Mode = rec.mode
++	event.Video = rec.mode == shuttleCallModeVideo
++	event.Reason = rec.reason
++	event.Message = rec.message
++	rec.mu.Unlock()
++	return event
++}
++
++func (m *shuttleCallManager) onIncomingCall(call *meowcaller.Call) {
++	if call == nil || call.ID() == "" {
++		return
++	}
++	// Group calls are not carried yet; only 1:1 calls ring in Shuttle. Leaving
++	// the group invite unengaged lets WhatsApp's own handling time it out.
++	if _, isGroup := call.GroupState(); isGroup {
++		logrus.WithField("call_id", call.ID()).Info("[SHUTTLE_CALL] ignoring incoming group call")
++		return
++	}
++	mode := shuttleCallModeAudio
++	if call.IsVideo() {
++		mode = shuttleCallModeVideo
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++	peerJID := shuttleResolvePeer(ctx, m.client, call.Peer())
++	name := shuttleContactName(ctx, m.client, peerJID)
++	cancel()
++	peer := peerJID.String()
++	if peer == "" {
++		peer = call.Peer().String()
++	}
++	rec, err := m.registerCall(call, shuttleCallDirectionInbound, mode, peer, name, "")
++	if err != nil {
++		logrus.WithError(err).WithField("call_id", call.ID()).Warn("[SHUTTLE_CALL] could not track incoming call")
++		return
++	}
++	rec.armRingTimer()
++	m.publishRinging(rec)
++	logrus.WithField("call_id", rec.id).WithField("mode", mode).WithField("peer", peer).
++		Info("[SHUTTLE_CALL] incoming call is ringing")
++}
++
++func shuttleResolvePeer(ctx context.Context, client *whatsmeow.Client, peer types.JID) types.JID {
++	nonAD := peer.ToNonAD()
++	if nonAD.IsEmpty() {
++		return nonAD
++	}
++	resolved := NormalizeJIDFromLID(ctx, nonAD, client)
++	if resolved.IsEmpty() {
++		return nonAD
++	}
++	return resolved.ToNonAD()
++}
++
++func shuttleContactName(ctx context.Context, client *whatsmeow.Client, jid types.JID) string {
++	if client == nil || client.Store == nil || client.Store.Contacts == nil || jid.IsEmpty() {
++		return ""
++	}
++	contact, err := client.Store.Contacts.GetContact(ctx, jid.ToNonAD())
++	if err != nil || !contact.Found {
++		return ""
++	}
++	return PreferredContactDisplayName(contact, "")
++}
++
++func shuttleCallEngineAttached(client *whatsmeow.Client) bool {
++	if client == nil {
++		return false
++	}
++	shuttleCallsMu.Lock()
++	defer shuttleCallsMu.Unlock()
++	return shuttleCallsByClient[client] != nil
++}
++
++func newShuttleCallToken() (string, error) {
++	raw := make([]byte, shuttleCallTokenBytes)
++	if _, err := rand.Read(raw); err != nil {
++		return "", err
++	}
++	return base64.RawURLEncoding.EncodeToString(raw), nil
++}
+diff --git a/src/infrastructure/whatsapp/shuttle_calls_test.go b/src/infrastructure/whatsapp/shuttle_calls_test.go
+new file mode 100644
+index 0000000..6467cf8
+--- /dev/null
++++ b/src/infrastructure/whatsapp/shuttle_calls_test.go
+@@ -0,0 +1,172 @@
++package whatsapp
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/ui/websocket"
++	meowcaller "github.com/purpshell/meowcaller"
++)
++
++var _ shuttleEngineCall = (*meowcaller.Call)(nil)
++
++// fakeEngineCall keeps the callbacks the manager installs, like the engine
++// does, and reports a hang-up through OnEnd the way meowcaller's finishCall does.
++type fakeEngineCall struct {
++	shuttleEngineCall
++	phase        meowcaller.CallPhase
++	onEnd        func(string)
++	onReady      func()
++	onPeerAccept func()
++	hangups      int
++}
++
++func (c *fakeEngineCall) ID() string                               { return "CALL1" }
++func (c *fakeEngineCall) State() meowcaller.CallPhase              { return c.phase }
++func (c *fakeEngineCall) IsVideo() bool                            { return false }
++func (c *fakeEngineCall) OnReady(fn func())                        { c.onReady = fn }
++func (c *fakeEngineCall) OnEnd(fn func(string))                    { c.onEnd = fn }
++func (c *fakeEngineCall) OnStateChange(func(meowcaller.CallPhase)) {}
++func (c *fakeEngineCall) OnPeerAccept(fn func())                   { c.onPeerAccept = fn }
++func (c *fakeEngineCall) OnVideoState(func(meowcaller.VideoState)) {}
++func (c *fakeEngineCall) OnVideoKeyframeRequest(func())            {}
++func (c *fakeEngineCall) Hangup() error {
++	c.hangups++
++	c.onEnd("hangup")
++	return nil
++}
++
++func newTestCall(t *testing.T, call *fakeEngineCall, direction string) (*shuttleCall, <-chan shuttleCallStateEvent) {
++	t.Helper()
++	events := make(chan shuttleCallStateEvent, 8)
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(cancel)
++	go func() {
++		for {
++			select {
++			case message := <-websocket.Broadcast:
++				if event, ok := message.Result.(shuttleCallStateEvent); ok {
++					events <- event
++				}
++			case <-ctx.Done():
++				return
++			}
++		}
++	}()
++	manager := &shuttleCallManager{
++		deviceID: "acc-1",
++		calls:    make(map[string]*shuttleCall),
++		tokens:   make(map[string]*shuttleCall),
++	}
++	rec, err := manager.registerCall(call, direction, shuttleCallModeAudio, "44@s.whatsapp.net", "Ann", "core-1")
++	if err != nil {
++		t.Fatal(err)
++	}
++	return rec, events
++}
++
++func nextCallEvent(t *testing.T, events <-chan shuttleCallStateEvent) shuttleCallStateEvent {
++	t.Helper()
++	select {
++	case event := <-events:
++		return event
++	case <-time.After(2 * time.Second):
++		t.Fatal("no call.state event was published")
++		return shuttleCallStateEvent{}
++	}
++}
++
++func noCallEvent(t *testing.T, events <-chan shuttleCallStateEvent) {
++	t.Helper()
++	select {
++	case event := <-events:
++		t.Fatalf("unexpected call.state event: %+v", event)
++	case <-time.After(80 * time.Millisecond):
++	}
++}
++
++func TestCallThatEndedBeforeRegistrationReportsTheEnd(t *testing.T) {
++	rec, events := newTestCall(t, &fakeEngineCall{phase: meowcaller.CallPhaseEnded}, shuttleCallDirectionOutbound)
++	if event := nextCallEvent(t, events); event.Phase != shuttleCallPhaseEnded || event.ClientCallID != "core-1" {
++		t.Fatalf("got %+v", event)
++	}
++	if rec.mgr.lookupCall(rec.id) != nil || len(rec.mgr.activeCalls()) != 0 {
++		t.Fatal("an ended call is still tracked")
++	}
++	if _, ok := SubscribeShuttleCallMedia(rec.id, rec.token); ok {
++		t.Fatal("an ended call still accepts a media socket")
++	}
++}
++
++func TestCallThatConnectedBeforeRegistrationReportsTheConnection(t *testing.T) {
++	rec, events := newTestCall(t, &fakeEngineCall{phase: meowcaller.CallPhaseActive}, shuttleCallDirectionOutbound)
++	if event := nextCallEvent(t, events); event.Phase != shuttleCallPhaseConnected {
++		t.Fatalf("got %+v", event)
++	}
++	active := rec.mgr.activeCalls()
++	if len(active) != 1 || active[0].Phase != shuttleCallPhaseConnected || active[0].Token != rec.token {
++		t.Fatalf("active calls: %+v", active)
++	}
++	rec.mgr.endCall(rec, "hangup")
++}
++
++func TestCallEndIsPublishedOnceAndNothingFollowsIt(t *testing.T) {
++	call := &fakeEngineCall{phase: meowcaller.CallPhaseCalling}
++	rec, events := newTestCall(t, call, shuttleCallDirectionOutbound)
++	rec.mgr.endCall(rec, "server:busy")
++	rec.mgr.endCall(rec, "hangup")
++	call.onReady()
++	if event := nextCallEvent(t, events); event.Phase != shuttleCallPhaseEnded || event.Reason != "server:busy" {
++		t.Fatalf("got %+v", event)
++	}
++	noCallEvent(t, events)
++}
++
++func TestUnansweredOutgoingCallHangsUp(t *testing.T) {
++	call := &fakeEngineCall{phase: meowcaller.CallPhaseCalling}
++	rec, events := newTestCall(t, call, shuttleCallDirectionOutbound)
++	rec.armAnswerTimer(10 * time.Millisecond)
++	if event := nextCallEvent(t, events); event.Phase != shuttleCallPhaseEnded || event.Reason != "timeout" {
++		t.Fatalf("got %+v", event)
++	}
++	if call.hangups != 1 {
++		t.Fatalf("hung up %d times", call.hangups)
++	}
++}
++
++func TestAnsweredOutgoingCallIsNotCutByTheAnswerTimer(t *testing.T) {
++	call := &fakeEngineCall{phase: meowcaller.CallPhaseCalling}
++	rec, events := newTestCall(t, call, shuttleCallDirectionOutbound)
++	rec.armAnswerTimer(30 * time.Millisecond)
++	call.onPeerAccept()
++	noCallEvent(t, events)
++	rec.mgr.endCall(rec, "hangup")
++}
++
++func TestMicrophoneQueueStaysShortAndKeepsTheNewestSpeech(t *testing.T) {
++	source := newShuttleBrowserAudioSource()
++	read := func() float32 {
++		t.Helper()
++		frame, err := source.ReadFrame()
++		if err != nil {
++			t.Fatal(err)
++		}
++		if len(frame) == 0 {
++			return -1
++		}
++		return frame[0]
++	}
++	source.push([]float32{1}) // recorded while the other phone was still ringing
++	if got := read(); got != -1 {
++		t.Fatalf("speech from before the answer was sent: %v", got)
++	}
++	for i := 2; i <= 20; i++ {
++		source.push([]float32{float32(i)})
++	}
++	for _, want := range []float32{18, 19, 20, -1} {
++		if got := read(); got != want {
++			t.Fatalf("got frame %v, want %v", got, want)
++		}
++	}
++}
+diff --git a/src/ui/rest/shuttle_call.go b/src/ui/rest/shuttle_call.go
+new file mode 100644
+index 0000000..807b2a0
+--- /dev/null
++++ b/src/ui/rest/shuttle_call.go
+@@ -0,0 +1,260 @@
++package rest
++
++import (
++	"strings"
++
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
++	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
++	"github.com/gofiber/contrib/v3/websocket"
++	"github.com/gofiber/fiber/v3"
++)
++
++// InitRestShuttleCall registers the device-scoped call controls Shuttle's
++// WhatsApp connector uses. They live under /shuttle/call/* beside the store
++// view, inside the authenticated device group. Media runs over the separate
++// token-authenticated websocket registered before Basic Auth (the webview
++// cannot send an Authorization header).
++func InitRestShuttleCall(app fiber.Router) {
++	app.Get("/shuttle/call/active", ShuttleCallActive)
++	app.Post("/shuttle/call/start", ShuttleCallStart)
++	app.Post("/shuttle/call/accept", ShuttleCallAccept)
++	app.Post("/shuttle/call/reject", ShuttleCallReject)
++	app.Post("/shuttle/call/hangup", ShuttleCallHangup)
++	app.Post("/shuttle/call/mute", ShuttleCallMute)
++	app.Post("/shuttle/call/video", ShuttleCallVideo)
++	app.Post("/shuttle/call/screen-share", ShuttleCallScreenShare)
++}
++
++type shuttleCallStartRequest struct {
++	Target string `json:"target"`
++	Video  bool   `json:"video"`
++	// CallID is Shuttle's own call id, echoed in call.state events.
++	CallID string `json:"call_id"`
++}
++
++type shuttleCallIDRequest struct {
++	CallID string `json:"call_id"`
++}
++
++type shuttleCallMuteRequest struct {
++	CallID string `json:"call_id"`
++	Muted  bool   `json:"muted"`
++}
++
++type shuttleCallVideoRequest struct {
++	CallID string `json:"call_id"`
++	Action string `json:"action"`
++}
++
++type shuttleCallScreenShareRequest struct {
++	CallID string `json:"call_id"`
++	Active bool   `json:"active"`
++}
++
++func ShuttleCallVideo(c fiber.Ctx) error {
++	device, err := shuttleDeviceFromCtx(c)
++	utils.PanicIfNeeded(err)
++	var request shuttleCallVideoRequest
++	utils.PanicIfNeeded(c.Bind().Body(&request))
++	utils.PanicIfNeeded(whatsapp.ShuttleCallVideo(
++		c.Context(), device.ID(), device.GetClient(),
++		strings.TrimSpace(request.CallID), request.Action,
++	))
++	return c.JSON(utils.ResponseData{
++		Status:  200,
++		Code:    "SUCCESS",
++		Message: "Call video updated",
++		Results: nil,
++	})
++}
++
++func ShuttleCallScreenShare(c fiber.Ctx) error {
++	device, err := shuttleDeviceFromCtx(c)
++	utils.PanicIfNeeded(err)
++	var request shuttleCallScreenShareRequest
++	utils.PanicIfNeeded(c.Bind().Body(&request))
++	utils.PanicIfNeeded(whatsapp.ShuttleCallScreenShare(
++		c.Context(), device.ID(), device.GetClient(),
++		strings.TrimSpace(request.CallID), request.Active,
++	))
++	return c.JSON(utils.ResponseData{
++		Status:  200,
++		Code:    "SUCCESS",
++		Message: "Call screen share updated",
++		Results: nil,
++	})
++}
++
++func shuttleDeviceFromCtx(c fiber.Ctx) (*whatsapp.DeviceInstance, error) {
++	device := getDeviceFromCtx(c)
++	if device == nil {
++		return nil, fiber.NewError(fiber.StatusBadRequest, "device context is missing")
++	}
++	return device, nil
++}
++
++func ShuttleCallActive(c fiber.Ctx) error {
++	device, err := shuttleDeviceFromCtx(c)
++	utils.PanicIfNeeded(err)
++	return c.JSON(utils.ResponseData{
++		Status:  200,
++		Code:    "SUCCESS",
++		Message: "Active calls",
++		Results: map[string]any{"calls": whatsapp.ShuttleCallsActive(device.ID(), device.GetClient())},
++	})
++}
++
++func ShuttleCallStart(c fiber.Ctx) error {
++	device, err := shuttleDeviceFromCtx(c)
++	utils.PanicIfNeeded(err)
++	var request shuttleCallStartRequest
++	utils.PanicIfNeeded(c.Bind().Body(&request))
++	result, err := whatsapp.ShuttleCallStart(
++		c.Context(),
++		device.ID(),
++		device.GetClient(),
++		request.Target,
++		request.Video,
++		strings.TrimSpace(request.CallID),
++	)
++	utils.PanicIfNeeded(err)
++	return c.JSON(utils.ResponseData{
++		Status:  200,
++		Code:    "SUCCESS",
++		Message: "Call started",
++		Results: result,
++	})
++}
++
++func ShuttleCallAccept(c fiber.Ctx) error {
++	device, err := shuttleDeviceFromCtx(c)
++	utils.PanicIfNeeded(err)
++	var request shuttleCallIDRequest
++	utils.PanicIfNeeded(c.Bind().Body(&request))
++	utils.PanicIfNeeded(whatsapp.ShuttleCallAccept(
++		c.Context(), device.ID(), device.GetClient(), strings.TrimSpace(request.CallID),
++	))
++	return c.JSON(utils.ResponseData{
++		Status:  200,
++		Code:    "SUCCESS",
++		Message: "Call accepted",
++		Results: nil,
++	})
++}
++
++func ShuttleCallReject(c fiber.Ctx) error {
++	device, err := shuttleDeviceFromCtx(c)
++	utils.PanicIfNeeded(err)
++	var request shuttleCallIDRequest
++	utils.PanicIfNeeded(c.Bind().Body(&request))
++	utils.PanicIfNeeded(whatsapp.ShuttleCallReject(
++		c.Context(), device.ID(), device.GetClient(), strings.TrimSpace(request.CallID),
++	))
++	return c.JSON(utils.ResponseData{
++		Status:  200,
++		Code:    "SUCCESS",
++		Message: "Call rejected",
++		Results: nil,
++	})
++}
++
++func ShuttleCallHangup(c fiber.Ctx) error {
++	device, err := shuttleDeviceFromCtx(c)
++	utils.PanicIfNeeded(err)
++	var request shuttleCallIDRequest
++	utils.PanicIfNeeded(c.Bind().Body(&request))
++	utils.PanicIfNeeded(whatsapp.ShuttleCallHangup(
++		c.Context(), device.ID(), device.GetClient(), strings.TrimSpace(request.CallID),
++	))
++	return c.JSON(utils.ResponseData{
++		Status:  200,
++		Code:    "SUCCESS",
++		Message: "Call ended",
++		Results: nil,
++	})
++}
++
++func ShuttleCallMute(c fiber.Ctx) error {
++	device, err := shuttleDeviceFromCtx(c)
++	utils.PanicIfNeeded(err)
++	var request shuttleCallMuteRequest
++	utils.PanicIfNeeded(c.Bind().Body(&request))
++	utils.PanicIfNeeded(whatsapp.ShuttleCallMute(
++		c.Context(), device.ID(), device.GetClient(), strings.TrimSpace(request.CallID), request.Muted,
++	))
++	return c.JSON(utils.ResponseData{
++		Status:  200,
++		Code:    "SUCCESS",
++		Message: "Call mute updated",
++		Results: nil,
++	})
++}
++
++const shuttleCallMaxMediaMessage = 4 << 20
++
++// ShuttleCallMediaSocket attaches the Shuttle webview to a video call's media
++// hub. It authenticates with the per-call token embedded in the call event,
++// never with Basic Auth, and is registered before the auth middleware. Only a
++// valid, still-active video call token can upgrade.
++func ShuttleCallMediaSocket(c fiber.Ctx) error {
++	callID := strings.TrimSpace(c.Query("call_id"))
++	token := strings.TrimSpace(c.Query("token"))
++	session, ok := whatsapp.SubscribeShuttleCallMedia(callID, token)
++	if !ok {
++		return c.Status(fiber.StatusForbidden).JSON(utils.ResponseData{
++			Status:  fiber.StatusForbidden,
++			Code:    "CALL_MEDIA_FORBIDDEN",
++			Message: "this call media session is not available",
++			Results: nil,
++		})
++	}
++	if !websocket.IsWebSocketUpgrade(c) {
++		session.Close()
++		return c.Status(fiber.StatusUpgradeRequired).JSON(utils.ResponseData{
++			Status:  fiber.StatusUpgradeRequired,
++			Code:    "WEBSOCKET_REQUIRED",
++			Message: "this endpoint needs a websocket upgrade",
++			Results: nil,
++		})
++	}
++	return websocket.New(func(conn *websocket.Conn) {
++		defer session.Close()
++		conn.SetReadLimit(shuttleCallMaxMediaMessage)
++		writeDone := make(chan struct{})
++		go func() {
++			defer close(writeDone)
++			defer conn.Close()
++			for {
++				select {
++				case frame := <-session.Frames():
++					if err := conn.WriteMessage(websocket.BinaryMessage, frame); err != nil {
++						return
++					}
++				case control := <-session.Control():
++					if err := conn.WriteMessage(websocket.TextMessage, control); err != nil {
++						return
++					}
++				case <-session.Closed():
++					return
++				}
++			}
++		}()
++		for {
++			messageType, data, err := conn.ReadMessage()
++			if err != nil {
++				break
++			}
++			if messageType == websocket.BinaryMessage && len(data) > 1 {
++				switch data[0] {
++				case whatsapp.ShuttleCallMediaTagAudio:
++					_ = session.WriteAudio(data[1:])
++				case whatsapp.ShuttleCallMediaTagVideo:
++					_ = session.WriteVideo(data[1:])
++				}
++			}
++		}
++		session.Close()
++		_ = conn.Close()
++		<-writeDone
++	})(c)
++}

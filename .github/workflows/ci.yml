@@ -27,7 +27,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: shuttle-app/src-tauri
+          workspaces: |
+            shuttle-app/src-tauri
+            connectors/email-native
 
       - name: Linux system dependencies
         run: |
@@ -45,6 +47,10 @@ jobs:
         working-directory: shuttle-app/src-tauri
         run: cargo test
 
+      - name: Email connector tests
+        working-directory: connectors/email-native
+        run: cargo test --locked
+
       - name: Frontend install
         working-directory: shuttle-app
         run: npm ci
@@ -52,6 +58,29 @@ jobs:
       - name: Frontend type check
         working-directory: shuttle-app
         run: npx svelte-kit sync && npx svelte-check
+
+      - name: Frontend tests
+        working-directory: shuttle-app
+        run: npm test
+
+      - name: Frontend build
+        working-directory: shuttle-app
+        run: npm run build
+
+  # Applies every GOWA patch to the pinned commit and runs the call engine's tests, so a patch
+  # that no longer fits fails here and not on a person's machine.
+  gowa:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Build and test the patched GOWA
+        run: ./connectors/gowa/fetch.sh
 
   supply-chain:
     runs-on: ubuntu-24.04

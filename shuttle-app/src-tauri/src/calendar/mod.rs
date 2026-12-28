@@ -6,7 +6,7 @@ pub mod commands;
 mod google;
 mod items;
 mod model;
-mod oauth;
+pub(crate) mod oauth;
 pub mod planner;
 mod store;
 
@@ -52,7 +52,10 @@ impl CredentialStore for KeyringCredentials {
         crate::secrets::save(&self.data_dir, id, value)
     }
     fn delete(&self, id: &str) {
-        crate::secrets::delete(&self.data_dir, id)
+        let failures = crate::secrets::delete(&self.data_dir, id);
+        if !failures.is_empty() {
+            tracing::warn!("calendar account {id}: {}", failures.join("; "));
+        }
     }
 }
 

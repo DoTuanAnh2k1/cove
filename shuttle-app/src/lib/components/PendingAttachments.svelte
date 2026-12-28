@@ -5,9 +5,11 @@
   interface Props {
     items: PendingAttachment[];
     onremove: (id: string) => void;
+    /** Email composer: put a staged image into the rich body as well as keeping it attached. */
+    oninsertinline?: (item: PendingAttachment) => void;
   }
 
-  let { items, onremove }: Props = $props();
+  let { items, onremove, oninsertinline }: Props = $props();
 </script>
 
 <div class="pending-files">
@@ -32,6 +34,15 @@
           <span class="size">{formatFileSize(item.size)}</span>
         {/if}
       </span>
+      {#if item.kind === 'image' && oninsertinline}
+        <button
+          type="button"
+          class="insert-inline"
+          onclick={() => oninsertinline?.(item)}
+          aria-label="Insert {item.filename} inline"
+          title="Insert inline"
+        >Insert inline</button>
+      {/if}
       <button
         type="button"
         class="remove"
@@ -102,6 +113,30 @@
   .size {
     font-size: 11px;
     color: var(--text-muted);
+  }
+
+  .insert-inline {
+    flex: none;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.2;
+    padding: 4px 7px;
+    cursor: pointer;
+  }
+
+  .insert-inline:hover {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+
+  .insert-inline:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
 
   .remove {

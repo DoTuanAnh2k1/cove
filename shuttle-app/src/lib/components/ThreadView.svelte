@@ -1,9 +1,14 @@
 <script lang="ts">
+  import { isTauri } from '$lib/mock';
   import { tick, untrack } from 'svelte';
+  import { getCurrentWebview } from '@tauri-apps/api/webview';
+  import { invoke } from '@tauri-apps/api/core';
   import { SvelteSet } from 'svelte/reactivity';
   import DateTimePopover from '$lib/components/DateTimePopover.svelte';
   import { nextMinute, toLocalDateTime } from '$lib/localDateTime';
-  import { avatarColor, conversationAvatar, downloadMessageMedia, downloadMessageMediaAndWait, fetchContactProfile, getInitials, listContacts, openExternal, openWhatsAppCall, readMessageMedia, searchMessages, startConversation } from '$lib/api';
+  import { datePrefs } from '$lib/dateFormatPref.svelte';
+  import { formatContactTime, localeFromPhoneNumber, phoneForConversation } from '$lib/contactLocale';
+  import { avatarColor, conversationAvatar, downloadMessageMedia, downloadMessageMediaAndWait, fetchContactProfile, getInitials, listContacts, openExternal, openWhatsAppCall, searchMessages, startConversation } from '$lib/api';
   import { mediaNameOwner, saveMessageMediaFile, shouldAutoDownload } from '$lib/mediaSave';
   import NetworkIcon from '$lib/components/NetworkIcon.svelte';
   import EmojiPickerPop from '$lib/components/EmojiPickerPop.svelte';
@@ -12,6 +17,11 @@
   import MediaLightbox, { type LightboxItem } from '$lib/components/MediaLightbox.svelte';
   import PollCard from '$lib/components/PollCard.svelte';
   import ContactCard from '$lib/components/ContactCard.svelte';
+  import EmailComposer from '$lib/components/EmailComposer.svelte';
+  import EmailMessage from '$lib/components/EmailMessage.svelte';
+  import AnchoredPopover from '$lib/components/AnchoredPopover.svelte';
+  import { pendingFiles, pendingFor, setPending } from '$lib/pendingFiles.svelte';
+  import type { ComponentProps } from 'svelte';
   import LocationCard from '$lib/components/LocationCard.svelte';
   import LinkPreviewCard from '$lib/components/LinkPreviewCard.svelte';
   import SharedPostHeader from '$lib/components/SharedPostHeader.svelte';
@@ -23,7 +33,7 @@
     captionText,
     buildLightboxItems,
     formatFileSize,
-    mediaDataFromMessage,
+    hasInlineMedia,
     mediaFailed,
     mediaFilename,
     mediaIconLabel,
@@ -33,6 +43,7 @@
     mediaPathFromMessage,
     mediaSizeFromMessage,
     mediaThumbPathFromMessage,
+    resolveMediaUrl,
     resolveThumbUrl,
     shouldDownloadMedia,
   } from '$lib/messageMedia';
@@ -54,7 +65,7 @@
   import { wrapSelection } from '$lib/richText';
   import { composeLocked } from '$lib/composeLock';
   import { senderHue, senderKey, senderLabel } from '$lib/senderIdentity';
-  import { CONNECTOR_COLORS, type Account, type AttachmentKind, type AttachmentPayload, type Contact, type Conversation, type Message, type SearchMessageHit } from '$lib/types';
+  import { CONNECTOR_COLORS, type Account, type AttachmentKind, type AttachmentPayload, type Contact, type Conversation, type EmailSendPayload, type Message, type SearchMessageHit } from '$lib/types';
   import {
     classifyFile,
     removeAttachment,
@@ -91,18 +102,36 @@
     messages: Message[];
     /** The first read of this chat is still running: show a spinner, not the empty state. */
     loading?: boolean;
+    unreadStart?: { messageId: string } | null;
     accounts: Account[];
     draft: string;
     ondraft: (v: string) => void;
+    /** Subject draft for email composition. */
+    draftSubject?: string;
+    ondraftsubject?: (v: string) => void;
     /** `text` is the draft with picked @names written as the @<number> tokens the network reads. */
     onsend: (text?: string) => void;
+    /** Rich email send (HTML, plain fallback, subject, reply target and attachments). */
+    onsendemail?: (payload: EmailSendPayload) => void | Promise<void>;
     onsendattachment?: (payload: AttachmentPayload) => void | Promise<void>;
     /** Send a failed outgoing message again. */
     onretry?: (message: Message) => void | Promise<void>;
     onsendlater?: (sendAt: string) => void;
     /** The message the next send answers (shown in a bar above the input). */
     replyingTo?: Message | null;
+    replyingToAll?: boolean;
+    /** Auto-generated HTML quote for the active reply, so the caret starts above it. */
+    /** The rest of the email being written: forward, recipients, alias, send state. */
+    emailCompose?: Partial<ComponentProps<typeof EmailComposer>> & { epoch?: number };
+    /** Set while a discarded draft can still be brought back. */
+    onundodiscard?: (() => void) | null;
+    /** Discard a reply, forward or new email draft. */
+    ondiscardemail?: () => void | Promise<void>;
     oncancelreply?: () => void;
+    /** Email card actions: reply, reply-all and forward as a new message. */
+    onreplyemail?: (msg: Message) => void;
+    onreplyallemail?: (msg: Message) => void;
+    onforwardemail?: (msg: Message) => void | Promise<void>;
     /** Jump to a message by its local id (the quote of a reply links to its original). */
     onjumptomessage?: (messageId: string) => void;
     /** The chat holds older messages above the ones shown: the reader reached the top. */
@@ -136,15 +165,26 @@
     conversation,
     messages,
     loading = false,
+    unreadStart = null,
     accounts,
     draft,
     ondraft,
+    draftSubject = '',
+    ondraftsubject,
     onsend,
+    onsendemail,
     onsendattachment,
     onretry,
     onsendlater,
     replyingTo = null,
+    replyingToAll = false,
+    emailCompose = {},
+    onundodiscard = null,
+    ondiscardemail,
     oncancelreply,
+    onreplyemail,
+    onreplyallemail,
+    onforwardemail,
     onjumptomessage,
     hasolder = false,
     hasnewer = false,
@@ -168,12 +208,18 @@
     onselectionaction,
   }: Props = $props();
   let composerEl = $state<HTMLTextAreaElement | null>(null);
+  let emailComposerEl = $state<{ focus: () => void; leave: () => void } | null>(null);
+
+  /** Hand what is in the email editor to the page before it changes chat or acts on the draft. */
+  export function flushCompose() {
+    emailComposerEl?.leave();
+  }
   /** This chat refuses messages from this account (an admin-only group). */
   let composerLocked = $derived(conversation ? composeLocked(conversation) : false);
-  let mediaUrls = $state<Record<string, string>>({});
+  let mediaUrls = $state<Record<string, { path: string | null; url: string | null }>>({});
   let picker = $state<null | 'emoji' | 'sticker' | 'gif' | 'attach' | 'location' | 'poll' | 'later'>(null);
   let laterBtn = $state<HTMLButtonElement | null>(null);
-  let pending = $state<PendingAttachment[]>([]);
+  const pending = $derived(pendingFor(conversation?.id));
   let dropActive = $state(false);
   let locLat = $state('');
   let locLng = $state('');
@@ -212,9 +258,9 @@
     if (!query || !convId) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      void searchMessages(query, 'conversation', undefined, convId)
-        .then((results) => {
-          if (!cancelled) chatHits = results.messages.slice(0, 30);
+      void searchMessages(query, convId)
+        .then((hits) => {
+          if (!cancelled) chatHits = hits.slice(0, 30);
         })
         .catch(() => {});
     }, 200);
@@ -241,11 +287,32 @@
     })
   );
 
+  /** Email attachments are stored as document rows beside their message; the card groups them. */
+  const emailAttachmentRows = $derived.by(() => {
+    const map = new Map<string, Message[]>();
+    for (const msg of displayMessages) {
+      const parent = msg.metadata?.email_attachment_of;
+      if (typeof parent === 'string' && parent) {
+        const list = map.get(parent) ?? [];
+        list.push(msg);
+        map.set(parent, list);
+      }
+    }
+    return map;
+  });
+
   const visibleMessages = $derived(
     displayMessages.filter((msg) => {
+      if (typeof msg.metadata?.email_attachment_of === 'string' && msg.metadata.email_attachment_of) {
+        return false;
+      }
       const kind = mediaKindFromMessage(msg);
       const caption = captionText(msg);
-      return Boolean(kind || (caption && caption.trim()) || isRevoked(msg));
+      /** Important mail (image-only HTML) must still render even with no plain body. */
+      const emailContent = msg.metadata?.email === true &&
+        (!!msg.body || !!msg.metadata?.email_html ||
+          (Array.isArray(msg.metadata?.email_attachments) && msg.metadata.email_attachments.length > 0));
+      return Boolean(kind || (caption && caption.trim()) || isRevoked(msg) || emailContent);
     })
   );
 
@@ -267,6 +334,115 @@
   const account = $derived(
     conversation ? accounts.find((a) => a.id === conversation.account_id) : null
   );
+  const isEmail = $derived(account?.connector_id === 'email');
+  const contactLocale = $derived(
+    isEmail ? null : localeFromPhoneNumber(phoneForConversation(conversation, account?.connector_id))
+  );
+  /** Ticks once a minute while the chat has a phone number, so its clock stays current. */
+  let headerClock = $state(new Date());
+  $effect(() => {
+    if (!contactLocale) return;
+    headerClock = new Date();
+    let timer: number | undefined;
+    const tick = () => {
+      headerClock = new Date();
+      timer = window.setTimeout(tick, 60_000 - (Date.now() % 60_000) + 100);
+    };
+    timer = window.setTimeout(tick, 60_000 - (Date.now() % 60_000) + 100);
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  });
+  const contactLocalTime = $derived(
+    contactLocale ? formatContactTime(headerClock, contactLocale.timezone, datePrefs.hour12) : ''
+  );
+  const isNewComposeConversation = $derived(
+    !!conversation &&
+      conversation.remote_id.startsWith('compose:') &&
+      !messages.some((m) => !m.metadata?.email_attachment_of)
+  );
+  /** Email hides its rich editor until a reply, forward/new compose or restored draft needs it. */
+  const emailComposeOpen = $derived(
+    isEmail &&
+      (!!replyingTo ||
+        !!emailCompose.forward ||
+        !!emailCompose.busy ||
+        !!emailCompose.error ||
+        !!emailCompose.uncertain ||
+        !!emailCompose.lost?.length ||
+        isNewComposeConversation ||
+        !!draft.trim() ||
+        pending.length > 0)
+  );
+
+  const emailHeaderTitle = $derived.by(() => {
+    if (!conversation) return '';
+    if (!isEmail) return conversation.title;
+    const title = (conversation.title || '').trim();
+    const looksLikeAddress = title.includes('@') && !title.includes(' ');
+    const legacyTitle = title.includes(' — ');
+    if (title && !looksLikeAddress && !legacyTitle) return title;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i];
+      if (msg.metadata?.email_attachment_of) continue;
+      const subject = msg.metadata?.email_subject;
+      if (typeof subject === 'string' && subject.trim()) return subject.trim();
+    }
+    if (looksLikeAddress) return 'New email';
+    return title || 'Email';
+  });
+
+  const emailParticipantsSummary = $derived.by(() => {
+    if (!isEmail || !conversation) return '';
+    const names = new Map<string, string>();
+    const add = (raw: unknown) => {
+      if (!Array.isArray(raw)) return;
+      for (const item of raw) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const email = typeof rec.email === 'string' ? rec.email.trim() : '';
+        const name = typeof rec.name === 'string' ? rec.name.trim() : '';
+        const key = (email || name).toLowerCase();
+        if (!key || key === (account?.identity || '').toLowerCase()) continue;
+        names.set(key, name && name.toLowerCase() !== email.toLowerCase() ? name : email || name);
+      }
+    };
+    for (const msg of messages) {
+      if (msg.metadata?.email_attachment_of) continue;
+      add(msg.metadata?.email_from);
+      add(msg.metadata?.email_to);
+      add(msg.metadata?.email_cc);
+    }
+    const list = [...names.values()];
+    const parts: string[] = [];
+    if (list.length) {
+      const shown = list.slice(0, 2).join(', ');
+      parts.push(list.length > 2 ? `${shown} +${list.length - 2} more` : shown);
+    }
+    const count = messages.filter((m) => !m.metadata?.email_attachment_of).length;
+    if (count > 0) parts.push(`${count} message${count === 1 ? '' : 's'}`);
+    return parts.join(' · ');
+  });
+
+  const emailHeaderAvatarLabel = $derived.by(() => {
+    if (!conversation) return '';
+    if (!isEmail) return conversation.title;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i];
+      if (msg.direction !== 'inbound' || msg.metadata?.email_attachment_of) continue;
+      const from = msg.metadata?.email_from;
+      if (Array.isArray(from) && from[0] && typeof from[0] === 'object') {
+        const rec = from[0] as Record<string, unknown>;
+        const name = typeof rec.name === 'string' ? rec.name.trim() : '';
+        const email = typeof rec.email === 'string' ? rec.email.trim() : '';
+        if (name || email) return name || email;
+      }
+      if (typeof msg.sender_name === 'string' && msg.sender_name.trim() && !/^you$/i.test(msg.sender_name)) {
+        return msg.sender_name.trim();
+      }
+    }
+    return account?.name || conversation.title || 'Email';
+  });
 
   /** Selected message ids while in selection mode; null when not selecting. */
   let selected = $state<SvelteSet<string> | null>(null);
@@ -282,7 +458,10 @@
 
   $effect(() => {
     void conversation?.id;
-    untrack(() => cancelSelection());
+    untrack(() => {
+      cancelSelection();
+      picker = null;
+    });
   });
 
   export function startSelection(msg: Message) {
@@ -318,9 +497,8 @@
   );
   /**
    * How the contact bar's call buttons act. A connector that advertises `calls:` places the call
-   * itself; WhatsApp has no outbound call route (GOWA v9.9.0 carries messages, not call media),
-   * so its buttons offer a call in the embedded WhatsApp Web window, with WhatsApp's own apps
-   * as the fallback.
+   * itself (WhatsApp does now through GOWA's native call engine). The embedded WhatsApp Web
+   * window stays only as a fallback for an older connector that does not advertise `calls:`.
    */
   const callTarget = $derived.by(() => {
     if (conversation?.conversation_type !== 'direct') return null;
@@ -364,10 +542,8 @@
     if (url) void openExternal(url);
   }
 
-  /**
-   * The call runs in WhatsApp's web client, in a window Shuttle creates for it. No number means
-   * no window: the menu says so instead.
-   */
+  /** The call runs through the connector's native call engine; the legacy fallback opens the
+   *  WhatsApp Web window in a size Shuttle creates for it. No number means no window. */
   function callInShuttle() {
     const mode = callMenu;
     const digits = phoneDigitsFromRemoteId(conversation?.remote_id);
@@ -419,18 +595,17 @@
   }
 
   function loadQuoteThumb(path: string | null | undefined) {
-    if (!path || quoteThumbs[path]) return;
+    if (!path || quoteThumbs[path] || readsInFlight.has(`q:${path}`)) return;
+    const key = `q:${path}`;
+    readsInFlight.add(key);
     void resolveThumbUrl(path).then((url) => {
       if (url) quoteThumbs = { ...quoteThumbs, [path]: url };
-    });
+    }).finally(() => readsInFlight.delete(key));
   }
 
-  $effect(() => {
-    for (const m of messages) loadQuoteThumb(m.reply?.thumbnail_path);
-  });
-
   export function focusComposer() {
-    composerEl?.focus();
+    if (isEmail) emailComposerEl?.focus();
+    else composerEl?.focus();
   }
 
   // React to a chat switch or a newly mounted composer, independent of row refreshes.
@@ -444,9 +619,13 @@
 
   $effect(() => {
     if (!replyingTo) return;
+    void replyingToAll;
     loadQuoteThumb(quoteThumbPath(replyingTo));
     // Choosing Reply moves the caret to the input, ready to type the answer.
-    untrack(() => composerEl?.focus());
+    untrack(() => {
+      if (isEmail) emailComposerEl?.focus();
+      else composerEl?.focus();
+    });
   });
 
   const replyingToWho = $derived(
@@ -488,6 +667,49 @@
   }
 
   const requestedMedia = new Set<string>();
+  const inView = new SvelteSet<string>();
+  const observedRows = new Map<Element, string>();
+  const visitedRows = new SvelteSet<string>();
+  let mediaObserver: IntersectionObserver | undefined;
+
+  function observeMedia(row: HTMLElement, id: string) {
+    mediaObserver ??= new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        const messageId = observedRows.get(entry.target);
+        if (!messageId) continue;
+        if (entry.isIntersecting) {
+          inView.add(messageId);
+          visitedRows.add(messageId);
+        } else inView.delete(messageId);
+      }
+    }, { root: row.closest('.messages') });
+    observedRows.set(row, id);
+    mediaObserver.observe(row);
+    return {
+      destroy() {
+        observedRows.delete(row);
+        mediaObserver?.unobserve(row);
+        if (!observedRows.size) {
+          mediaObserver?.disconnect();
+          mediaObserver = undefined;
+        }
+        inView.delete(id);
+        visitedRows.delete(id);
+        delete mediaUrls[id];
+        delete thumbUrls[id];
+        const timeout = mediaTimeouts.get(id);
+        if (timeout) clearTimeout(timeout);
+        mediaTimeouts.delete(id);
+        requestedMedia.delete(id);
+        downloading = toggleIn(downloading, id, false);
+      },
+    };
+  }
+
+  function hasLocalMedia(msg: Message): boolean {
+    return !!mediaPathFromMessage(msg) || hasInlineMedia(msg);
+  }
+
   /** Local file reads under way, so a re-run of the media effect never repeats one. */
   const readsInFlight = new Set<string>();
   const mediaTimeouts = new Map<string, ReturnType<typeof setTimeout>>();
@@ -495,6 +717,8 @@
   const playWhenReady = new Set<string>();
   /** Failed sends being retried right now: their retry icon spins until the answer is in. */
   let retrying = $state<Set<string>>(new Set());
+
+  let uncertainRetry = $state<{ message: Message; anchor: HTMLElement } | null>(null);
 
   async function retrySend(message: Message) {
     if (!onretry || retrying.has(message.id)) return;
@@ -525,6 +749,7 @@
   async function startDownload(msg: Message, playAfter = false) {
     if (!conversation || downloading.has(msg.id)) return;
     if (playAfter) playWhenReady.add(msg.id);
+    delete mediaUrls[msg.id];
     mediaTimedOut = toggleIn(mediaTimedOut, msg.id, false);
     downloading = toggleIn(downloading, msg.id, true);
     try {
@@ -537,11 +762,16 @@
   }
 
   function mediaUnavailable(msg: Message): boolean {
-    return mediaFailed(msg) || mediaTimedOut.has(msg.id);
+    const resolved = mediaUrls[msg.id];
+    return mediaFailed(msg) || mediaTimedOut.has(msg.id) ||
+      (resolved?.url === null && resolved.path === mediaPathFromMessage(msg));
   }
 
   function mediaUrlFor(msg: Message): string | null {
-    return mediaUrls[msg.id] ?? mediaDataFromMessage(msg);
+    const resolved = mediaUrls[msg.id];
+    return resolved && hasLocalMedia(msg) && resolved.path === mediaPathFromMessage(msg)
+      ? resolved.url
+      : null;
   }
 
   function resizeComposer() {
@@ -574,11 +804,37 @@
   /** The reader moved up on purpose (wheel, touch): stays set until they are back at the end. */
   let leftBottom = false;
   let pendingSnapToLatest = false;
+  let pendingEmailTop = false;
   let prevConvId: string | null = null;
   let prevFirstId: string | null = null;
   let prevLastId: string | null = null;
   let anchorHeight = 0;
   let anchorTop = 0;
+  let placedUnreadStart: Props['unreadStart'] = null;
+  /** Pixels of context kept above the first unread message. */
+  const UNREAD_CONTEXT = 120;
+
+  /** Put one email card's header at the top of the reading pane, not its bottom edge. */
+  function scrollToEmailTop(el: HTMLDivElement, messageId: string) {
+    const row = el.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(messageId)}"]`);
+    if (!row) return;
+    const top = row.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop;
+    el.scrollTop = Math.max(0, top - 6);
+  }
+
+  function scrollToFirstUnread(el: HTMLDivElement, messageId: string) {
+    const rowFor = (id: string) => el.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(id)}"]`);
+    let row = rowFor(messageId);
+    if (!row) {
+      // A stored placeholder can be hidden. Start at the next rendered message in the page.
+      const index = messages.findIndex((m) => m.id === messageId);
+      for (let i = index + 1; i < messages.length && !row; i++) row = rowFor(messages[i].id);
+    }
+    const top = row
+      ? row.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop
+      : el.scrollHeight;
+    el.scrollTop = Math.max(0, top - (isEmail ? 6 : UNREAD_CONTEXT));
+  }
 
   function scrollMessagesToLatest() {
     const el = messagesEl;
@@ -589,14 +845,15 @@
   function snapToLatest() {
     atBottom = true;
     leftBottom = false;
+    const el = messagesEl;
+    const follow = () => {
+      if (el === messagesEl && atBottom && !leftBottom && !hasnewer) scrollMessagesToLatest();
+    };
     scrollMessagesToLatest();
-    queueMicrotask(scrollMessagesToLatest);
+    queueMicrotask(follow);
     requestAnimationFrame(() => {
-      if (atBottom) scrollMessagesToLatest();
-      requestAnimationFrame(() => {
-        if (atBottom) scrollMessagesToLatest();
-        pendingSnapToLatest = false;
-      });
+      follow();
+      requestAnimationFrame(follow);
     });
   }
 
@@ -605,11 +862,11 @@
     const el = messagesEl;
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distance <= AT_END) {
+    if (!hasnewer && distance <= AT_END) {
       atBottom = true;
       leftBottom = false;
     } else {
-      atBottom = !leftBottom && distance < BOTTOM_THRESHOLD;
+      atBottom = !hasnewer && !leftBottom && distance < BOTTOM_THRESHOLD;
     }
     requestPages(el, distance);
   }
@@ -630,6 +887,10 @@
       atBottom = false;
       pendingSnapToLatest = false;
     }
+    const el = messagesEl;
+    if (e.deltaY > 0 && el && hasnewer && el.scrollHeight - el.scrollTop - el.clientHeight <= AT_END) {
+      onloadnewer?.();
+    }
   }
 
   function onMessagesTouchMove() {
@@ -639,7 +900,7 @@
 
   /** Images, stickers and video posters finish loading after render and grow the thread. */
   function onContentLoaded() {
-    if (atBottom && !leftBottom) scrollMessagesToLatest();
+    if (atBottom && !leftBottom && !hasnewer) scrollMessagesToLatest();
   }
 
   // Remember where the view was just before the messages change, to anchor it afterwards.
@@ -654,6 +915,7 @@
   $effect(() => {
     const el = messagesEl;
     const convId = conversation?.id ?? null;
+    const start = unreadStart;
     const count = visibleMessages.length;
     const first = visibleMessages[0];
     const last = visibleMessages[count - 1];
@@ -663,9 +925,10 @@
       const lastId = last?.id ?? null;
       if (convId !== prevConvId) {
         prevConvId = convId;
-        pendingSnapToLatest = true;
-        atBottom = true;
-        leftBottom = false;
+        pendingSnapToLatest = !isEmail;
+        pendingEmailTop = isEmail;
+        atBottom = !isEmail;
+        leftBottom = isEmail;
       }
       const newTail = lastId !== null && prevLastId !== null && lastId !== prevLastId;
       const prepended = !newTail && firstId !== prevFirstId && prevFirstId !== null && lastId === prevLastId;
@@ -675,21 +938,43 @@
         Date.now() - Date.parse(last.timestamp) < 30_000;
       prevFirstId = firstId;
       prevLastId = lastId;
-      if (!convId) return;
+      if (!convId) {
+        pendingEmailTop = false;
+        return;
+      }
 
-      if (pendingSnapToLatest) {
-        if (count > 0) snapToLatest();
-      } else if (hasnewer) {
-        // The run stops short of the live end: nothing may pull the view down to it, and a row
-        // appended to the run leaves what the reader is looking at where it is.
-      } else if (newTail && ((atBottom && !leftBottom) || justSent)) {
-        snapToLatest();
+      if (start && start !== placedUnreadStart) {
+        placedUnreadStart = start;
+        pendingSnapToLatest = false;
+        pendingEmailTop = false;
+        leftBottom = true;
+        atBottom = false;
+        scrollToFirstUnread(el, start.messageId);
+      } else if (isEmail && pendingEmailTop && count > 0) {
+        pendingEmailTop = false;
+        pendingSnapToLatest = false;
+        leftBottom = true;
+        atBottom = false;
+        scrollToEmailTop(el, last.id);
+      } else if (pendingSnapToLatest && count > 0) {
+        pendingSnapToLatest = false;
+        if (!hasnewer) snapToLatest();
       } else if (prepended) {
         // Older messages were added above: keep the same message under the reader's eyes.
         // (Engines with native scroll anchoring have already done it; then there is no gap.)
         const grown = el.scrollHeight - anchorHeight;
         if (grown > 0 && Math.abs(el.scrollTop - anchorTop) < 1) el.scrollTop = anchorTop + grown;
+      } else if (!hasnewer && newTail && ((atBottom && !leftBottom) || justSent)) {
+        if (isEmail) {
+          leftBottom = true;
+          atBottom = false;
+          scrollToEmailTop(el, last.id);
+        } else {
+          snapToLatest();
+        }
       }
+      // A short history page has no scrollbar to trigger loading the next one.
+      if (hasnewer && el.scrollHeight <= el.clientHeight) onloadnewer?.();
     });
   });
 
@@ -698,7 +983,7 @@
     const el = messagesEl;
     if (!el) return;
     const ro = new ResizeObserver(() => {
-      if (pendingSnapToLatest || (atBottom && !leftBottom)) scrollMessagesToLatest();
+      if (!hasnewer && atBottom && !leftBottom) scrollMessagesToLatest();
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -805,49 +1090,45 @@
     if (!conv) return;
     const chatPrefs = conv.auto_download;
     const accountPrefs = account?.auto_download;
-    for (const msg of messages) {
+    for (const msg of visibleMessages) {
+      if (!inView.has(msg.id) || isRevoked(msg)) continue;
+      untrack(() => loadQuoteThumb(msg.reply?.thumbnail_path));
       const kind = mediaKindFromMessage(msg);
       if (!shouldDownloadMedia(kind)) continue;
 
-      const inline = mediaDataFromMessage(msg);
-      if (inline) {
-        mediaUrls[msg.id] = inline;
-        continue;
-      }
-
       const path = mediaPathFromMessage(msg);
-      // `mediaUrls` / `thumbUrls` are read untracked: every resolved read replaces them, and an
-      // effect subscribed to them re-ran over all messages, re-issuing every read still in
-      // flight (quadratic invokes and a growing promise backlog in big sticker groups).
-      const haveUrl = untrack(() => mediaUrls[msg.id]);
-      if (path && !haveUrl && !readsInFlight.has(`m:${msg.id}:${path}`)) {
-        const key = `m:${msg.id}:${path}`;
-        readsInFlight.add(key);
-        readMessageMedia(path)
-          .then((url) => {
-            mediaUrls = { ...mediaUrls, [msg.id]: url };
-          })
-          .catch(() => {})
-          .finally(() => readsInFlight.delete(key));
-      }
-      if (!path && haveUrl) {
-        // The cached file was removed by retention: back to thumbnail + Download.
-        const { [msg.id]: _gone, ...rest } = mediaUrls;
-        mediaUrls = rest;
-        requestedMedia.delete(msg.id);
+      const local = hasLocalMedia(msg);
+      const resolved = untrack(() => mediaUrls[msg.id]);
+      if (local && kind !== 'document' && kind !== 'video' && (!resolved || resolved.path !== path)) {
+        const key = `m:${msg.id}:${path ?? ''}`;
+        if (!readsInFlight.has(key)) {
+          readsInFlight.add(key);
+          void resolveMediaUrl(msg)
+            .then((url) => {
+              const current = messages.find((m) => m.id === msg.id);
+              if (current && !isRevoked(current) && hasLocalMedia(current) && mediaPathFromMessage(current) === path) {
+                mediaUrls[msg.id] = { path, url };
+              }
+            })
+            .finally(() => readsInFlight.delete(key));
+        }
       }
       const thumb = mediaThumbPathFromMessage(msg);
-      if ((!path || kind === 'document') && thumb && !untrack(() => thumbUrls[msg.id]) && !readsInFlight.has(`t:${msg.id}:${thumb}`)) {
+      if ((!local || kind === 'document' || kind === 'video') && thumb && !untrack(() => thumbUrls[msg.id])) {
         const key = `t:${msg.id}:${thumb}`;
-        readsInFlight.add(key);
-        void resolveThumbUrl(thumb)
-          .then((url) => {
-            if (url) thumbUrls = { ...thumbUrls, [msg.id]: url };
-          })
-          .finally(() => readsInFlight.delete(key));
+        if (!readsInFlight.has(key)) {
+          readsInFlight.add(key);
+          void resolveThumbUrl(thumb)
+            .then((url) => {
+              if (url && messages.some((m) => m.id === msg.id && mediaThumbPathFromMessage(m) === thumb)) {
+                thumbUrls[msg.id] = url;
+              }
+            })
+            .finally(() => readsInFlight.delete(key));
+        }
       }
 
-      if (mediaFailed(msg) || path) continue;
+      if (local || mediaFailed(msg)) continue;
       // Only media the effective setting (chat override, else account default) allows is fetched
       // by itself; everything else waits for the user. Voice notes still download on play.
       // A shared post costs an Instagram API call to fetch, so it waits for a click.
@@ -861,7 +1142,7 @@
           setTimeout(() => {
             mediaTimeouts.delete(msg.id);
             downloading = toggleIn(downloading, msg.id, false);
-            if (!mediaUrlFor(msg) && !mediaFailed(msg)) {
+            if (!hasLocalMedia(msg) && !mediaFailed(msg)) {
               mediaTimedOut = toggleIn(mediaTimedOut, msg.id, true);
             }
           }, 20000)
@@ -883,7 +1164,8 @@
 
   $effect(() => {
     for (const msg of messages) {
-      if (mediaFailed(msg) || mediaUrlFor(msg)) {
+      if (mediaFailed(msg) || hasLocalMedia(msg)) {
+        if (hasLocalMedia(msg)) requestedMedia.delete(msg.id);
         const t = mediaTimeouts.get(msg.id);
         if (t) {
           clearTimeout(t);
@@ -901,6 +1183,7 @@
    * the same member: a different sender starts a new run (new gap, own corners, name shown).
    */
   function sameRun(a: Message, b: Message): boolean {
+    if (isEmail) return false;
     if (a.direction !== b.direction) return false;
     if (a.direction === 'outbound' || conversation?.conversation_type !== 'group') return true;
     return senderKey(a) === senderKey(b);
@@ -1054,11 +1337,29 @@
 
   // Live list (images + videos of this chat, chronological) so thumbnails/media that finish
   // loading while the viewer is open update in place; the open item is tracked by id.
+  const lightboxMessage = $derived(
+    lightboxOpen ? visibleMessages.find((m) => m.id === lightboxId) : undefined
+  );
+  let lightboxSource = $state<{ id: string; url: string | null } | null>(null);
+  $effect(() => {
+    const msg = lightboxMessage;
+    lightboxSource = null;
+    if (!msg || !hasLocalMedia(msg) || mediaUrlFor(msg)) return;
+    let active = true;
+    void resolveMediaUrl(msg).then((url) => {
+      if (active) lightboxSource = { id: msg.id, url };
+    });
+    return () => { active = false; };
+  });
+
   const lightboxItems = $derived<LightboxItem[]>(
     lightboxOpen
-      ? buildLightboxItems(visibleMessages, mediaUrlFor, mediaUnavailable, {
+      ? buildLightboxItems(visibleMessages, (m) => (
+          mediaUrlFor(m) ?? (lightboxSource?.id === m.id ? lightboxSource.url : null)
+        ), (m) => mediaUnavailable(m) || (lightboxSource?.id === m.id && !lightboxSource.url), {
           thumbFor: (m) => thumbUrls[m.id] ?? null,
-          downloading: (m) => downloading.has(m.id),
+          downloading: (m) => downloading.has(m.id) ||
+            (m.id === lightboxId && hasLocalMedia(m) && lightboxSource?.id !== m.id),
           owner: nameOwner,
         })
       : []
@@ -1113,6 +1414,8 @@
 
   /** Puts files in the pending bar, already read, so Send does no work. */
   async function stageFiles(files: File[], hint?: ComposerFileKind) {
+    const chat = conversation?.id;
+    if (!chat) return;
     const staged: PendingAttachment[] = [];
     for (const file of files) {
       const { kind, mime } = classifyFile(file.name, file.type, hint);
@@ -1127,11 +1430,11 @@
         preview: kind === 'image' ? `data:${mime};base64,${data_base64}` : null,
       });
     }
-    pending = [...pending, ...staged];
+    setPending(chat, [...pendingFor(chat), ...staged]);
   }
 
   function removePending(id: string) {
-    pending = removeAttachment(pending, id);
+    if (conversation) setPending(conversation.id, removeAttachment(pending, id));
   }
 
   async function onPickFile(kind: ComposerFileKind, e: Event) {
@@ -1163,7 +1466,10 @@
   /** Only a drag carrying files is ours: a dragged link or selection keeps its usual meaning. */
   function carriesFiles(event: DragEvent): boolean {
     const types = event.dataTransfer?.types;
-    return Boolean(types && Array.from(types).includes('Files'));
+    if (!types) return false;
+    const list = Array.from(types);
+    // WebKitGTK may report a file drag as text/uri-list alone.
+    return list.includes('Files') || list.includes('text/uri-list');
   }
 
   function onThreadDragEnter(event: DragEvent) {
@@ -1194,6 +1500,48 @@
     event.preventDefault();
     await stageFiles(files);
   }
+
+  /** Native drag-drop (Tauri) delivers file paths; read each and stage it like a picked file. */
+  async function stageDroppedPaths(paths: string[]) {
+    const files: File[] = [];
+    for (const path of paths) {
+      try {
+        const b64 = await invoke<string>('read_dropped_file', { path });
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        files.push(new File([bytes], path.split(/[\\/]/).pop() || 'file'));
+      } catch {
+        // Folders and unreadable files are skipped.
+      }
+    }
+    if (files.length) await stageFiles(files);
+  }
+
+  $effect(() => {
+    let unlisten: (() => void) | undefined;
+    let gone = false;
+    // The browser preview has no webview to hear file drops from.
+    if (!isTauri()) return;
+    getCurrentWebview()
+      .onDragDropEvent((event) => {
+        const e = event.payload;
+        if (e.type === 'enter' || e.type === 'over') {
+          if (!recControls.inputDisabled) dropActive = true;
+        } else if (e.type === 'leave') {
+          dropActive = false;
+        } else if (e.type === 'drop') {
+          dropActive = false;
+          if (!recControls.inputDisabled) void stageDroppedPaths(e.paths);
+        }
+      })
+      .then((fn) => (gone ? fn() : (unlisten = fn)))
+      .catch(() => {});
+    return () => {
+      gone = true;
+      unlisten?.();
+    };
+  });
 
   /** A drop anywhere else would make the webview open the file, so swallow it. */
   function onWindowDragOver(event: DragEvent) {
@@ -1242,7 +1590,7 @@
     const caption = draft.trim();
     if (pending.length && onsendattachment) {
       const items = pending;
-      pending = [];
+      if (conversation) setPending(conversation.id, []);
       ondraft('');
       for (const [at, item] of items.entries()) {
         await onsendattachment({
@@ -1258,10 +1606,35 @@
     if (caption) onsend(expandMentions(caption, pickedMentions));
   }
 
+  async function submitEmail(payload: EmailSendPayload) {
+    if (!conversation || !onsendemail) return;
+    const conv = conversation;
+    const replyTarget = replyingTo?.conversation_id === conv.id ? replyingTo : null;
+    await onsendemail({
+      ...payload,
+      reply_to_message_id: payload.reply_to_message_id ?? replyTarget?.id ?? null,
+      // The page drops them once the mail has left, so an undone or failed send keeps them.
+      attachments: pendingFor(conv.id).map((item) => ({
+        filename: item.filename,
+        mime: item.mime,
+        data_base64: item.data_base64,
+      })),
+    });
+  }
+
+  async function discardEmailCompose() {
+    picker = null;
+    if (ondiscardemail) {
+      await ondiscardemail();
+      return;
+    }
+    oncancelreply?.();
+  }
+
   function sendPayload(payload: AttachmentPayload) {
     onsendattachment?.(payload);
     picker = null;
-    pending = [];
+    if (conversation) setPending(conversation.id, []);
   }
 
   async function sendGiphyItem(item: GiphyItem, kind: 'gif' | 'sticker') {
@@ -1573,7 +1946,16 @@
    *  the empty thread never leaves the person typing into nothing. Fields, buttons, open
    *  dialogs and shortcuts keep their own keys. */
   function typeIntoComposer(event: KeyboardEvent) {
-    if (event.defaultPrevented || event.isComposing || !composerEl) return;
+    if (event.defaultPrevented || event.isComposing) return;
+    if (isEmail) {
+      if (!emailComposeOpen) return;
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && (active.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) || active.closest('[role="dialog"], [role="menu"], [role="toolbar"], [aria-modal="true"], .reaction-people'))) return;
+      if (document.querySelector('[role="dialog"], [role="menu"], [aria-modal="true"]')) return;
+      emailComposerEl?.focus();
+      return;
+    }
+    if (!composerEl) return;
     if (event.ctrlKey || event.metaKey || event.altKey || event.key.length !== 1) return;
     const active = document.activeElement;
     if (active === composerEl) return;
@@ -1626,6 +2008,16 @@
   {/if}
 {/snippet}
 
+{#if uncertainRetry}
+  {@const retry = uncertainRetry}
+  <AnchoredPopover anchor={retry.anchor} title="Send again?" width={280} onclose={() => (uncertainRetry = null)}>
+    <div class="pop-body">
+      <p>This email may already have been sent. Check your Sent folder first: sending again could deliver it twice.</p>
+      <button type="button" onclick={() => { uncertainRetry = null; void retrySend(retry.message); }}>Send again</button>
+    </div>
+  </AnchoredPopover>
+{/if}
+
 <svelte:window onresize={() => (reactionPopover = null)} onkeydown={composerEscape} ondragover={onWindowDragOver} ondrop={onWindowDrop} />
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -1647,11 +2039,11 @@
       {/if}
 
       <div class="header-avatar-wrap">
-        <div class="header-avatar" style="background: {avatarColor(conversation.title)}">
+        <div class="header-avatar" style="background: {avatarColor(isEmail ? emailHeaderAvatarLabel : conversation.title)}">
           {#if conversationAvatar(conversation)}
             <img class="avatar-img" src={conversationAvatar(conversation) ?? ''} alt="" />
           {:else}
-            {getInitials(conversation.title)}
+            {getInitials(isEmail ? emailHeaderAvatarLabel : conversation.title)}
           {/if}
         </div>
         {#if account}
@@ -1665,11 +2057,23 @@
       </div>
 
       <button class="header-info" type="button" onclick={() => onheaderclick?.()} aria-label="Contact details">
-        <h2>{conversation.title}</h2>
-        {#if account}
-          <span class="subtitle">{account.name}</span>
-        {:else if conversation.conversation_type === 'group'}
-          <span class="subtitle">Group</span>
+        <span class="header-who">
+          <h2>{isEmail ? emailHeaderTitle : conversation.title}</h2>
+          {#if isEmail}
+            <span class="subtitle">
+              {account?.identity || account?.name || 'Email'}{#if emailParticipantsSummary} · {emailParticipantsSummary}{/if}
+            </span>
+          {:else if account}
+            <span class="subtitle">{account.name}</span>
+          {:else if conversation.conversation_type === 'group'}
+            <span class="subtitle">Group</span>
+          {/if}
+        </span>
+        {#if contactLocale}
+          <span class="header-contact-place" title="Local time in {contactLocale.country}">
+            <span class="header-country">{contactLocale.flag} {contactLocale.country}</span>
+            <span class="header-localtime">{contactLocalTime}</span>
+          </span>
         {/if}
       </button>
       {#if callTarget}
@@ -1771,7 +2175,7 @@
             class="status"
             class:read={m.status === 'read'}
             class:failed={m.status === 'failed'}
-            aria-label={m.status === 'failed' ? 'Failed' : m.status === 'read' ? 'Read' : 'Sent'}
+            aria-label={m.status === 'failed' ? 'Failed' : m.status === 'read' ? 'Read' : m.status === 'delivered' ? 'Delivered' : 'Sent'}
           >
             {#if m.status === 'failed'}!
             {:else if m.status === 'read' || m.status === 'delivered'}✓✓
@@ -1783,7 +2187,10 @@
               class="retry-send"
               class:spinning={retrying.has(m.id)}
               disabled={retrying.has(m.id)}
-              onclick={() => void retrySend(m)}
+              onclick={(e) => {
+                if (m.metadata?.email_send_uncertain) uncertainRetry = { message: m, anchor: e.currentTarget };
+                else void retrySend(m);
+              }}
               aria-label="Retry sending"
               title="Send it again"
             >
@@ -1797,6 +2204,7 @@
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
       class="messages"
+      class:email-thread={isEmail}
       bind:this={messagesEl}
       onscroll={onMessagesScroll}
       onwheel={onMessagesWheel}
@@ -1805,7 +2213,7 @@
     >
       {#if visibleMessages.length === 0 && loading}
         <div class="thread-loading" role="status" aria-label="Loading messages"><span class="thread-spinner"></span></div>
-      {:else if visibleMessages.length === 0}
+      {:else if visibleMessages.length === 0 && !isEmail}
         <div class="thread-empty-msgs">
           <p>No messages synced for this chat yet.</p>
           <p class="hint">
@@ -1842,7 +2250,7 @@
         {@const sharedPost = !!msg.metadata?.share_url && msg.metadata?.share_kind !== 'story' && !revoked}
         {@const previewUrl = !rich && !revoked && !kind ? firstUrl(msg.body) : null}
         {@const translation = translations[msg.id]}
-        {@const hasContent = !!kind || !!caption || revoked}
+        {@const hasContent = !!kind || !!caption || revoked || (!!msg.metadata?.email && (!!msg.body || !!msg.metadata?.email_html || (Array.isArray(msg.metadata?.email_attachments) && msg.metadata.email_attachments.length > 0)))}
         {@const searchHit = chatSearchQuery.trim() && (msg.body || '').toLowerCase().includes(chatSearchQuery.trim().toLowerCase())}
         {@const showsSender = msg.direction === 'inbound' && conversation.conversation_type === 'group' && (pos === 'single' || pos === 'first')}
         {@const forwarded = !!msg.metadata?.forwarded && !revoked}
@@ -1854,6 +2262,7 @@
         <div
           class="msg-row"
           data-msg-id={msg.id}
+          use:observeMedia={msg.id}
           role="group"
           class:selecting={!!selected}
           class:selected={!!selected?.has(msg.id)}
@@ -1870,6 +2279,7 @@
           class:group-middle={pos === 'middle'}
           class:group-last={pos === 'last'}
           class:search-hit={searchHit}
+          class:email-msg={isEmail}
           class:sticker-row={kind === 'sticker' && !caption && !msg.reply}
           oncontextmenu={(e) => {
             e.preventDefault();
@@ -1881,6 +2291,24 @@
           {#if selected}
             <input type="checkbox" class="select-box" checked={selected.has(msg.id)} aria-label="Select message" />
           {/if}
+          {#if isEmail && conversation}
+            <div class="email-msg-body">
+              <EmailMessage
+                {msg}
+                {conversation}
+                attachmentRows={msg.remote_id ? (emailAttachmentRows.get(msg.remote_id) ?? []) : []}
+                {downloading}
+                accountEmail={account?.identity ?? null}
+                bodyActive={visitedRows.has(msg.id) || inView.has(msg.id)}
+                ondownload={(row) => void startDownload(row)}
+                onsave={(row) => conversation && void saveMessageMediaFile(conversation.account_id, conversation.id, row, nameOwner)}
+                onreply={(row) => onreplyemail?.(row)}
+                onreplyall={(row) => onreplyallemail?.(row)}
+                onforward={(row) => void onforwardemail?.(row)}
+              />
+              {@render msgFooter(msg)}
+            </div>
+          {:else}
           <div
             class="bubble"
             class:image-bubble={(kind === 'image' || kind === 'sticker') && !!media}
@@ -1924,7 +2352,7 @@
                 variant={msg.direction === 'outbound' ? 'out' : 'in'}
                 sender={rp.sender_name ?? null}
                 snippet={quoteLabel(rp.media_type, rp.snippet, rp.filename) || 'Message'}
-                thumb={rp.thumbnail_path ? (quoteThumbs[rp.thumbnail_path] ?? null) : null}
+                thumb={rp.thumbnail_path && visitedRows.has(msg.id) ? (quoteThumbs[rp.thumbnail_path] ?? null) : null}
                 onclick={target && onjumptomessage ? () => onjumptomessage(target) : undefined}
                 title="Go to the original message"
               />
@@ -1937,11 +2365,12 @@
             {#if kind === 'image' || kind === 'sticker' || kind === 'video'}
               {#if media && kind !== 'video'}
                 <button type="button" class="media-open" onclick={() => openLightboxForMessage(msg)} aria-label="View {mediaIconLabel(kind)}">
-                  <img class="msg-media" class:sticker={kind === 'sticker'} src={media} alt={caption || mediaIconLabel(kind)} />
+                  <img class="msg-media" class:sticker={kind === 'sticker'} src={media} alt={caption || mediaIconLabel(kind)} decoding="async" />
                 </button>
-              {:else if media}
+              {:else if kind === 'video' && hasLocalMedia(msg) && visitedRows.has(msg.id)}
                 <VideoMessage
-                  src={media}
+                  load={() => resolveMediaUrl(msg)}
+                  poster={thumbUrls[msg.id]}
                   autoplay={playWhenReady.has(msg.id)}
                   onstarted={() => playWhenReady.delete(msg.id)}
                   onfail={() => (videoErrors = toggleIn(videoErrors, msg.id, true))}
@@ -1954,7 +2383,7 @@
                   </p>
                 {/if}
               {:else}
-                {@const state = mediaUnavailable(msg) ? 'failed' : downloading.has(msg.id) ? 'downloading' : 'idle'}
+                {@const state = mediaUnavailable(msg) ? 'failed' : (hasLocalMedia(msg) || downloading.has(msg.id)) ? 'downloading' : 'idle'}
                 {@const thumb = thumbUrls[msg.id]}
                 {@const size = formatFileSize(mediaSizeFromMessage(msg))}
                 <button
@@ -1987,7 +2416,7 @@
               {#if media}
                 <AudioMessage src={media} autoplay={playWhenReady.has(msg.id)} onstarted={() => playWhenReady.delete(msg.id)} />
               {:else}
-                {@const state = mediaUnavailable(msg) ? 'failed' : downloading.has(msg.id) ? 'downloading' : 'idle'}
+                {@const state = mediaUnavailable(msg) ? 'failed' : (hasLocalMedia(msg) || downloading.has(msg.id)) ? 'downloading' : 'idle'}
                 {@const size = formatFileSize(mediaSizeFromMessage(msg))}
                 <div class="media-fallback audio-pending" class:failed={state === 'failed'}>
                   <button type="button" class="audio-play" disabled={state === 'downloading'} onclick={() => startDownload(msg, true)} aria-label={state === 'failed' ? 'Retry downloading audio' : 'Play audio'}>
@@ -2001,7 +2430,7 @@
                 </div>
               {/if}
             {:else if kind === 'document'}
-              {@const state = media ? 'ready' : mediaUnavailable(msg) ? 'failed' : downloading.has(msg.id) ? 'downloading' : 'idle'}
+              {@const state = hasLocalMedia(msg) ? 'ready' : mediaUnavailable(msg) ? 'failed' : downloading.has(msg.id) ? 'downloading' : 'idle'}
               {@const size = formatFileSize(mediaSizeFromMessage(msg))}
               {@const thumb = thumbUrls[msg.id]}
               <div class="doc-card" class:failed={state === 'failed'} class:with-preview={!!thumb}>
@@ -2029,7 +2458,9 @@
                 {/if}
               </div>
             {:else if rich?.kind === 'contact'}
-              <ContactCard contact={rich} onAccent={msg.direction === 'outbound'} onmessage={conversation ? (digits, name) => openContactChat(digits, name) : undefined} />
+              {#each [rich, ...(rich.more ?? [])] as card (card.name + card.phones.join())}
+                <ContactCard contact={card} onAccent={msg.direction === 'outbound'} onmessage={conversation ? (digits, name) => openContactChat(digits, name) : undefined} />
+              {/each}
             {:else if rich?.kind === 'location'}
               <LocationCard location={rich} />
             {:else if pollInCard}
@@ -2049,7 +2480,7 @@
               <SharedPostPanel {msg} accountId={conversation.account_id} conversationId={conversation.id} />
             {/if}
             </div>
-            {#if kind && shouldDownloadMedia(kind) && mediaUnavailable(msg) && !media}
+            {#if kind && shouldDownloadMedia(kind) && mediaUnavailable(msg) && !hasLocalMedia(msg)}
               <p class="hint">{typeof msg.metadata?.media_error === 'string' ? msg.metadata.media_error : 'Media download timed out.'}</p>
             {/if}
             {#if caption && !rich && (!kind || isInlineMediaKind(kind))}
@@ -2087,6 +2518,7 @@
               </div>
             {/if}
           </div>
+          {/if}
         </div>
         {/if}
       {/each}
@@ -2112,12 +2544,56 @@
       </div>
     {/if}
 
-    <footer class="composer" class:locked={composerLocked}>
+    {#if isEmail && onundodiscard}
+      <div class="discard-note" role="status">
+        <span>Draft discarded</span>
+        <button type="button" onclick={() => onundodiscard?.()}>Undo</button>
+      </div>
+    {/if}
+
+    {#if !isEmail || emailComposeOpen}
+    <footer class="composer" class:locked={composerLocked} class:email-composer-footer={isEmail}>
       <input bind:this={fileImageEl} class="hidden-file" type="file" accept="image/*" onchange={(e) => onPickFile('image', e)} />
       <input bind:this={fileVideoEl} class="hidden-file" type="file" accept="video/*" onchange={(e) => onPickFile('video', e)} />
       <input bind:this={fileAudioEl} class="hidden-file" type="file" accept="audio/*" onchange={(e) => onPickFile('audio', e)} />
       <input bind:this={fileDocEl} class="hidden-file" type="file" multiple onchange={(e) => onPickFile('document', e)} />
 
+      {#if isEmail}
+        {#if replyingTo}
+          <div class="reply-bar">
+            <MessageQuote
+              variant="composer"
+              sender={replyingToWho}
+              snippet={messageSnippet(replyingTo)}
+              thumb={replyBarThumb}
+            />
+            <button type="button" class="reply-cancel" onclick={() => oncancelreply?.()} aria-label="Cancel reply" title="Cancel reply (Esc)">×</button>
+          </div>
+        {/if}
+        {#key `${conversation.id}|${emailCompose.epoch ?? 0}`}
+        <EmailComposer
+          bind:this={emailComposerEl}
+          {...emailCompose}
+          {conversation}
+          {account}
+          {draft}
+          subject={draftSubject}
+          {replyingTo}
+          {replyingToAll}
+          messages={visibleMessages}
+          {pending}
+          locked={composerLocked}
+          ondraft={(v) => ondraft(v)}
+          onsubject={(v) => ondraftsubject?.(v)}
+          onsubmit={submitEmail}
+          onremoveattachment={removePending}
+          onattach={() => fileDocEl?.click()}
+          onattachfile={(file) => stageFiles([file])}
+          ondiscard={discardEmailCompose}
+          oncancelreply={() => oncancelreply?.()}
+        />
+        {/key}
+      {:else}
       <div class="composer-toolbar" inert={recControls.inputDisabled}>
         <div class="format-bar">
           <button type="button" class="format-btn" onclick={() => applyMark('bold')} aria-label="Bold">B</button>
@@ -2380,7 +2856,9 @@
           {/if}
         </div>
       {/if}
+      {/if}
     </footer>
+    {/if}
     {#if dropActive}
       <div class="drop-overlay">
         <div class="drop-card">
@@ -2422,6 +2900,33 @@
 </div>
 
 <style>
+  .discard-note {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 7px 12px;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-panel);
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
+  .discard-note button {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text);
+    padding: 3px 10px;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .discard-note button:hover {
+    background: var(--bg-hover);
+  }
+
   .thread {
     flex: 1 1 auto;
     display: flex;
@@ -2506,14 +3011,25 @@
     background: transparent;
     text-align: left;
     cursor: pointer;
-    padding: 2px 4px;
+    padding: 2px 6px;
     border-radius: var(--radius-sm);
     color: inherit;
     overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
   }
 
   .header-info:hover {
     background: var(--bg-hover);
+  }
+
+  .header-who {
+    display: block;
+    min-width: 0;
+    flex: 1 1 auto;
+    text-align: left;
   }
 
   .header-info h2 {
@@ -2523,6 +3039,34 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .header-contact-place {
+    flex: 0 0 auto;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 1px;
+    min-width: 0;
+    text-align: right;
+    line-height: 1.25;
+  }
+
+  .header-country {
+    max-width: 170px;
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .header-localtime {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 
   .subtitle {
@@ -2614,6 +3158,11 @@
     display: flex;
     flex-direction: column;
     gap: 1px;
+  }
+
+  /* Rows keep their full height: in a scrolling flex column a long bubble could otherwise shrink and clip its last line. */
+  .messages > :global(*) {
+    flex-shrink: 0;
   }
 
   .date-sep {
@@ -3108,17 +3657,23 @@
 
   .status {
     font-size: 10px;
-    opacity: 0.7;
+    color: inherit;
+    opacity: 0.85;
+  }
+
+  /* Sent and delivered ticks take the bubble's own text colour; only a read tick is green. */
+  .outbound .status:not(.read):not(.failed) {
+    color: var(--text-on-accent, var(--primary-foreground, #ffffff));
   }
 
   .status.read {
-    color: var(--accent);
+    color: var(--read-tick, #16a34a);
     opacity: 1;
   }
 
   .outbound .status.read {
-    color: var(--text-on-accent);
-    opacity: 0.95;
+    color: var(--read-tick-on-bubble, #4ade80);
+    opacity: 1;
   }
 
   .retry-send {
@@ -4259,6 +4814,18 @@
       font-size: 16px;
     }
 
+    .header-info {
+      gap: 8px;
+    }
+
+    .header-country {
+      max-width: 96px;
+    }
+
+    .header-localtime {
+      font-size: 11px;
+    }
+
     .messages {
       padding: 16px 12px;
       padding-bottom: calc(16px + var(--safe-bottom));
@@ -4303,4 +4870,86 @@
     text-decoration: underline;
     cursor: pointer;
   }
+  /* Email threads read like mail: each message is a full-width card, not a chat bubble. */
+  .messages.email-thread {
+    padding: 18px clamp(14px, 3vw, 28px) 26px;
+    gap: 0;
+  }
+
+  .msg-row.email-msg {
+    justify-content: stretch;
+    align-items: stretch;
+    margin-bottom: 0;
+  }
+
+  .msg-row.email-msg.gap {
+    margin-top: 14px;
+  }
+
+  .msg-row.email-msg.gap:first-child {
+    margin-top: 0;
+  }
+
+  .email-msg-body {
+    flex: 1 1 auto;
+    min-width: 0;
+    width: 100%;
+    max-width: 880px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .msg-row.email-msg .select-box {
+    align-self: center;
+    margin-right: 0;
+  }
+
+  .msg-row.email-msg .msg-time,
+  .msg-row.email-msg.outbound .msg-time {
+    color: var(--text-muted);
+    opacity: 0.9;
+    margin-top: 5px;
+    padding-right: 4px;
+  }
+
+  .msg-row.email-msg.outbound .status:not(.read):not(.failed) {
+    color: inherit;
+  }
+
+  .msg-row.email-msg .status.failed {
+    color: var(--destructive, #ef4444);
+  }
+
+  .subtitle {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .composer.email-composer-footer {
+    padding: 12px clamp(12px, 3vw, 26px) calc(16px + var(--safe-bottom));
+  }
+
+  .composer.email-composer-footer :global(.email-composer),
+  .composer.email-composer-footer .reply-bar {
+    max-width: 880px;
+    margin-left: auto;
+    margin-right: auto;
+  }
+
+  @media (max-width: 639px) {
+    .messages.email-thread {
+      padding: 12px 10px 16px;
+    }
+
+    .msg-row.email-msg.gap {
+      margin-top: 10px;
+    }
+
+    .composer.email-composer-footer {
+      padding: 10px 10px calc(10px + var(--safe-bottom));
+    }
+  }
+
 </style>

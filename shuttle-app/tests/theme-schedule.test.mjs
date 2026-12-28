@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { build } from 'esbuild';
-const result = await build({ entryPoints: ['src/lib/theme.ts'], bundle: true, platform: 'node', format: 'esm', write: false });
+const result = await build({ entryPoints: ['src/lib/theme.ts'], bundle: true, platform: 'node', format: 'esm', write: false, banner: { js: 'var $state = (value) => value;' } });
 const { scheduledScheme } = await import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
 const config = { color_scheme: 'light', dark_schedule: 'time', dark_from: '18:00', dark_to: '06:00' };
 test('fixed schedule crosses midnight and switches at boundaries', () => {

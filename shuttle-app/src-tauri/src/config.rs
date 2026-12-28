@@ -25,7 +25,16 @@ pub struct AppConfig {
     pub integrations: IntegrationsConfig,
     #[serde(default)]
     pub performance: PerformanceConfig,
+    /// Seconds the composer holds an email before sending, so it can be undone. 0 is off.
+    #[serde(default = "default_undo_send_seconds")]
+    pub email_undo_send_seconds: u32,
 }
+
+fn default_undo_send_seconds() -> u32 {
+    5
+}
+
+pub const UNDO_SEND_CHOICES: [u32; 5] = [0, 5, 10, 20, 30];
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -39,6 +48,7 @@ impl Default for AppConfig {
             ai: AiConfig::default(),
             integrations: IntegrationsConfig::default(),
             performance: PerformanceConfig::default(),
+            email_undo_send_seconds: default_undo_send_seconds(),
         }
     }
 }
@@ -319,6 +329,13 @@ pub struct PrivacyConfig {
     /// where the shared point is, and this device's IP address.
     #[serde(default = "default_true")]
     pub map_tiles: bool,
+    /// Load remote images in HTML email. Off blocks every remote image and background URL
+    /// until the person chooses to show images for one message.
+    #[serde(default)]
+    pub email_remote_images: bool,
+    /// Lowercase sender addresses whose remote images always load.
+    #[serde(default)]
+    pub email_image_senders: Vec<String>,
 }
 
 impl Default for PrivacyConfig {
@@ -328,6 +345,8 @@ impl Default for PrivacyConfig {
             usage_diagnostics: false,
             link_previews: true,
             map_tiles: true,
+            email_remote_images: false,
+            email_image_senders: Vec::new(),
         }
     }
 }
@@ -553,5 +572,22 @@ mod api_key_tests {
         let public = serde_json::to_string(&cfg.public_view()).unwrap();
         assert!(!public.contains("abcdef123456") && !public.contains("GIPHYKEY"));
         assert!(public.contains("sk-…456") && public.contains("GIP…567"));
+    }
+}
+
+#[cfg(test)]
+mod email_config_tests {
+    use super::*;
+
+    #[test]
+    fn remote_images_are_off_unless_already_chosen() {
+        let fresh: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(!fresh.privacy.email_remote_images);
+        assert_eq!(fresh.email_undo_send_seconds, 5);
+        let older: AppConfig = serde_json::from_str(r#"{"privacy":{}}"#).unwrap();
+        assert!(!older.privacy.email_remote_images);
+        let chosen: AppConfig =
+            serde_json::from_str(r#"{"privacy":{"email_remote_images":true}}"#).unwrap();
+        assert!(chosen.privacy.email_remote_images);
     }
 }
