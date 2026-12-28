@@ -48,7 +48,12 @@ impl Manifest {
 }
 
 pub fn manifest_url() -> Option<String> {
-    let base = crate::env::components_base_url()?;
+    // Unit tests never read the published manifest: its contents change with every release.
+    let base = if cfg!(test) {
+        "http://127.0.0.1:1".to_string()
+    } else {
+        crate::env::components_base_url()?
+    };
     let trimmed = base.trim();
     if trimmed.is_empty() {
         return None;
