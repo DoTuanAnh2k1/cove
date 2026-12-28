@@ -24,9 +24,9 @@ cd "$DIR"
 
 # Pinned GOWA release. To move the pin, follow "Moving the pin" in README.md:
 # update this tag and regenerate checksums.txt in the same change.
-GOWA_PINNED_VERSION="v9.12.0"
+GOWA_PINNED_VERSION="v9.12.4"
 # Commit of that tag. build.sh refuses a tag that moved.
-GOWA_PINNED_COMMIT="9f6b760d33c08386158a38589efcee477d4099cd"
+GOWA_PINNED_COMMIT="e6f0eece7d2706fa7cfa1a30c8e512124de02bf0"
 GOWA_VERSION="${SHUTTLE_GOWA_VERSION:-$GOWA_PINNED_VERSION}"
 GOWA_REPO="aldinokemal/go-whatsapp-web-multidevice"
 CHECKSUMS="$DIR/checksums.txt"

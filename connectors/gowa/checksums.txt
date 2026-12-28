@@ -1,9 +1,9 @@
-# GOWA pinned tag: v9.12.0 (aldinokemal/go-whatsapp-web-multidevice). sha256sum format; checked by fetch.sh.
-3d07410748a23b106e8017ad02c03b02534de48d1bc3fd4e48ebf3c07e02572e  whatsapp_9.12.0_darwin_amd64.zip
-c0bc7874243d69ed38123a895225a0702a92fecd728cd710ced9d3ef6e2433e9  whatsapp_9.12.0_darwin_arm64.zip
-fb788c01ff4d4b982840389e20b8096303c42f82fa525925bc8be80159d22e4f  whatsapp_9.12.0_linux_amd64.zip
-d2f3b9ca3a537f800bf534390c1d6a50fcb066ed36d7d8f238852a77e8257eba  whatsapp_9.12.0_linux_arm64.zip
-d07f7cb22e204fedb9049f2c63be853b9703acfe255f719fedd294af5e2564a9  whatsapp_9.12.0_linux_armv7.zip
-ccd8e15692acb297f2c6507b918d5334ffb66bd00c5025f9c4355d3947c7cdbc  whatsapp_9.12.0_windows_amd64.zip
+# GOWA pinned tag: v9.12.4 (aldinokemal/go-whatsapp-web-multidevice). sha256sum format; checked by fetch.sh.
+955cd3fc7466552b552be3900df871100b530970d6f88f4ee9eb273f8493489d  whatsapp_9.12.4_darwin_amd64.zip
+bffa44473cc9ebf7954d2902f23a0abf38a1eb808a9bdd854210871d47f28def  whatsapp_9.12.4_darwin_arm64.zip
+cf44716b9c0be6af19fe2fc3d1524ba33cd9b530141aae9908788cac1611868b  whatsapp_9.12.4_linux_amd64.zip
+05dbb8e73127279391e29327cf499632d36244579e670d58a15510df31cfc13a  whatsapp_9.12.4_linux_arm64.zip
+dbf453d92f8b16146a4fb53158e5e0399145e03580cb8a0e6860d924abe1d2f3  whatsapp_9.12.4_linux_armv7.zip
+acaf7955e50e31f6a2bca5a9b7bc3ea865fd8f306b8b0ea0ae62a5d8885c35ea  whatsapp_9.12.4_windows_amd64.zip
 # sqlite3mc amalgamation the patched build links (utelle/SQLite3MultipleCiphers v2.7.1); checked by build.sh.
 d6bc59678e015c5ac6d3ec5d7b657c351230b36c8052b185e446c9d52ba01af0  sqlite3mc-2.7.1-sqlite-3.54.1-amalgamation.zip

@@ -14,9 +14,9 @@ Point Shuttle at an already-running instance with `SHUTTLE_GOWA_URL` (still must
 
 ### Pinned version
 
-`fetch.sh` does not follow GitHub's "latest" release. It fetches the exact tag in `GOWA_PINNED_VERSION` (currently `v9.12.0`), so every build gets the same GOWA. Use `./connectors/gowa/fetch.sh --print-version` to see the tag it will fetch.
+`fetch.sh` does not follow GitHub's "latest" release. It fetches the exact tag in `GOWA_PINNED_VERSION` (currently `v9.12.4`, the newest release of the v9 line; v10 changes the device API and needs all four patches rewritten), so every build gets the same GOWA. Use `./connectors/gowa/fetch.sh --print-version` to see the tag it will fetch.
 
-The release assets are the archives for `linux_amd64`, `linux_arm64`, `linux_armv7`, `darwin_amd64`, `darwin_arm64`, `windows_amd64` and `windows_arm64`. `v9.12.0` has no `windows_arm64` asset. Shuttle builds from source and does not use them (see below).
+The release assets are the archives for `linux_amd64`, `linux_arm64`, `linux_armv7`, `darwin_amd64`, `darwin_arm64`, `windows_amd64` and `windows_arm64`. `v9.12.4` has no `windows_arm64` asset. Shuttle builds from source and does not use them (see below).
 
 ### Patched build and encrypted stores
 

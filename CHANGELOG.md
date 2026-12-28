@@ -49,6 +49,7 @@ Versions **0.0.1–0.0.9** reconstruct the development history from Cursor agent
 - Delivery ticks on messages you send. One tick means sent. Two ticks means the other person's phone has it. Two green ticks means they read it. WhatsApp shows all three (in a group only the delivered tick, since one reader says nothing about the rest); Telegram shows sent and read, as Telegram itself does. Signal, Instagram and Messenger do not report receipts to Shuttle yet.
 
 ### Changed
+- The WhatsApp helper (GOWA) moves from v9.12.0 to v9.12.4. An older sync result can no longer replace a chat's newer last-message time in the helper's store, a failed logout can no longer reconnect the old session, and phone numbers and pairing codes stay out of its log.
 - Inbox search shows contacts and chats first, then messages, newest first. Results appear as they are found instead of after everything, including the mail server, has answered.
 - Inbox search covers only the account selected in the sidebar, or the ticked networks, unless **All** is on.
 - Remote images in email are blocked by default. Each message offers **Show images** and **Always show from this sender**. A choice you already made in Settings is kept.
