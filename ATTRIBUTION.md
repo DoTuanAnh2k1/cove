@@ -10,6 +10,8 @@ The Shuttle name and logo (`shuttle-logov1.1.*`, `shuttle-app/static/shuttle-log
 
 Network names and logos (WhatsApp, Telegram, Signal, Messenger, Instagram, Facebook, and others) are trademarks of their respective owners. Shuttle is an independent project and is not affiliated with, endorsed by, or sponsored by those companies.
 
+A network may limit, suspend or ban accounts that use third-party connectors. You connect accounts at your own risk; see [Third-party connectors and your accounts](README.md#third-party-connectors-and-your-accounts).
+
 ## Connector backends
 
 These are the libraries and binaries the sidecars use. Shuttle’s wrappers live in `connectors/` and speak a private stdin/stdout JSON protocol; they do not embed these projects’ source.

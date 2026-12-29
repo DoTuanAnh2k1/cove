@@ -159,19 +159,26 @@ On narrow screens it moves to the **top** of the thread instead of the side.
 **Container class:** `settings-pane`  
 **Component:** `SettingsPanel.svelte`
 
-Replaces the list pane when Settings is open. Tabs:
+Replaces the list pane when Settings is open. The nav has a search box (`src/lib/settingsSearch.ts` lists what it finds; add new settings there) and these sections:
 
-| Tab | Covers |
-|---|---|
-| Appearance | Theme, color scheme, font scale, datetime format |
-| Notifications | Enable/disable, quiet hours |
-| Privacy | Crash reports, usage diagnostics |
-| Channels | Per-network color/tag styling |
-| Workspaces & priorities | Organize chats into buckets |
-| Accounts | Manage connected accounts |
-| Routing | Forward rules (auto-forward messages) |
-| Backup | Export/restore encrypted backup |
-| About | License, attributions |
+| Group | Section | Covers |
+|---|---|---|
+| Accounts | Accounts | `AccountSettings.svelte`: account list, and the chosen account's name, colour, workspace, order, mute, receipts, sync, sleep, sign out and remove |
+| | Workspaces & priorities | Organize chats into buckets |
+| App | Appearance | Dark mode, date format, text size, network colours, themes |
+| | Notifications | Enable/disable, quiet hours |
+| | Keyboard | Shortcut list |
+| Messages | Email | Undo send, remote images |
+| | Media & storage | Save folder, media cache, auto-download |
+| | Forwarding & scheduled | Forward rules, scheduled messages |
+| Privacy & data | Privacy | Crash reports, usage diagnostics, link and map previews |
+| | AI & integrations | OpenRouter and Giphy keys |
+| | Backup | Export/restore encrypted backup |
+| System | Performance | Window unloading, WebKit memory, default account sleep |
+| | Diagnostics | System report and logs |
+| | About | Version, updates, license, attributions |
+
+Logos: `NetworkIcon.svelte` is the plain mark, `NetworkTile.svelte` the mark on its brand colour, `MailProviderIcon.svelte` Google and Microsoft, and `UiIcon.svelte` everything that is not a brand.
 
 ---
 
@@ -187,7 +194,7 @@ Replaces the list pane when Settings is open. Tabs:
 | Context menu | `ContextMenu.svelte` | Right-click on conversation, message, or account |
 | Compose modal | inside `ConversationList.svelte` | New DM or new group |
 
-**Account setup** has two views: connector **list** (pick network) and **setup** (credentials, QR code, verification).
+**Account setup** is one page: networks on the left, the chosen network's login on the right (QR code, form or verification code). Every network except email shows an account risk warning above the login. Logging in again shows only the login.
 
 ---
 

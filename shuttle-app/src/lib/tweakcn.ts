@@ -57,6 +57,17 @@ function pick(vars: Record<string, string>, key: string): string | undefined {
   return vars[key] ?? vars[cssVarName(key)];
 }
 
+/**
+ * Secondary text sits on the page and its panels. A theme's own `secondary-foreground` is for text
+ * on its `secondary` fill, and is often white on themes whose page is white too.
+ */
+const SECONDARY_TEXT = '  --text-secondary: color-mix(in oklch, var(--text) 72%, var(--bg-panel));';
+
+/** Corrects theme CSS saved before `SECONDARY_TEXT` existed. */
+export function repairThemeCss(css: string): string {
+  return css.replace(/^\s*--text-secondary:[^;]*;/gm, SECONDARY_TEXT);
+}
+
 function shuttleMappings(vars: Record<string, string>): string[] {
   const lines: string[] = [];
   const background = pick(vars, 'background');
@@ -64,7 +75,6 @@ function shuttleMappings(vars: Record<string, string>): string[] {
   const sidebar = pick(vars, 'sidebar') ?? pick(vars, 'popover');
   const foreground = pick(vars, 'foreground');
   const mutedForeground = pick(vars, 'muted-foreground');
-  const secondaryForeground = pick(vars, 'secondary-foreground');
   const primary = pick(vars, 'primary');
   const primaryForeground = pick(vars, 'primary-foreground');
   const accent = pick(vars, 'accent');
@@ -80,7 +90,7 @@ function shuttleMappings(vars: Record<string, string>): string[] {
   if (sidebar) lines.push(`  --bg-sidebar: ${sidebar};`);
   if (foreground) lines.push(`  --text: ${foreground};`);
   if (mutedForeground) lines.push(`  --text-muted: ${mutedForeground};`);
-  if (secondaryForeground) lines.push(`  --text-secondary: ${secondaryForeground};`);
+  lines.push(SECONDARY_TEXT);
   if (primary) {
     lines.push(`  --accent: ${primary};`);
     lines.push(`  --accent-hover: color-mix(in oklch, ${primary} 88%, black);`);

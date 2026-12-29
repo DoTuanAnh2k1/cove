@@ -16,7 +16,7 @@ This document is the current architecture. For the public pitch and integrator t
 - **Channel-agnostic core.** The UI and SQLite schema do not know WhatsApp vs Telegram. A new network is a new sidecar, not a fork of the inbox.
 - **Connectors are processes.** Sidecars speak newline-delimited JSON on stdin/stdout. The WebView never talks to networks or the filesystem.
 - **Credentials stay out of SQLite and the UI.** OS keyring first; mode `0600` file fallback. Backup/restore must keep that split.
-- **Unofficial APIs stay marked.** Messenger (`fbchat`) and Instagram (`instagrapi`) are optional and easy to disable. They may conflict with those networks’ terms of service.
+- **Unofficial APIs stay marked.** WhatsApp (GOWA), Signal (`signal-cli`), Messenger (`fbchat`) and Instagram (`instagrapi`) are optional and easy to disable. They may conflict with those networks’ terms of service, and a network may suspend accounts that use them ([account risk](../README.md#third-party-connectors-and-your-accounts)).
 - **Copyleft on Shuttle, and helpers keep their own terms.** The app is AGPL-3.0-or-later with a separate commercial license. GOWA, TDLib, signal-cli, and Python libraries keep their own licenses ([licensing.md](licensing.md)).
 
 ## Stack

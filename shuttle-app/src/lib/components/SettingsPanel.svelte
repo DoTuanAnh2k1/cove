@@ -1,13 +1,15 @@
 <script lang="ts">
-  import AnchoredPopover from '$lib/components/AnchoredPopover.svelte';
-  import EmailAccountForm from '$lib/components/EmailAccountForm.svelte';
+  import AccountSettings from '$lib/components/AccountSettings.svelte';
+  import UiIcon, { type UiIconName } from '$lib/components/UiIcon.svelte';
   import { tick } from 'svelte';
+  import NetworkTile from '$lib/components/NetworkTile.svelte';
   import NetworkIcon from '$lib/components/NetworkIcon.svelte';
   import { appInfo, checkForUpdate, clearMediaCache, componentsOverview, DATETIME_FORMATS, diagnosticsLogs as fetchDiagnosticsLogs, diagnosticsReport as fetchDiagnosticsReport, diagnosticsReportText as fetchDiagnosticsReportText, downloadUpdate, fetchTweakcnTheme, formatBytes, formatTime, mediaCacheInfo, onUpdateDownloadProgress, openExternal, restartApp, runUpdateInstaller, saveAppConfig, telemetryInstallationId } from '$lib/api';
   import { AUTO_DOWNLOAD_DEFAULTS } from '$lib/mediaSave';
   import { formatFileSize } from '$lib/messageMedia';
   import { isTauri } from '$lib/mock';
   import { save, open } from '@tauri-apps/plugin-dialog';
+  import { searchSettings, type SettingEntry, type SettingsTab } from '$lib/settingsSearch';
   import { shortcutModKey } from '$lib/shortcuts';
   import {
     ATTRIBUTION_SECTIONS,
@@ -44,19 +46,6 @@
     type Workspace,
   } from '$lib/types';
 
-  type SettingsTab =
-    | 'appearance'
-    | 'notifications'
-    | 'privacy'
-    | 'workspaces'
-    | 'accounts'
-    | 'media'
-    | 'routing'
-    | 'backup'
-    | 'keyboard'
-    | 'performance'
-    | 'diagnostics'
-    | 'about';
 
   interface Props {
     accounts: Account[];
@@ -98,6 +87,7 @@
     ) => Promise<void>;
     onrestorebackup: (path: string, password: string) => Promise<void>;
     onaccountmenu?: (account: Account, x: number, y: number) => void;
+    onrelogin?: (account: Account) => void;
     /** Open "sign out everywhere" beside the button that asked for it. */
     onsignout?: (account: Account, anchor: HTMLElement) => void;
     /** Open the tab that holds `field` and focus it (a new `at` asks again). */
@@ -130,13 +120,12 @@
     onexportbackup,
     onrestorebackup,
     onaccountmenu,
+    onrelogin,
     onsignout,
     focus = null,
   }: Props = $props();
 
-  let activeTab = $state<SettingsTab>('appearance');
-  /** The account whose mail settings are open beside its button. */
-  let mailSettings = $state<{ account: Account; anchor: HTMLElement } | null>(null);
+  let activeTab = $state<SettingsTab>('accounts');
   let newWs = $state('');
   let newPriority = $state('');
   let tweakcnInput = $state('');
@@ -194,20 +183,73 @@
     if (typeof picked === 'string') restorePath = picked;
   }
 
-  const tabs: { id: SettingsTab; label: string }[] = [
-    { id: 'appearance', label: 'Appearance' },
-    { id: 'notifications', label: 'Notifications' },
-    { id: 'privacy', label: 'Privacy' },
-    { id: 'workspaces', label: 'Workspaces & priorities' },
-    { id: 'accounts', label: 'Accounts' },
-    { id: 'media', label: 'Media & storage' },
-    { id: 'routing', label: 'Routing' },
-    { id: 'backup', label: 'Backup' },
-    { id: 'keyboard', label: 'Keyboard' },
-    { id: 'performance', label: 'Performance' },
-    { id: 'diagnostics', label: 'Diagnostics' },
-    { id: 'about', label: 'About' },
+  const TAB_GROUPS: { label: string; tabs: { id: SettingsTab & UiIconName; label: string }[] }[] = [
+    {
+      label: 'Accounts',
+      tabs: [
+        { id: 'accounts', label: 'Accounts' },
+        { id: 'workspaces', label: 'Workspaces & priorities' },
+      ],
+    },
+    {
+      label: 'App',
+      tabs: [
+        { id: 'appearance', label: 'Appearance' },
+        { id: 'notifications', label: 'Notifications' },
+        { id: 'keyboard', label: 'Keyboard' },
+      ],
+    },
+    {
+      label: 'Messages',
+      tabs: [
+        { id: 'email', label: 'Email' },
+        { id: 'media', label: 'Media & storage' },
+        { id: 'routing', label: 'Forwarding & scheduled' },
+      ],
+    },
+    {
+      label: 'Privacy & data',
+      tabs: [
+        { id: 'privacy', label: 'Privacy' },
+        { id: 'integrations', label: 'AI & integrations' },
+        { id: 'backup', label: 'Backup' },
+      ],
+    },
+    {
+      label: 'System',
+      tabs: [
+        { id: 'performance', label: 'Performance' },
+        { id: 'diagnostics', label: 'Diagnostics' },
+        { id: 'about', label: 'About' },
+      ],
+    },
   ];
+  const tabs = TAB_GROUPS.flatMap((group) => group.tabs);
+
+  // ---- Search --------------------------------------------------------------------------
+  let query = $state('');
+  let bodyEl = $state<HTMLElement | null>(null);
+  const matches = $derived(searchSettings(query));
+
+  async function openMatch(entry: SettingEntry) {
+    activeTab = entry.tab;
+    query = '';
+    await tick();
+    const wanted = entry.label.toLowerCase();
+    const target = [...(bodyEl?.querySelectorAll<HTMLElement>('h2, h3, label, summary, .row') ?? [])].find((el) =>
+      el.textContent?.trim().toLowerCase().startsWith(wanted)
+    );
+    if (!target) {
+      bodyEl?.scrollTo({ top: 0 });
+      return;
+    }
+    const folded = target.closest('details');
+    if (folded) folded.open = true;
+    target.scrollIntoView({ block: 'center' });
+    target.classList.add('found');
+    setTimeout(() => target.classList.remove('found'), 1600);
+    target.querySelector<HTMLElement>('input, select, button')?.focus({ preventScroll: true });
+  }
 
   const FEEDBACK_FORM_URL = 'https://forms.tfs.qa/forms/contact-form-xj6nhk';
   let installationId = $state('');
@@ -496,7 +538,7 @@
 
   $effect(() => {
     if (focus?.field !== 'openrouter-key') return;
-    activeTab = 'privacy';
+    activeTab = 'integrations';
     void tick().then(() => openrouterKeyEl?.focus());
   });
 
@@ -542,28 +584,6 @@
     const secs = Math.floor(Number(raw));
     if (Number.isFinite(secs) && secs >= 5) patchPerformance({ unload_hidden_after_secs: Math.min(secs, 3600) });
   }
-
-  function accountSleepMode(account: Account): 'default' | 'always' | 'custom' {
-    if (account.sleep_enabled === false) return 'always';
-    if (account.sleep_enabled === true) return 'custom';
-    return 'default';
-  }
-
-  function setAccountSleepMode(account: Account, mode: string) {
-    if (!onaccountpatch) return;
-    if (mode === 'default') {
-      onaccountpatch(account.id, { clear_sleep_enabled: true, clear_sleep_after: true, clear_sleep_check: true });
-    } else if (mode === 'always') {
-      onaccountpatch(account.id, { sleep_enabled: false });
-    } else {
-      onaccountpatch(account.id, {
-        sleep_enabled: true,
-        sleep_after_minutes: account.sleep_after_minutes ?? config.sleep?.after_minutes ?? 5,
-        sleep_check_minutes: account.sleep_check_minutes ?? config.sleep?.check_minutes ?? 15,
-      });
-    }
-  }
-
 
   // ---- Media & storage -------------------------------------------------------------------
   const mediaDefaults: MediaConfig = { save_dir: null, ask_each_time: false, keep_days: 60 };
@@ -669,23 +689,73 @@
 
   <div class="settings-layout">
     <nav class="settings-nav" aria-label="Settings sections">
-      {#each tabs as tab (tab.id)}
-        <button
-          type="button"
-          class="nav-tab"
-          class:active={activeTab === tab.id}
-          onclick={() => (activeTab = tab.id)}
-          aria-current={activeTab === tab.id ? 'page' : undefined}
-        >
-          {tab.label}
-        </button>
-      {/each}
+      <div class="search">
+        <UiIcon name="search" size={15} />
+        <input
+          type="search"
+          placeholder="Search settings"
+          aria-label="Search settings"
+          bind:value={query}
+          onkeydown={(e) => {
+            if (e.key === 'Enter' && matches[0]) void openMatch(matches[0]);
+            if (e.key === 'Escape') query = '';
+          }}
+        />
+      </div>
+      {#if query.trim()}
+        <div class="nav-group" role="group" aria-label="Search results">
+          {#each matches as entry (entry.tab + entry.label)}
+            <button type="button" class="nav-tab match" onclick={() => void openMatch(entry)}>
+              <UiIcon name={entry.tab} />
+              <span>{entry.label}<small>{tabs.find((tab) => tab.id === entry.tab)?.label}</small></span>
+            </button>
+          {:else}
+            <p class="no-match">No setting matches “{query.trim()}”.</p>
+          {/each}
+        </div>
+      {:else}
+        {#each TAB_GROUPS as group (group.label)}
+          <div class="nav-group" role="group" aria-label={group.label}>
+            {#each group.tabs as tab (tab.id)}
+              <button
+                type="button"
+                class="nav-tab"
+                class:active={activeTab === tab.id}
+                onclick={() => (activeTab = tab.id)}
+                aria-current={activeTab === tab.id ? 'page' : undefined}
+              >
+                <UiIcon name={tab.id} />
+                <span>{tab.label}</span>
+              </button>
+            {/each}
+          </div>
+        {/each}
+      {/if}
     </nav>
 
-    <div class="settings-body">
+    <div class="settings-body" class:wide={activeTab === 'accounts' || activeTab === 'diagnostics' || activeTab === 'about'} bind:this={bodyEl}>
       {#if activeTab === 'appearance'}
         <section>
           <h2>Appearance</h2>
+          <label>
+            Dark mode
+            <select value={config.appearance.dark_schedule ?? (config.appearance.color_scheme === 'dark' ? 'always' : config.appearance.color_scheme === 'light' ? 'off' : 'system')} onchange={(e) => patchAppearance({ dark_schedule: e.currentTarget.value as NonNullable<AppConfig['appearance']['dark_schedule']> })}>
+              <option value="off">Off</option><option value="always">Always dark</option><option value="system">Follow system</option><option value="time">Custom times</option><option value="sun">Sunset to sunrise</option>
+            </select>
+          </label>
+          {#if config.appearance.dark_schedule === 'time'}
+            <label>Dark from <input type="time" value={config.appearance.dark_from ?? '18:00'} onchange={(e) => patchAppearance({ dark_from: e.currentTarget.value })} /></label>
+            <label>Until <input type="time" value={config.appearance.dark_to ?? '06:00'} onchange={(e) => patchAppearance({ dark_to: e.currentTarget.value })} /></label>
+            <p class="hint">Times use this device’s local time.</p>
+          {:else if config.appearance.dark_schedule === 'sun'}
+            <label>Search for a location <input bind:value={locationQuery} placeholder="City or town" onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void searchLocation(); } }} /></label>
+            <button type="button" class="apply-theme-btn" disabled={locationLoading} onclick={() => void searchLocation()}>{locationLoading ? 'Searching…' : 'Find location'}</button>
+            <p class="hint" role="status">{locationStatus || (config.appearance.dark_location ? `Selected: ${config.appearance.dark_location}` : 'Choose a location for sunset and sunrise.')}</p>
+            {#each locations as location}
+              <button type="button" class="apply-theme-btn" onclick={() => { patchAppearance({ dark_location: [location.name, location.admin1, location.country].filter(Boolean).join(', '), dark_latitude: location.latitude, dark_longitude: location.longitude }); locations = []; }}>{[location.name, location.admin1, location.country].filter(Boolean).join(', ')}</button>
+            {/each}
+            <p class="hint">Location search uses Open-Meteo. Sunrise and sunset are calculated on this device.</p>
+          {/if}
           <label>
             Chat list date and time
             <select
@@ -722,11 +792,25 @@
             {/if}
             · {Math.round((config.appearance.font_scale ?? 1) * 100)}%
           </p>
+          <h3 class="privacy-subhead">Network colours</h3>
+          {#each connectors as c (c.id)}
+            <label class="channel">
+              <NetworkTile connectorId={c.id} size={22} />
+              {c.name}
+              <input
+                type="color"
+                value={config.channel_styles[c.id]?.tag ?? CONNECTOR_COLORS[c.id] ?? '#888888'}
+                onchange={(e) => setChannelTag(c.id, e.currentTarget.value)}
+              />
+            </label>
+          {/each}
+          <details>
+            <summary>Themes</summary>
           <p class="hint">
             Current theme: <strong>{themeDisplayName(config.appearance.theme_id)}</strong>
           </p>
           <label>
-            tweakcn theme URL or id
+            Custom theme from tweakcn
             <input
               bind:value={tweakcnInput}
               placeholder="https://tweakcn.com/themes/… or theme id"
@@ -750,26 +834,7 @@
             share link or id. Shuttle fetches colours and fonts, then reloads the app.
           </p>
           <label>
-            Dark mode schedule
-            <select value={config.appearance.dark_schedule ?? (config.appearance.color_scheme === 'dark' ? 'always' : config.appearance.color_scheme === 'light' ? 'off' : 'system')} onchange={(e) => patchAppearance({ dark_schedule: e.currentTarget.value as NonNullable<AppConfig['appearance']['dark_schedule']> })}>
-              <option value="off">Off</option><option value="always">Always dark</option><option value="system">Follow system</option><option value="time">Custom times</option><option value="sun">Sunset to sunrise</option>
-            </select>
-          </label>
-          {#if config.appearance.dark_schedule === 'time'}
-            <label>Dark from <input type="time" value={config.appearance.dark_from ?? '18:00'} onchange={(e) => patchAppearance({ dark_from: e.currentTarget.value })} /></label>
-            <label>Until <input type="time" value={config.appearance.dark_to ?? '06:00'} onchange={(e) => patchAppearance({ dark_to: e.currentTarget.value })} /></label>
-            <p class="hint">Times use this device’s local time.</p>
-          {:else if config.appearance.dark_schedule === 'sun'}
-            <label>Search for a location <input bind:value={locationQuery} placeholder="City or town" onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void searchLocation(); } }} /></label>
-            <button type="button" class="apply-theme-btn" disabled={locationLoading} onclick={() => void searchLocation()}>{locationLoading ? 'Searching…' : 'Find location'}</button>
-            <p class="hint" role="status">{locationStatus || (config.appearance.dark_location ? `Selected: ${config.appearance.dark_location}` : 'Choose a location for sunset and sunrise.')}</p>
-            {#each locations as location}
-              <button type="button" class="apply-theme-btn" onclick={() => { patchAppearance({ dark_location: [location.name, location.admin1, location.country].filter(Boolean).join(', '), dark_latitude: location.latitude, dark_longitude: location.longitude }); locations = []; }}>{[location.name, location.admin1, location.country].filter(Boolean).join(', ')}</button>
-            {/each}
-            <p class="hint">Location search uses Open-Meteo. Sunrise and sunset are calculated on this device.</p>
-          {/if}
-          <label>
-            Built-in preset (legacy)
+            Built-in theme
             <select
               value={LEGACY_THEME_PRESETS.includes(config.appearance.theme_id as typeof LEGACY_THEME_PRESETS[number])
                 ? config.appearance.theme_id
@@ -785,18 +850,7 @@
               {/each}
             </select>
           </label>
-          <h3 class="privacy-subhead">Channel colours</h3>
-          {#each connectors as c (c.id)}
-            <label class="channel">
-              <NetworkIcon connectorId={c.id} size={14} />
-              {c.name}
-              <input
-                type="color"
-                value={config.channel_styles[c.id]?.tag ?? CONNECTOR_COLORS[c.id] ?? '#888888'}
-                onchange={(e) => setChannelTag(c.id, e.currentTarget.value)}
-              />
-            </label>
-          {/each}
+          </details>
         </section>
       {:else if activeTab === 'notifications'}
         <section>
@@ -837,42 +891,6 @@
               </label>
             </div>
           {/if}
-          <h3 class="privacy-subhead">Account sleep</h3>
-          <label class="check">
-            <input
-              type="checkbox"
-              checked={sleepCfg.enabled}
-              onchange={(e) => patchSleep({ enabled: e.currentTarget.checked })}
-            />
-            Sleep idle accounts
-          </label>
-          {#if sleepCfg.enabled}
-            <label>
-              Idle timeout
-              <select
-                value={sleepCfg.after_minutes}
-                onchange={(e) => patchSleep({ after_minutes: Number(e.currentTarget.value) })}
-              >
-                <option value={5}>5 minutes</option>
-                <option value={15}>15 minutes</option>
-                <option value={30}>30 minutes</option>
-              </select>
-            </label>
-          {/if}
-          <label>
-            Check while asleep
-            <select
-              value={sleepCfg.check_minutes}
-              onchange={(e) => patchSleep({ check_minutes: Number(e.currentTarget.value) })}
-            >
-              <option value={0}>Never</option>
-              <option value={15}>Every 15 minutes</option>
-              <option value={30}>Every 30 minutes</option>
-            </select>
-          </label>
-          <p class="hint">
-            Off by default. Enable globally here, or per account under Accounts. Sleeping accounts stop their connector to save RAM.
-          </p>
           <p class="hint">Muted chats and accounts never notify. Read receipts stay off until you opt in per account or chat.</p>
         </section>
       {:else if activeTab === 'privacy'}
@@ -919,7 +937,98 @@
             />
             Show a small map for shared locations
           </label>
-          <h3 class="privacy-subhead">Email privacy</h3>
+        </section>
+      {:else if activeTab === 'workspaces'}
+        <section>
+          <h2>Workspaces</h2>
+          <p class="hint">Every account starts in the Default workspace. Add more workspaces to filter chats on the main page.</p>
+          <ul>
+            {#each workspaces as ws (ws.id)}
+              <li>
+                {ws.name}
+                {#if !ws.builtin}
+                  <button type="button" class="tiny" onclick={() => ondeleteworkspace(ws.id)}>Remove</button>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+          <div class="row">
+            <input bind:value={newWs} placeholder="New workspace" />
+            <button
+              type="button" class="tiny"
+              onclick={() => {
+                if (newWs.trim()) {
+                  onworkspace(newWs.trim());
+                  newWs = '';
+                }
+              }}>Add workspace</button
+            >
+          </div>
+        </section>
+
+        <section>
+          <h2>Priorities</h2>
+          <p class="hint">Add priority labels to tag chats. The priority filter appears on the main page after you create at least one.</p>
+          {#if priorityGroups.length === 0}
+            <p class="hint">No priorities yet.</p>
+          {:else}
+            <ul>
+              {#each priorityGroups as group (group.id)}
+                <li>
+                  {group.name}
+                  <button type="button" class="tiny" onclick={() => ondeletepriority(group.id)}>Remove</button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          <div class="row">
+            <input bind:value={newPriority} placeholder="New priority" />
+            <button
+              type="button" class="tiny"
+              onclick={() => {
+                if (newPriority.trim()) {
+                  oncreatepriority(newPriority.trim());
+                  newPriority = '';
+                }
+              }}>Add priority</button
+            >
+          </div>
+        </section>
+      {:else if activeTab === 'accounts'}
+        <section>
+          <h2>Accounts</h2>
+          <AccountSettings
+            {accounts}
+            {connectors}
+            {workspaces}
+            {config}
+            {onadd}
+            {onaccount}
+            {onaccountpatch}
+            {onaccountmove}
+            {onaccountmenu}
+            {onrelogin}
+            {onsignout}
+          />
+        </section>
+      {:else if activeTab === 'email'}
+        <section>
+          <h2>Email</h2>
+          <p class="hint">Signatures, From addresses and how far back to sync are set per account under Accounts.</p>
+          <label>
+            Undo send
+            <select
+              value={String(config.email_undo_send_seconds ?? 5)}
+              onchange={(e) => onconfig({ ...config, email_undo_send_seconds: Number(e.currentTarget.value) })}
+            >
+              <option value="0">Off</option>
+              <option value="5">5 seconds</option>
+              <option value="10">10 seconds</option>
+              <option value="20">20 seconds</option>
+              <option value="30">30 seconds</option>
+            </select>
+          </label>
+          <h3 class="privacy-subhead">Remote images</h3>
           <p class="hint">
             Remote images in HTML email can tell the sender when a message was opened and show
             this device's IP address. They are blocked unless you turn this on; each message
@@ -950,19 +1059,10 @@
               {/each}
             </ul>
           {/if}
-          <label>
-            Undo send
-            <select
-              value={String(config.email_undo_send_seconds ?? 5)}
-              onchange={(e) => onconfig({ ...config, email_undo_send_seconds: Number(e.currentTarget.value) })}
-            >
-              <option value="0">Off</option>
-              <option value="5">5 seconds</option>
-              <option value="10">10 seconds</option>
-              <option value="20">20 seconds</option>
-              <option value="30">30 seconds</option>
-            </select>
-          </label>
+        </section>
+      {:else if activeTab === 'integrations'}
+        <section>
+          <h2>AI &amp; integrations</h2>
           <h3 class="privacy-subhead">AI and translation (OpenRouter)</h3>
           <p class="hint">
             Off until you add your own OpenRouter key. Translate sends only the message you pick to
@@ -1027,196 +1127,6 @@
               </span>
             {/if}
           </label>
-        </section>
-      {:else if activeTab === 'workspaces'}
-        <section>
-          <h2>Workspaces</h2>
-          <p class="hint">Every account starts in the Default workspace. Add more workspaces to filter chats on the main page.</p>
-          <ul>
-            {#each workspaces as ws (ws.id)}
-              <li>
-                {ws.name}
-                {#if !ws.builtin}
-                  <button type="button" class="tiny" onclick={() => ondeleteworkspace(ws.id)}>Remove</button>
-                {/if}
-              </li>
-            {/each}
-          </ul>
-          <div class="row">
-            <input bind:value={newWs} placeholder="New workspace" />
-            <button
-              type="button"
-              onclick={() => {
-                if (newWs.trim()) {
-                  onworkspace(newWs.trim());
-                  newWs = '';
-                }
-              }}>Add workspace</button
-            >
-          </div>
-        </section>
-
-        <section>
-          <h2>Priorities</h2>
-          <p class="hint">Add priority labels to tag chats. The priority filter appears on the main page after you create at least one.</p>
-          {#if priorityGroups.length === 0}
-            <p class="hint">No priorities yet.</p>
-          {:else}
-            <ul>
-              {#each priorityGroups as group (group.id)}
-                <li>
-                  {group.name}
-                  <button type="button" class="tiny" onclick={() => ondeletepriority(group.id)}>Remove</button>
-                </li>
-              {/each}
-            </ul>
-          {/if}
-          <div class="row">
-            <input bind:value={newPriority} placeholder="New priority" />
-            <button
-              type="button"
-              onclick={() => {
-                if (newPriority.trim()) {
-                  oncreatepriority(newPriority.trim());
-                  newPriority = '';
-                }
-              }}>Add priority</button
-            >
-          </div>
-        </section>
-      {:else if activeTab === 'accounts'}
-        <section>
-          <h2>Accounts</h2>
-          <p class="hint">Hibernation is off by default (Notifications). Enable globally or set a custom schedule per account below.</p>
-          <div class="account-table-wrap">
-            <ul class="account-list">
-              <li class="account-row account-head" aria-hidden="true">
-                <span>Order</span>
-                <span>Account</span>
-                <span>Username</span>
-                <span>Hibernate</span>
-                <span>Workspace</span>
-                <span>Mute</span>
-                <span>Disable</span>
-                <span>Receipts</span>
-                <span>Sign out everywhere</span>
-                <span></span>
-              </li>
-              {#each accounts as account, index (account.id)}
-                <li
-                  class="account-row"
-                  class:disabled={account.disabled}
-                  oncontextmenu={(e) => {
-                    e.preventDefault();
-                    onaccountmenu?.(account, e.clientX, e.clientY);
-                  }}
-                >
-                  <div class="acct-order">
-                    <button
-                      type="button"
-                      title="Move up"
-                      aria-label="Move {account.name} up"
-                      disabled={index === 0}
-                      onclick={() => onaccountmove?.(account.id, -1)}>▲</button
-                    >
-                    <button
-                      type="button"
-                      title="Move down"
-                      aria-label="Move {account.name} down"
-                      disabled={index === accounts.length - 1}
-                      onclick={() => onaccountmove?.(account.id, 1)}>▼</button
-                    >
-                  </div>
-                  <div class="account-name-cell">
-                    <span class="account-icon" style="background: {config.channel_styles[account.connector_id]?.tag ?? CONNECTOR_COLORS[account.connector_id] ?? '#888'}">
-                      <NetworkIcon connectorId={account.connector_id} size={16} />
-                    </span>
-                    <span class="account-name" title={account.name}>{account.name}{account.muted ? ' (muted)' : ''}{account.disabled ? ' (disabled)' : ''}{account.status === 'sleeping' ? ' (asleep)' : ''}</span>
-                  </div>
-                  <span class="account-identity" title={account.identity ?? ''}>{account.identity ?? '—'}</span>
-                  <div class="hibernate-cell">
-                    {#if account.connector_id === 'email'}
-                      <label title="Leave blank for all mail. Older local mail is kept.">
-                        Sync (months)
-                        <input type="number" min="1" max="1200" step="1" placeholder="All"
-                          aria-label="Months of email to sync for {account.name}"
-                          value={account.metadata?.mail_sync_months || ''}
-                          onchange={(event) => {
-                            const input = event.currentTarget;
-                            if (!input.reportValidity()) return;
-                            onaccountpatch?.(account.id, { mail_sync_months: Number(input.value) });
-                          }} />
-                      </label>
-                      <button
-                        type="button"
-                        class="tiny"
-                        aria-haspopup="dialog"
-                        onclick={(e) =>
-                          (mailSettings = mailSettings?.account.id === account.id ? null : { account, anchor: e.currentTarget })}
-                      >Mail settings</button>
-                    {/if}
-                    <select
-                      aria-label="Hibernate {account.name}"
-                      value={accountSleepMode(account)}
-                      onchange={(e) => setAccountSleepMode(account, e.currentTarget.value)}
-                    >
-                      <option value="default">Use default</option>
-                      <option value="always">Always on</option>
-                      <option value="custom">Custom</option>
-                    </select>
-                    {#if accountSleepMode(account) === 'custom'}
-                      <label>
-                        After (min)
-                        <input
-                          type="number"
-                          min="1"
-                          value={account.sleep_after_minutes ?? config.sleep?.after_minutes ?? 5}
-                          onchange={(e) =>
-                            onaccountpatch?.(account.id, {
-                              sleep_after_minutes: Math.max(1, Number(e.currentTarget.value) || 5),
-                            })}
-                        />
-                      </label>
-                      <label>
-                        Check (min)
-                        <input
-                          type="number"
-                          min="0"
-                          value={account.sleep_check_minutes ?? config.sleep?.check_minutes ?? 15}
-                          onchange={(e) =>
-                            onaccountpatch?.(account.id, {
-                              sleep_check_minutes: Math.max(0, Number(e.currentTarget.value) || 0),
-                            })}
-                        />
-                      </label>
-                    {/if}
-                  </div>
-                  <select
-                    class="workspace-select"
-                    aria-label="Workspace for {account.name}"
-                    value={account.workspace_id ?? 'default'}
-                    onchange={(e) => onaccount(account.id, 'workspace', e.currentTarget.value)}
-                  >
-                    {#each workspaces as ws (ws.id)}
-                      <option value={ws.id}>{ws.name}</option>
-                    {/each}
-                  </select>
-                  <button type="button" class="cell-btn" onclick={() => onaccount(account.id, 'mute')}>{account.muted ? 'Unmute' : 'Mute'}</button>
-                  <button type="button" class="cell-btn" onclick={() => onaccount(account.id, account.disabled ? 'enable' : 'disable')}>
-                    {account.disabled ? 'Enable' : 'Disable'}
-                  </button>
-                  <button type="button" class="cell-btn" onclick={() => onaccount(account.id, 'receipts')}>
-                    {account.send_receipts ? 'On' : 'Off'}
-                  </button>
-                  <button type="button" class="cell-btn" onclick={(e) => onsignout?.(account, e.currentTarget)}>
-                    Sign out everywhere
-                  </button>
-                  <button type="button" class="cell-btn danger" onclick={() => onaccount(account.id, 'remove')}>Remove</button>
-                </li>
-              {/each}
-            </ul>
-          </div>
-          <button class="add-account-btn" onclick={onadd} type="button">Add account</button>
         </section>
       {:else if activeTab === 'media'}
         <section>
@@ -1356,7 +1266,7 @@
               <input bind:value={ruleSuffix} placeholder="Optional suffix" />
             </label>
             <button
-              type="button"
+              type="button" class="tiny"
               onclick={() => {
                 const dest = conversations.find((c) => c.id === ruleDestConversationId);
                 if (!dest) return;
@@ -1390,7 +1300,7 @@
                   {/if}
                 </div>
                 <div class="acct-actions">
-                  <button type="button" onclick={() => ontoggleforwardrule(rule.id, !rule.enabled)}>
+                  <button type="button" class="tiny" onclick={() => ontoggleforwardrule(rule.id, !rule.enabled)}>
                     {rule.enabled ? 'Disable' : 'Enable'}
                   </button>
                   <button type="button" class="danger" onclick={() => ondeleteforwardrule(rule.id)}>Delete</button>
@@ -1445,7 +1355,7 @@
             Include downloaded media
           </label>
           <button
-            type="button"
+            type="button" class="tiny"
             disabled={!backupPath.trim() || !backupPassword}
             onclick={async () => {
               restoreNeedsRestart = false;
@@ -1471,7 +1381,7 @@
             <input bind:value={restorePassword} type="password" placeholder="Backup password" autocomplete="current-password" />
           </label>
           <button
-            type="button"
+            type="button" class="tiny"
             disabled={!restorePath.trim() || !restorePassword}
             onclick={async () => {
               restoreNeedsRestart = false;
@@ -1557,6 +1467,42 @@
             </label>
             <p class="hint">Takes effect the next time the window is built. Turn it off if something needs WebGL.</p>
           {/if}
+          <h3 class="privacy-subhead">Account sleep</h3>
+          <label class="check">
+            <input
+              type="checkbox"
+              checked={sleepCfg.enabled}
+              onchange={(e) => patchSleep({ enabled: e.currentTarget.checked })}
+            />
+            Sleep idle accounts
+          </label>
+          {#if sleepCfg.enabled}
+            <label>
+              Idle timeout
+              <select
+                value={sleepCfg.after_minutes}
+                onchange={(e) => patchSleep({ after_minutes: Number(e.currentTarget.value) })}
+              >
+                <option value={5}>5 minutes</option>
+                <option value={15}>15 minutes</option>
+                <option value={30}>30 minutes</option>
+              </select>
+            </label>
+          {/if}
+          <label>
+            Check while asleep
+            <select
+              value={sleepCfg.check_minutes}
+              onchange={(e) => patchSleep({ check_minutes: Number(e.currentTarget.value) })}
+            >
+              <option value={0}>Never</option>
+              <option value={15}>Every 15 minutes</option>
+              <option value={30}>Every 30 minutes</option>
+            </select>
+          </label>
+          <p class="hint">
+            Sleeping accounts stop their connector to save memory. Each account can override this under Accounts.
+          </p>
         </section>
       {:else if activeTab === 'diagnostics'}
         <section>
@@ -2052,19 +1998,6 @@
   </div>
 </div>
 
-{#if mailSettings}
-  <AnchoredPopover
-    anchor={mailSettings.anchor}
-    title="Mail settings: {mailSettings.account.name}"
-    width={460}
-    onclose={() => (mailSettings = null)}
-  >
-    {#key mailSettings.account.id}
-      <EmailAccountForm account={mailSettings.account} onclose={() => (mailSettings = null)} />
-    {/key}
-  </AnchoredPopover>
-{/if}
-
 <style>
   .image-senders {
     margin: 0;
@@ -2105,21 +2038,49 @@
     display: flex;
   }
   .settings-nav {
-    width: 180px;
+    width: 224px;
     flex-shrink: 0;
     border-right: 1px solid var(--border-subtle);
-    padding: 12px 8px;
+    padding: 12px 10px 20px;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 14px;
     overflow-y: auto;
   }
+  .nav-group {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .search {
+    position: relative;
+    flex-shrink: 0;
+    color: var(--text-secondary);
+  }
+  .search > :global(svg) {
+    position: absolute;
+    top: 50%;
+    left: 10px;
+    transform: translateY(-50%);
+    pointer-events: none;
+  }
+  .settings-nav .search input[type='search']:not([type='checkbox']):not([type='color']):not([type='range']) {
+    width: 100%;
+    padding: 7px 10px 7px 32px;
+    font-size: 13px;
+  }
+  .search input::placeholder {
+    color: var(--text-secondary);
+  }
   .nav-tab {
+    display: flex;
+    align-items: center;
+    gap: 10px;
     border: none;
     background: transparent;
-    color: var(--text-muted);
+    color: var(--text-secondary);
     text-align: left;
-    padding: 10px 12px;
+    padding: 8px 10px;
     border-radius: var(--radius-sm);
     cursor: pointer;
     font: inherit;
@@ -2130,26 +2091,61 @@
     color: var(--text);
   }
   .nav-tab.active {
-    background: var(--bg-active);
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
     color: var(--text);
     font-weight: 600;
   }
+  .nav-tab:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  .match small {
+    display: block;
+    font-size: 11.5px;
+    opacity: 0.8;
+  }
+  .no-match {
+    padding: 8px 10px;
+    font-size: 13px;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+  }
   .settings-body {
+    container: settings-body / inline-size;
     flex: 1;
     overflow-y: auto;
-    padding: 16px 20px 24px;
+    padding: 22px 28px 32px;
     min-width: 0;
+  }
+  .settings-body > section {
+    max-width: 640px;
+  }
+  .settings-body.wide > section {
+    max-width: 1100px;
+  }
+  .settings-body :global(.found) {
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 16%, transparent);
   }
   section + section {
     margin-top: 28px;
   }
   h2 {
-    font-size: 12px;
+    font-size: 18px;
     font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--text-muted);
+    letter-spacing: -0.015em;
+    margin-bottom: 14px;
+  }
+  details {
+    margin-top: 18px;
+  }
+  summary {
+    width: fit-content;
     margin-bottom: 12px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
   }
   label, input, button {
     font: inherit;
@@ -2168,15 +2164,25 @@
   .check {
     flex-direction: row;
     align-items: center;
-    gap: 10px;
+    justify-content: space-between;
+    gap: 20px;
+    min-height: 34px;
     cursor: pointer;
+  }
+  /* The switch sits at the right edge, after its label. */
+  .check input {
+    order: 1;
+  }
+  .auto-dl-row .check {
+    justify-content: flex-start;
+    gap: 10px;
   }
   .theme-actions {
     margin: 4px 0 8px;
   }
   .apply-theme-btn {
     border: 1px solid var(--border);
-    background: var(--accent-muted);
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
     color: var(--text);
     border-radius: var(--radius-sm);
     padding: 8px 14px;
@@ -2226,84 +2232,25 @@
   .settings .row > * {
     flex: 1;
   }
+  .settings .row > button {
+    flex: none;
+    padding-inline: 14px;
+  }
   .hint, .about-lead {
     font-size: 13px;
-    color: var(--text-muted);
+    color: var(--text-secondary);
+    margin-bottom: 10px;
     line-height: 1.5;
   }
   .about-lead {
     color: var(--text-secondary);
     margin-bottom: 10px;
   }
-  .account-list, ul {
+  ul {
     list-style: none;
     display: flex;
     flex-direction: column;
     gap: 8px;
-  }
-  /* Accounts: one row per account, one column per setting. */
-  .account-table-wrap {
-    overflow-x: auto;
-  }
-  .account-list {
-    min-width: 1080px;
-    gap: 4px;
-  }
-  .account-row {
-    display: grid;
-    grid-template-columns: 56px minmax(150px, 1.4fr) minmax(130px, 1.2fr) minmax(150px, 1.2fr) 120px 76px 76px 76px 150px 76px;
-    column-gap: 10px;
-    align-items: center;
-    padding: 8px 10px;
-    background: var(--bg-input);
-    border-radius: var(--radius-md);
-  }
-  .account-head {
-    background: transparent;
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--text-muted);
-    padding-top: 0;
-    padding-bottom: 0;
-  }
-  .account-name-cell {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-  }
-  .account-name, .account-identity {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .hibernate-cell {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    min-width: 0;
-  }
-  .hibernate-cell label {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    font-size: 11px;
-    color: var(--text-muted);
-  }
-  .hibernate-cell input {
-    width: 56px;
-  }
-  .cell-btn {
-    border: 1px solid var(--border);
-    background: transparent;
-    border-radius: var(--radius-sm);
-    padding: 6px 4px;
-    cursor: pointer;
-    font-size: 12px;
-    color: inherit;
   }
   .rule-item {
     display: flex;
@@ -2320,62 +2267,7 @@
     gap: 2px;
     min-width: 0;
   }
-  .account-row.disabled {
-    opacity: 0.65;
-  }
-  .account-icon {
-    width: 30px;
-    height: 30px;
-    border-radius: var(--radius-sm);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: white;
-  }
-  .account-name {
-    font-weight: 600;
-    font-size: 13px;
-  }
-  .account-identity {
-    display: block;
-    font-size: 12px;
-    color: var(--text-muted);
-  }
-  .acct-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    width: 100%;
-  }
-  .workspace-select {
-    border: 1px solid var(--border);
-    background: transparent;
-    border-radius: var(--radius-sm);
-    padding: 6px 10px;
-    font-size: 12px;
-    color: var(--text-primary);
-  }
-  .acct-order {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    width: 32px;
-  }
-  .acct-order button {
-    border: 1px solid var(--border);
-    background: transparent;
-    border-radius: var(--radius-sm);
-    padding: 1px 8px;
-    cursor: pointer;
-    font-size: 10px;
-    line-height: 1.4;
-    color: inherit;
-  }
-  .acct-order button:disabled {
-    opacity: 0.3;
-    cursor: default;
-  }
-  .acct-actions button, .add-account-btn, .tiny, .stack > button {
+  .tiny, .stack > button {
     border: 1px solid var(--border);
     background: transparent;
     border-radius: var(--radius-sm);
@@ -2385,12 +2277,6 @@
   }
   .danger {
     color: #ef4444;
-  }
-  .add-account-btn {
-    width: 100%;
-    min-height: 38px;
-    border-style: dashed;
-    margin-top: 10px;
   }
   .about-card {
     display: flex;
@@ -2733,9 +2619,9 @@
   }
 
   .privacy-subhead {
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 600;
-    margin: 4px 0 8px;
+    margin: 24px 0 8px;
     color: inherit;
     text-transform: none;
     letter-spacing: normal;
@@ -2813,10 +2699,10 @@
   /* Narrow windows keep two card columns: a slimmer nav and tighter body padding buy the room. */
   @media (max-width: 900px) {
     .settings-nav {
-      width: 148px;
+      width: 184px;
     }
     .settings-body {
-      padding: 12px 14px 20px;
+      padding: 16px 18px 24px;
     }
   }
 
@@ -2830,7 +2716,14 @@
       overflow-x: auto;
       border-right: none;
       border-bottom: 1px solid var(--border-subtle);
+      gap: 4px;
       padding: 8px;
+    }
+    .search {
+      width: 170px;
+    }
+    .nav-group {
+      flex-direction: row;
     }
     .nav-tab {
       white-space: nowrap;

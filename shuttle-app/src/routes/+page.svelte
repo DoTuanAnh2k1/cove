@@ -465,6 +465,10 @@
   let showSetup = $state(false);
   let connecting = $state(false);
   let setupError = $state<string | null>(null);
+  /** Bumped when a setup starts or is dropped, so a slow one cannot act on the next. */
+  let setupRun = 0;
+  /** Name and colour changed while the login was running; saved once it succeeds. */
+  let setupIdentity: { name: string; accent_color: string } | null = null;
   let sendError = $state<string | null>(null);
   let qrData = $state<string | null>(null);
   let authMethod = $state<string | null>(null);
@@ -2187,20 +2191,32 @@
     qrLink = null;
     authMethod = null;
     authMessage = null;
-    const account = await createAccount(connectorId, name);
-    await updateAccount(account.id, { accent_color: accentColor, mail_sync_months: mailSyncMonths });
-    pendingAccountId = account.id;
-    accounts = await listAccounts();
+    const run = ++setupRun;
+    setupIdentity = null;
+    let id: string | null = null;
     try {
-      await connectAccount(account.id, credentials);
+      id = (await createAccount(connectorId, name)).id;
+      if (run === setupRun) {
+        pendingAccountId = id;
+        await updateAccount(id, { accent_color: accentColor, mail_sync_months: mailSyncMonths });
+        accounts = await listAccounts();
+      }
+      if (run === setupRun) await connectAccount(id, credentials);
     } catch (e) {
-      setupError = e instanceof Error ? e.message : String(e);
-      connecting = false;
+      if (run === setupRun) {
+        setupError = e instanceof Error ? e.message : String(e);
+        connecting = false;
+      }
+    }
+    // Another network was picked, or the dialog closed, while this account was being made.
+    if (run !== setupRun && id && pendingAccountId !== id) {
+      if (await discardPendingAccount(id).catch(() => false)) accounts = await listAccounts();
     }
   }
 
   /** Setup was cancelled, closed or failed: drop an account whose login never succeeded. */
   async function discardPendingSetup() {
+    ++setupRun;
     const id = pendingAccountId;
     const wasRelogin = relogin !== null;
     pendingAccountId = null;
@@ -3196,7 +3212,8 @@
         authMessage = typeof event.payload.message === 'string' ? event.payload.message : null;
         connecting = true;
       }
-      if (event.kind === 'account.error') {
+      const forPendingSetup = !!pendingAccountId && event.payload.account_id === pendingAccountId;
+      if (event.kind === 'account.error' && forPendingSetup) {
         setupError = typeof event.payload.message === 'string' ? event.payload.message : 'Connection failed';
         connecting = false;
       }
@@ -3473,16 +3490,29 @@
         await refresh();
       }
       if (event.kind === 'account.connected' || event.kind === 'account.status') {
-        accounts = await listAccounts();
-        if (event.kind === 'account.connected' || event.payload.status === 'connected') {
+        const connected = event.kind === 'account.connected' || event.payload.status === 'connected';
+        // Only the account being set up may finish the dialog; others connect in the background.
+        if (connected && forPendingSetup && pendingAccountId) {
+          const id = pendingAccountId;
+          const identity = setupIdentity;
           connecting = false;
           showSetup = false;
           pendingAccountId = null;
           relogin = null;
+          setupIdentity = null;
           qrData = null;
           qrLink = null;
-          await refresh();
+          try {
+            if (identity) await updateAccount(id, identity);
+          } catch (e) {
+            toast.error(e instanceof Error ? e.message : String(e));
+          }
+          accounts = await listAccounts();
+          toast.info(`${accounts.find((a) => a.id === id)?.name ?? 'Account'} is connected`);
+        } else {
+          accounts = await listAccounts();
         }
+        if (connected) await refresh();
       }
     });
 
@@ -3743,6 +3773,7 @@
           await restoreBackup(path.trim(), password);
         }}
         onaccountmenu={accountMenu}
+        onrelogin={startRelogin}
         onsignout={(account, anchor) => {
           signOutAnchor = anchor;
           signOutAccount = account;
@@ -4016,6 +4047,8 @@
     }
   }}
   oncancel={() => void discardPendingSetup()}
+  {accounts}
+  onidentity={(name, accent_color) => (setupIdentity = { name, accent_color })}
   {relogin}
   onrelogin={handleRelogin}
   oncreate={handleCreateAccount}

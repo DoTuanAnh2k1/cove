@@ -30,6 +30,10 @@ Full credits: [ATTRIBUTION.md](../ATTRIBUTION.md) and **Settings → Attribution
 
 **Commercial license limit:** the commercial license covers only code the maintainers own or may relicense (see the CLA). It cannot cover third-party components. Their licenses still apply to whoever ships them.
 
+## Account risk
+
+Connectors are third-party software, and most use unofficial interfaces. A network may limit, suspend or ban an account that uses one. Users connect accounts at their own risk, and to the extent the law allows the maintainers are not responsible for the result. The full notice is in the [README](../README.md#third-party-connectors-and-your-accounts). Sections 15 and 16 of the AGPL disclaim warranty and limit liability for Shuttle itself.
+
 ## signal-cli (GPL-3.0)
 
 There is no better maintained open option for Signal in a local sidecar today, so Shuttle **downloads signal-cli on demand** when you add a Signal account. The app shows a GPL acknowledgment before download. Shuttle talks to signal-cli over JSON-RPC; it is not linked into the Rust binary.

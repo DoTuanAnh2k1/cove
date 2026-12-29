@@ -9,6 +9,7 @@ import {
   loadThemeFonts,
   loadFontsFromCss,
   parseTweakcnId,
+  repairThemeCss,
   type TweakcnTheme,
 } from './tweakcn';
 
@@ -93,7 +94,7 @@ export function applyAppConfig(cfg: AppConfig): void {
   const clamped = Number.isFinite(scale) ? Math.min(1.5, Math.max(0.8, scale)) : 1;
   root.style.setProperty('--font-scale', String(clamped));
 
-  const tweakcnCss = cfg.appearance.tweakcn_css?.trim();
+  const tweakcnCss = repairThemeCss(cfg.appearance.tweakcn_css?.trim() ?? '');
   const usesTweakcn = !isLegacyPreset(cfg.appearance.theme_id) && isTweakcnThemeId(cfg.appearance.theme_id);
 
   if (usesTweakcn && tweakcnCss) {

@@ -39,7 +39,15 @@ Sidecars are Python processes over a newline-delimited JSON protocol — **one p
 | Instagram | [instagrapi](https://github.com/subzeroid/instagrapi) | Username + password | Unofficial private API (MIT) |
 | [Email](docs/email.md) | Pimalaya native sidecar | Google or Microsoft OAuth, or IMAP/SMTP over TLS | Downloads on selection |
 
-Messenger and Instagram are unofficial and may conflict with those networks’ terms of service. Shuttle is not affiliated with Meta, WhatsApp, Telegram, or Signal.
+### Third-party connectors and your accounts
+
+Shuttle is only the desktop app. It reaches each network through the third-party connectors and libraries listed above, and most of them are unofficial. The WhatsApp, Signal, Messenger and Instagram connectors are not made or approved by those networks, and using them may conflict with the networks' terms of service.
+
+- A network can limit, suspend or permanently ban an account that uses a third-party client. It can also change its service so that a connector stops working.
+- You choose which accounts to connect, and you do so at your own risk. Check each network's terms first, and don't connect an account you can't afford to lose.
+- To the extent the law allows, Shuttle's maintainers and contributors are not responsible for blocked, suspended or banned accounts, or for lost messages, contacts or business that result. We cannot restore an account. Only the network can.
+
+Shuttle is an independent project. It is not affiliated with, endorsed by or sponsored by Meta, WhatsApp, Telegram, Signal, Google, Microsoft or any other network or provider. The software comes without warranty, as set out in sections 15 and 16 of the [license](LICENSE). See also the [terms of service](https://smsheese.github.io/shuttle/terms.html).
 
 Full credits and redistribution notes: [ATTRIBUTION.md](ATTRIBUTION.md). Protocol and data model: [docs/core.md](docs/core.md).
 
@@ -84,7 +92,7 @@ Download the installer for your system from the [latest release](https://github.
 - **macOS.** Gatekeeper says the app is damaged or from an unidentified developer. Drag Shuttle to Applications, then run `xattr -dr com.apple.quarantine /Applications/Shuttle.app` once, or right-click the app and choose *Open*.
 - **Linux.** No warning. Check `SHA256SUMS` against the download.
 
-**Before you add WhatsApp.** Shuttle talks to WhatsApp through GOWA, an unofficial client. WhatsApp may restrict numbers that use unofficial clients, so use a spare number if the account matters to you. Calls run natively on the same linked device: the patched GOWA sidecar carries WhatsApp audio and video calls through meowcaller, with no second WhatsApp Web login. WhatsApp video calls use WebCodecs in Shuttle's webview (Linux WebKitGTK, Windows WebView2, macOS WKWebView); without WebCodecs or camera access, the call still runs with audio only.
+**Before you add WhatsApp.** Shuttle talks to WhatsApp through GOWA, an unofficial client. WhatsApp may restrict numbers that use unofficial clients, so use a spare number if the account matters to you. See [Third-party connectors and your accounts](#third-party-connectors-and-your-accounts). Calls run natively on the same linked device: the patched GOWA sidecar carries WhatsApp audio and video calls through meowcaller, with no second WhatsApp Web login. WhatsApp video calls use WebCodecs in Shuttle's webview (Linux WebKitGTK, Windows WebView2, macOS WKWebView); without WebCodecs or camera access, the call still runs with audio only.
 
 **Bring your own keys.** GIF and sticker search needs your own free Giphy key, and Translate needs your OpenRouter key and model id. Both go in Settings. Shuttle ships with none.
 

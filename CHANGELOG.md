@@ -9,6 +9,30 @@ Versions **0.0.1–0.0.9** reconstruct the development history from Cursor agent
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-29
+
+### Added
+- Settings has a search box that jumps to the setting you pick.
+- Adding a WhatsApp, Telegram, Signal, Messenger or Instagram account shows a warning that the network may suspend or ban accounts that use a third-party connector.
+- Signal setup warns that connecting registers the number on this computer, which signs it out of Signal on your phone.
+- The README, terms of service, privacy policy, website and **Settings → Attributions** state that Shuttle uses third-party connectors, that a network may suspend or ban accounts that use them, and that you connect accounts at your own risk.
+
+### Changed
+- Adding an account is one page: networks on the left, the login on the right. WhatsApp and Telegram show their QR code as soon as you pick them, unless support files must be downloaded first. The name and colour can be changed while you scan, and a second account of a network gets its own default name.
+- Email setup asks for Google, Microsoft or another provider. Servers, ports, shared mailbox and your own OAuth client are under **Advanced**.
+- **Settings → Accounts** is a list with one account's settings beside it, instead of a wide table. It shows each account's status and offers **Log in again** when one is needed.
+- Settings sections are grouped and have icons. Undo send and remote images moved to **Email**, the OpenRouter and Giphy keys to **AI & integrations**, and account sleep to **Performance**. On/off settings are switches.
+- Signal, Messenger, Instagram and Discord show their current logos everywhere, and account setup shows the Instagram and email logos instead of a letter.
+- The call panel and the incoming call card use icon buttons instead of text: camera, how others see you, screen share, microphone, hang up, fullscreen, detach, smaller and larger. Hover a button for its name. A muted microphone or a camera turned off is filled in, and an active screen share is highlighted.
+
+### Fixed
+- Another account connecting or failing no longer closes the account setup window or shows its error there.
+- Clicking outside the account setup window, or pressing Escape, no longer cancels a login that is under way.
+- A failed QR login shows the error with **Try again** instead of a spinner that never ends.
+- Secondary text is readable with tweakcn themes whose secondary colour is meant for a dark fill; it could be white on white.
+- Call buttons stay readable in the fullscreen call view with the light theme.
+- The website’s share image no longer lists Matrix as a supported network.
+
 ## [0.11.0] - 2026-12-28
 
 ### Added

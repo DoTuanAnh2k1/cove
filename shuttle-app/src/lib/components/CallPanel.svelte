@@ -10,6 +10,7 @@
   import { CallMediaSession, type CallMediaLayout, type CallVideoState } from '$lib/callMedia';
   import { callDurationSeconds, formatCallDuration } from '$lib/callDuration';
   import type { CallState } from '$lib/types';
+  import CallIcon, { type CallIconName } from '$lib/components/CallIcon.svelte';
 
   interface Props {
     call: CallState | null;
@@ -115,16 +116,26 @@
     videoAvailable &&
       (isVideoCall || upgraded || screenSharing || remoteState.active || remoteState.upgrade)
   );
-  const videoButtonLabel = $derived(
-    pendingVideo
-      ? 'Cancel video'
-      : remoteState.upgrade && !upgraded
-        ? 'Accept video'
-        : !upgraded
-          ? 'Video'
-          : cameraOn
-            ? 'Camera off'
-            : 'Camera on'
+  /** The call whose mute state the buttons show. A different call starts unmuted. */
+  let mutedFor = $state<string | null>(null);
+  const muted = $derived(!!call && mutedFor === call.call_id);
+
+  /** The icon shows the present state; the label says what a click does. */
+  const videoButton = $derived.by((): { icon: CallIconName; label: string } => {
+    if (pendingVideo) return { icon: 'video-cancel', label: 'Cancel video request' };
+    if (remoteState.upgrade && !upgraded) return { icon: 'video', label: 'Accept video' };
+    if (!upgraded) return { icon: 'video-add', label: 'Switch to video' };
+    return cameraOn
+      ? { icon: 'video', label: 'Turn camera off' }
+      : { icon: 'video-off', label: 'Turn camera on' };
+  });
+  const shareLabel = $derived(screenSharing ? 'Stop sharing screen' : 'Share screen');
+  const muteLabel = $derived(muted ? 'Unmute' : 'Mute');
+  const endLabel = $derived(isIncoming && isRinging ? 'Decline' : ending ? 'Ending…' : 'Hang up');
+  const layoutLabel = $derived(
+    videoLayout === 'horizontal'
+      ? 'Others see you horizontally. Switch to vertical'
+      : 'Others see you vertically. Switch to horizontal'
   );
 
   /** Fullscreen covers the app and asks the Tauri window to go fullscreen. */
@@ -348,10 +359,6 @@
       dragOffset = null;
     });
   });
-
-  /** The call whose mute state the buttons show. A different call starts unmuted. */
-  let mutedFor = $state<string | null>(null);
-  const muted = $derived(!!call && mutedFor === call.call_id);
 
   let busy = $state(false);
 
@@ -624,10 +631,14 @@
   >
     <div class="head" role="group" aria-label="Call header" onpointerdown={startDrag}>
       <div class="who">
-        <span class="kind">{kindLabel}</span>
-        <span class="name">{call.remote_name ?? 'Call'}</span>
+        <span class="name-row">
+          <span class="kind" role="img" title={kindLabel} aria-label={kindLabel}>
+            <CallIcon name={isVideoCall || upgraded ? 'video' : 'phone'} size={15} />
+          </span>
+          <span class="name">{call.remote_name ?? 'Call'}</span>
+        </span>
         {#if statusLabel}
-          <span class="status">{statusLabel}{#if durationLabel} · {durationLabel}{/if}</span>
+          <span class="status">{durationLabel ? `${statusLabel} · ${durationLabel}` : statusLabel}</span>
         {/if}
       </div>
       <div class="window-actions">
@@ -639,7 +650,7 @@
             title={fullscreen ? 'Exit fullscreen' : 'Fullscreen video'}
             aria-label={fullscreen ? 'Exit fullscreen' : 'Fullscreen video'}
           >
-            {fullscreen ? 'Exit' : 'Full'}
+            <CallIcon name={fullscreen ? 'fullscreen-exit' : 'fullscreen'} size={15} />
           </button>
         {/if}
         <button
@@ -649,7 +660,7 @@
           title={detached ? 'Dock call back to the corner' : 'Detach call window'}
           aria-label={detached ? 'Dock call' : 'Detach call'}
         >
-          {detached ? 'Dock' : 'Detach'}
+          <CallIcon name={detached ? 'dock' : 'detach'} size={15} />
         </button>
         {#if detached && !fullscreen}
           <button
@@ -658,14 +669,14 @@
             onclick={() => resizeDetached(-1)}
             title="Make call smaller"
             aria-label="Make call window smaller"
-          >−</button>
+          ><CallIcon name="minus" size={15} /></button>
           <button
             type="button"
             class="tool"
             onclick={() => resizeDetached(1)}
             title="Make call bigger"
             aria-label="Make call window bigger"
-          >+</button>
+          ><CallIcon name="plus" size={15} /></button>
         {/if}
       </div>
     </div>
@@ -704,22 +715,21 @@
       {#if remoteState.upgrade && !screenSharing}
         <div class="upgrade-prompt" role="group" aria-label="Video upgrade request">
           <span>{call.remote_name ?? 'They'} wants to switch to video.</span>
-          <button type="button" onclick={acceptPeerUpgrade} disabled={videoBusy}>Accept</button>
-          <button type="button" onclick={declinePeerUpgrade} disabled={videoBusy}>Decline</button>
-        </div>
-      {/if}
-
-      {#if upgraded && !screenSharing}
-        <div class="video-options">
-          <label for="call-layout">Others see me</label>
-          <select
-            id="call-layout"
-            value={videoLayout}
-            onchange={(event) => (videoLayout = (event.currentTarget as HTMLSelectElement).value as CallMediaLayout)}
-          >
-            <option value="horizontal">Horizontal</option>
-            <option value="vertical">Vertical</option>
-          </select>
+          <button
+            type="button"
+            class="accept"
+            onclick={acceptPeerUpgrade}
+            disabled={videoBusy}
+            title="Accept video"
+            aria-label="Accept video"
+          ><CallIcon name="check" size={16} /></button>
+          <button
+            type="button"
+            onclick={declinePeerUpgrade}
+            disabled={videoBusy}
+            title="Decline video"
+            aria-label="Decline video"
+          ><CallIcon name="close" size={16} /></button>
         </div>
       {/if}
     {/if}
@@ -733,39 +743,68 @@
 
     <div class="controls">
       {#if ended || endingStuck}
-        <button type="button" class="ctrl close" onclick={onclose}>Close</button>
+        <button type="button" class="ctrl" onclick={onclose} title="Close" aria-label="Close">
+          <CallIcon name="close" />
+        </button>
       {:else}
         {#if videoAvailable && callConnected}
           <button
             type="button"
-            class="ctrl video"
+            class="ctrl"
+            class:off={upgraded && !cameraOn && !pendingVideo}
+            class:pending={pendingVideo}
             onclick={onVideoButton}
             disabled={videoBusy || shareBusy || ending || (screenSharing && !pendingVideo)}
+            title={videoButton.label}
+            aria-label={videoButton.label}
           >
-            {videoButtonLabel}
+            <CallIcon name={videoButton.icon} />
           </button>
+        {/if}
+        {#if videoAvailable && upgraded && !screenSharing}
           <button
             type="button"
-            class="ctrl share"
+            class="ctrl"
+            onclick={() => (videoLayout = videoLayout === 'horizontal' ? 'vertical' : 'horizontal')}
+            title={layoutLabel}
+            aria-label={layoutLabel}
+          >
+            <CallIcon name={videoLayout === 'horizontal' ? 'landscape' : 'portrait'} />
+          </button>
+        {/if}
+        {#if videoAvailable && callConnected}
+          <button
+            type="button"
+            class="ctrl"
             class:sharing={screenSharing}
             onclick={toggleScreenShare}
             disabled={shareBusy || videoBusy || ending}
+            title={shareLabel}
+            aria-label={shareLabel}
           >
-            {screenSharing ? 'Stop share' : 'Share screen'}
+            <CallIcon name={screenSharing ? 'screen-stop' : 'screen-share'} />
           </button>
         {/if}
         <button
           type="button"
-          class="ctrl mute"
-          class:muted
+          class="ctrl"
+          class:off={muted}
           onclick={toggleMute}
           disabled={busy || ending}
-          aria-pressed={muted}
+          title={muteLabel}
+          aria-label={muteLabel}
         >
-          {muted ? 'Unmute' : 'Mute'}
+          <CallIcon name={muted ? 'mic-off' : 'mic'} />
         </button>
-        <button type="button" class="ctrl end" onclick={end} disabled={busy || ending}>
-          {isIncoming && isRinging ? 'Decline' : ending ? 'Ending…' : 'Hang up'}
+        <button
+          type="button"
+          class="ctrl end"
+          onclick={end}
+          disabled={busy || ending}
+          title={endLabel}
+          aria-label={endLabel}
+        >
+          <CallIcon name="hangup" />
         </button>
       {/if}
     </div>
@@ -843,13 +882,16 @@
   }
 
   .tool {
-    padding: 3px 7px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    padding: 0;
     border-radius: 6px;
-    border: 1px solid var(--border);
+    border: none;
     background: transparent;
     color: inherit;
-    font-size: 11px;
-    line-height: 1.3;
     cursor: pointer;
     opacity: 0.82;
   }
@@ -859,15 +901,20 @@
     background: var(--bg-hover);
   }
 
-  .fullscreen .tool,
-  .fullscreen .ctrl {
-    border-color: rgba(255, 255, 255, 0.35);
+  .fullscreen .tool:hover {
+    background: rgba(255, 255, 255, 0.16);
+  }
+
+  .name-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
   }
 
   .kind {
-    font-size: 11px;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
+    display: inline-flex;
+    flex-shrink: 0;
     color: var(--text-muted);
   }
 
@@ -976,17 +1023,27 @@
   }
 
   .upgrade-prompt span {
-    flex: 1 1 100%;
+    flex: 1 1 0;
   }
 
   .upgrade-prompt button {
-    padding: 4px 10px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
     border-radius: 999px;
     border: 1px solid var(--border);
     background: transparent;
     color: inherit;
-    font-size: 12px;
     cursor: pointer;
+  }
+
+  .upgrade-prompt .accept {
+    background: #22c55e;
+    border-color: transparent;
+    color: #fff;
   }
 
   .fullscreen .upgrade-prompt {
@@ -1003,66 +1060,83 @@
     font-size: 12px;
   }
 
-  .video-options {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: 12px;
-    color: var(--text-muted);
-  }
-
-  .video-options select {
-    padding: 4px 8px;
-    border-radius: 6px;
-    border: 1px solid var(--border);
-    background: var(--bg-panel);
-    color: var(--text);
-    font-size: 12px;
-  }
-
-  .fullscreen .video-options select {
-    background: #111;
-    color: #f5f5f5;
-    border-color: rgba(255, 255, 255, 0.35);
-  }
-
   .controls {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px;
-    justify-content: flex-end;
+    gap: 6px;
+    justify-content: center;
     flex-shrink: 0;
   }
 
   .fullscreen .controls {
-    justify-content: center;
+    gap: 12px;
     padding-top: 4px;
   }
 
   .ctrl {
-    padding: 8px 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    height: 40px;
+    padding: 0;
     border-radius: 999px;
     border: 1px solid var(--border);
     background: transparent;
     color: var(--text);
-    font-size: 13px;
     cursor: pointer;
   }
 
-  .fullscreen .ctrl.mute {
-    color: #f5f5f5;
-  }
-
-  .ctrl.muted,
-  .ctrl.sharing {
+  .ctrl:hover:not(:disabled) {
     background: var(--bg-hover);
   }
 
-  .ctrl.end {
+  .fullscreen .ctrl {
+    width: 48px;
+    height: 48px;
+    border-color: rgba(255, 255, 255, 0.35);
+    color: #f5f5f5;
+  }
+
+  .fullscreen .ctrl:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.16);
+  }
+
+  /* A muted microphone or a camera turned off must be seen without reading the slash. */
+  .ctrl.off,
+  .ctrl.off:hover:not(:disabled) {
+    background: var(--text);
+    border-color: transparent;
+    color: var(--bg-panel);
+  }
+
+  .fullscreen .ctrl.off,
+  .fullscreen .ctrl.off:hover:not(:disabled) {
+    background: #f5f5f5;
+    color: #050505;
+  }
+
+  .ctrl.sharing,
+  .ctrl.sharing:hover:not(:disabled),
+  .ctrl.pending,
+  .ctrl.pending:hover:not(:disabled) {
+    background: var(--accent);
+    border-color: transparent;
+    color: #fff;
+  }
+
+  .ctrl.end,
+  .ctrl.end:hover:not(:disabled) {
     background: #ef4444;
     border-color: transparent;
     color: #fff;
+  }
+
+  .tool:focus-visible,
+  .ctrl:focus-visible,
+  .upgrade-prompt button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .ctrl:disabled {

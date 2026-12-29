@@ -1,6 +1,7 @@
 <script lang="ts">
   import { rejectCall } from '$lib/api';
   import type { CallState } from '$lib/types';
+  import CallIcon from '$lib/components/CallIcon.svelte';
 
   interface Props {
     call: CallState | null;
@@ -53,8 +54,12 @@
       <span class="name">{call.remote_name ?? 'Unknown caller'}</span>
     </div>
     <div class="actions">
-      <button type="button" class="reject" onclick={reject} disabled={busy}>Reject</button>
-      <button type="button" class="answer" onclick={() => onanswer(call!)}>Answer</button>
+      <button type="button" class="reject" onclick={reject} disabled={busy} title="Reject" aria-label="Reject">
+        <CallIcon name="hangup" />
+      </button>
+      <button type="button" class="answer" onclick={() => onanswer(call!)} title="Answer" aria-label="Answer">
+        <CallIcon name={call.mode === 'video' ? 'video' : 'phone'} />
+      </button>
     </div>
   </div>
 {/if}
@@ -102,30 +107,34 @@
 
   .actions {
     display: flex;
-    gap: 8px;
+    gap: 14px;
     justify-content: flex-end;
   }
 
   .actions button {
-    padding: 8px 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 44px;
+    height: 44px;
+    padding: 0;
     border-radius: 999px;
-    border: 1px solid var(--border);
-    background: transparent;
-    color: var(--text);
-    font-size: 13px;
+    border: none;
+    color: #fff;
     cursor: pointer;
+  }
+
+  .actions button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .actions .reject {
     background: #ef4444;
-    border-color: transparent;
-    color: #fff;
   }
 
   .actions .answer {
     background: #22c55e;
-    border-color: transparent;
-    color: #fff;
   }
 
   .actions button:disabled {

@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { fade, fly } from 'svelte/transition';
-  import { onMount } from 'svelte';
+  import { fade } from 'svelte/transition';
+  import { onMount, tick, untrack } from 'svelte';
   import {
     cancelComponentInstall,
     ensureConnectorComponents,
@@ -9,17 +9,24 @@
     getEmailSharedMailbox,
     onComponentInstallProgress,
   } from '$lib/api';
-  import { CONNECTOR_COLORS, type ConnectorInfo, type ConnectorRequirements } from '$lib/types';
+  import MailProviderIcon from '$lib/components/MailProviderIcon.svelte';
+  import NetworkTile from '$lib/components/NetworkTile.svelte';
+  import UiIcon from '$lib/components/UiIcon.svelte';
+  import { CONNECTOR_COLORS, type Account, type ConnectorInfo, type ConnectorRequirements } from '$lib/types';
   import type { UnlistenFn } from '@tauri-apps/api/event';
   import qrcode from 'qrcode-generator';
 
   interface Props {
     open: boolean;
     connectors: ConnectorInfo[];
+    /** Accounts that already exist, so a second one of a network gets its own default name. */
+    accounts?: Account[];
     onclose: () => void;
     oncreate: (connectorId: string, name: string, credentials: Record<string, string>, accentColor: string, mailSyncMonths?: number) => void;
+    /** The name or colour changed after the login started. */
+    onidentity?: (name: string, accentColor: string) => void;
     onsubmit?: (credentials: Record<string, string>) => void;
-    /** Setup was cancelled or abandoned before the login succeeded. */
+    /** The login was abandoned before it succeeded; the dialog stays open. */
     oncancel?: () => void;
     /** Log an existing account in again (QR code or phone) instead of adding a new one. */
     relogin?: { accountId: string; connectorId: string; name: string; mailProvider?: string } | null;
@@ -38,8 +45,10 @@
   let {
     open,
     connectors,
+    accounts = [],
     onclose,
     oncreate,
+    onidentity,
     onsubmit,
     oncancel,
     relogin = null,
@@ -52,368 +61,331 @@
     authMethod = null,
     authMessage = null,
   }: Props = $props();
-  let view: 'list' | 'setup' = $state('list');
-  let selectedConnector: ConnectorInfo | null = $state(null);
+
+  type Step = { title: string; detail: string };
+
+  /** What each network's login looks like. `qr` steps are shown beside the code. */
+  const NETWORKS: Record<string, { summary: string; hint?: string; qr?: Step[] }> = {
+    whatsapp: {
+      summary: 'Scan a QR code',
+      qr: [
+        { title: 'Open WhatsApp on your phone', detail: 'Go to Settings, then Linked devices.' },
+        { title: 'Tap Link a device', detail: 'Unlock your phone if it asks.' },
+        { title: 'Point the camera at this code', detail: 'Shuttle connects as soon as it is scanned.' },
+      ],
+    },
+    telegram: {
+      summary: 'QR code or phone number',
+      hint: 'Telegram sends a login code to the app on your other devices.',
+      qr: [
+        { title: 'Open Telegram on your phone', detail: 'Go to Settings, then Devices.' },
+        { title: 'Tap Link Desktop Device', detail: 'Allow the camera if it asks.' },
+        { title: 'Point the camera at this code', detail: 'With two-step verification on, Shuttle then asks for your password.' },
+      ],
+    },
+    signal: { summary: 'Phone number and SMS', hint: 'Signal sends a verification code to this number.' },
+    messenger: { summary: 'Facebook login', hint: 'Use the email and password of your Facebook account.' },
+    instagram: { summary: 'Instagram login', hint: 'Use the login of the Instagram account whose messages you want.' },
+    email: { summary: 'Gmail, Outlook or any IMAP' },
+  };
+
+  const UNOFFICIAL = ['whatsapp', 'signal', 'messenger', 'instagram'];
+
+  /** Said before a login starts. Email signs in the way its provider intends, so it has no such risk. */
+  function accountRisk(connector: ConnectorInfo): string | null {
+    if (connector.id === 'email') return null;
+    const how = UNOFFICIAL.includes(connector.id)
+      ? `Shuttle reaches ${connector.name} through an unofficial third-party connector.`
+      : `Shuttle is a third-party app for ${connector.name}.`;
+    return `${how} ${connector.name} may suspend or ban accounts that use third-party apps. You connect at your own risk, and Shuttle is not responsible if that happens.`;
+  }
+
+  const MAIL_PROVIDERS = [
+    { id: 'gmail', label: 'Google', detail: 'Gmail, Workspace' },
+    { id: 'graph', label: 'Microsoft', detail: 'Outlook, 365' },
+    { id: 'imap', label: 'Other', detail: 'IMAP and SMTP' },
+  ];
+
+  const MAIL_SYNC_CHOICES = [
+    { months: 1, label: 'Last month' },
+    { months: 3, label: 'Last 3 months' },
+    { months: 6, label: 'Last 6 months' },
+    { months: 12, label: 'Last year' },
+    { months: 24, label: 'Last 2 years' },
+    { months: 60, label: 'Last 5 years' },
+    { months: 0, label: 'All mail' },
+  ];
+
+  const emptyFields = () => ({
+    phone: '',
+    code: '',
+    username: '',
+    password: '',
+    mailProvider: 'gmail',
+    mailSyncMonths: 12,
+    sharedMailbox: '',
+    clientId: '',
+    clientSecret: '',
+    emailAddress: '',
+    imapHost: '',
+    imapPort: '',
+    smtpHost: '',
+    smtpPort: '',
+    telegramMethod: 'qr' as 'qr' | 'phone',
+    signalAcknowledged: false,
+  });
+
+  let selected = $state<ConnectorInfo | null>(null);
   let accountName = $state('');
-  let accentColor = $state('#25d366');
-  let phoneNumber = $state('');
-  let verificationCode = $state('');
-  let username = $state('');
-  let password = $state('');
-  let mailSyncMonths = $state<number | undefined>(12);
-  let allHistory = $state(false);
-  let sharedMailbox = $state('');
-  let sharedShown = $state(false);
-  let mailProvider = $state('gmail');
-  let clientId = $state('');
-  let clientSecret = $state('');
-  let setupGeneration = 0;
-  let emailAddress = $state('');
-  let imapHost = $state('');
-  let smtpHost = $state('');
-  let imapPort = $state('');
-  let smtpPort = $state('');
-  /** Telegram: scan a code from the phone's Devices screen, or type the phone number. */
-  let telegramMethod = $state<'qr' | 'phone'>('qr');
-  let qrReady = $state(false);
+  let accentColor = $state('#888888');
+  let fields = $state(emptyFields());
+  /** The stored shared mailbox was read, so an emptied field means "clear it". */
+  let sharedShown = false;
   let authStarted = $state(false);
   let requirements = $state<ConnectorRequirements | null>(null);
+  let checking = $state(false);
   let downloading = $state(false);
-  let downloadLabel = $state('');
   let downloadDone = $state(0);
   let downloadTotal = $state(0);
-  let signalAcknowledged = $state(false);
-  let emailInstalled = $state(false);
-  let installError = $state<string | null>(null);
-  let progressUnlisten: UnlistenFn | null = null;
+  let formError = $state<string | null>(null);
+  let dialogEl = $state<HTMLElement | null>(null);
+  /** Bumped whenever the setup on screen changes, so late answers for the old one are ignored. */
+  let generation = 0;
 
   onMount(() => {
-    onComponentInstallProgress((progress) => {
-      downloadLabel = progress.component_id;
+    let unlisten: UnlistenFn | null = null;
+    let gone = false;
+    void onComponentInstallProgress((progress) => {
       downloadDone = progress.bytes_done;
       downloadTotal = progress.bytes_total;
-    }).then((unlisten) => {
-      progressUnlisten = unlisten;
+    }).then((stop) => {
+      if (gone) stop();
+      else unlisten = stop;
     });
     return () => {
-      progressUnlisten?.();
+      gone = true;
+      unlisten?.();
     };
   });
 
-  const BRAND_META: Record<string, { gradient: string; tagline: string }> = {
-    whatsapp: {
-      gradient: 'linear-gradient(135deg, #25D366 0%, #128C7E 100%)',
-      tagline: 'Scan QR code with WhatsApp on your phone',
-    },
-    telegram: {
-      gradient: 'linear-gradient(135deg, #2AABEE 0%, #229ED9 100%)',
-      tagline: 'Scan a QR code or log in with your phone number',
-    },
-    signal: {
-      gradient: 'linear-gradient(135deg, #3A76F0 0%, #2E6BD0 100%)',
-      tagline: 'Scan QR code with Signal on your phone',
-    },
-    messenger: {
-      gradient: 'linear-gradient(135deg, #0084FF 0%, #0064D1 100%)',
-      tagline: 'Connect your Facebook account',
-    },
-    instagram: {
-      gradient: 'linear-gradient(135deg, #E1306C 0%, #C13584 50%, #833AB4 100%)',
-      tagline: 'Log in to Instagram DMs',
-    },
-    email: {
-      gradient: 'linear-gradient(135deg, #EA4335 0%, #C5221F 100%)',
-      tagline: 'Gmail, Microsoft 365 or IMAP and SMTP',
-    },
-    slack: {
-      gradient: 'linear-gradient(135deg, #4A154B 0%, #611f69 100%)',
-      tagline: 'Workspace OAuth',
-    },
-    discord: {
-      gradient: 'linear-gradient(135deg, #5865F2 0%, #4752C4 100%)',
-      tagline: 'Authorize with Discord',
-    },
-  };
+  const risk = $derived(selected ? accountRisk(selected) : null);
+  const inProgress = $derived(authStarted || downloading);
+  const usesQr = $derived(
+    selected?.auth_type === 'qr' || (selected?.id === 'telegram' && fields.telegramMethod === 'qr')
+  );
+  const downloadBytes = $derived(requirements?.total_download_bytes ?? 0);
+  const error = $derived(formError ?? (authStarted ? errorMessage : null));
+  /** The network asked for something more: a code, a captcha or the two-step password. */
+  const followUp = $derived.by(() => {
+    if (!authStarted) return null;
+    if (authMethod === 'code' || authMethod === 'captcha') return authMethod;
+    return authMethod === 'password' && selected?.auth_type === 'phone' ? 'password' : null;
+  });
+  /** A failed login gives the form back, so what was typed can be corrected. */
+  const formLocked = $derived(authStarted && !errorMessage);
+  const displayQr = $derived(
+    !authStarted ? null : authMethod === 'qr_link' && qrLink ? linkToQr(qrLink) : qrData ? qrSrc(qrData) : null
+  );
 
-  const QR_STEPS: Record<string, { title: string; detail: string }[]> = {
-    whatsapp: [
-      { title: 'Open WhatsApp', detail: 'On your phone, open the WhatsApp app' },
-      { title: 'Linked Devices', detail: 'Tap Settings → Linked Devices' },
-      { title: 'Scan this code', detail: 'Tap "Link a Device" and point your camera here' },
-    ],
-    telegram: [
-      { title: 'Open Telegram', detail: 'On your phone, open the Telegram app' },
-      { title: 'Devices', detail: 'Tap Settings → Devices → Link Desktop Device' },
-      { title: 'Scan this code', detail: 'Point your camera at the QR code. With two-step verification on, Shuttle then asks for your password.' },
-    ],
-    signal: [
-      { title: 'Open Signal', detail: 'Launch Signal on your linked phone' },
-      { title: 'Linked Devices', detail: 'Go to Settings → Linked Devices' },
-      { title: 'Scan this code', detail: 'Tap "+" and scan the QR code below' },
-    ],
-    default: [
-      { title: 'Open the app', detail: 'On your phone, open the messaging app' },
-      { title: 'Find device linking', detail: 'Navigate to Settings → Linked Devices' },
-      { title: 'Scan this code', detail: 'Scan the QR code to pair this desktop' },
-    ],
-  };
-
-  const PHONE_STEPS: Record<string, { title: string; detail: string }[]> = {
-    telegram: [
-      { title: 'Enter your number', detail: 'Use the phone number registered with Telegram' },
-      { title: 'Verify via Telegram', detail: "You'll receive a code in the Telegram app" },
-      { title: 'Confirm login', detail: 'Enter the code to complete pairing' },
-    ],
-    signal: [
-      { title: 'Enter your number', detail: 'Include country code, e.g. +15551234567' },
-      { title: 'Verify the SMS', detail: 'Signal sends a registration code to that number' },
-      { title: 'Start messaging', detail: 'Your Signal session stays on this device' },
-    ],
-    default: [
-      { title: 'Enter phone number', detail: 'Include your country code' },
-      { title: 'Receive verification', detail: 'A code will be sent to your device' },
-      { title: 'Complete setup', detail: 'Enter the code to connect your account' },
-    ],
-  };
-
-  function brandMeta(id: string) {
-    return (
-      BRAND_META[id] ?? {
-        gradient: `linear-gradient(135deg, ${CONNECTOR_COLORS[id] ?? '#888'} 0%, ${CONNECTOR_COLORS[id] ?? '#666'} 100%)`,
-        tagline: 'Connect your account',
-      }
-    );
+  function defaultName(connector: ConnectorInfo): string {
+    const taken = new Set(accounts.map((a) => a.name.trim().toLowerCase()));
+    let name = connector.name;
+    for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${connector.name} ${n}`;
+    return name;
   }
 
-  async function startSetup(c: ConnectorInfo) {
-    const generation = ++setupGeneration;
-    emailInstalled = false;
-    downloading = c.id === 'email';
-    selectedConnector = c;
-    accountName = c.name;
-    accentColor = CONNECTOR_COLORS[c.id] ?? '#888888';
+  const finalName = () => accountName.trim() || (selected ? defaultName(selected) : '');
+
+  function identityChanged() {
+    if (authStarted && !relogin) onidentity?.(finalName(), accentColor);
+  }
+
+  /** Drops whatever login or download is running, keeping the dialog open. */
+  function abandon() {
+    ++generation;
+    if (downloading) cancelComponentInstall();
+    downloading = false;
+    // Logging in again keeps its account; only a new, unfinished one is thrown away.
+    if (authStarted && !relogin) oncancel?.();
     authStarted = false;
-    qrReady = false;
-    signalAcknowledged = false;
-    installError = null;
+    formError = null;
+  }
+
+  function reset() {
+    ++generation;
+    selected = null;
+    accountName = '';
+    fields = emptyFields();
+    sharedShown = false;
+    authStarted = checking = downloading = false;
     requirements = null;
-    view = 'setup';
+    formError = null;
+  }
+
+  async function choose(connector: ConnectorInfo) {
+    if (selected?.id === connector.id) return;
+    abandon();
+    const run = generation;
+    selected = connector;
+    accountName = defaultName(connector);
+    accentColor = CONNECTOR_COLORS[connector.id] ?? '#888888';
+    fields = emptyFields();
+    requirements = null;
+    checking = true;
     try {
-      const needed = await getConnectorRequirements(c.id);
-      if (generation !== setupGeneration) return;
+      const needed = await getConnectorRequirements(connector.id);
+      if (run !== generation) return;
       requirements = needed;
-      if (c.id === 'email') {
-        downloadLabel = 'email connector';
-        downloadTotal = needed.total_download_bytes;
-        downloadDone = 0;
-        await ensureConnectorComponents(c.id);
-        if (generation === setupGeneration) {
-          emailInstalled = true;
-          requirements = null;
-        }
-      }
+      checking = false;
+      if (connector.id === 'email') await install(run);
+      // A QR login needs nothing typed, so it starts at once unless it would download first.
+      else if (usesQr && needed.total_download_bytes === 0) await beginAuth();
     } catch (e) {
-      if (generation === setupGeneration) installError = e instanceof Error ? e.message : String(e);
+      if (run === generation) formError = e instanceof Error ? e.message : String(e);
     } finally {
-      if (generation === setupGeneration) downloading = false;
+      if (run === generation) checking = false;
     }
+  }
+
+  /** Fetches the connector's files if any are missing. False when the setup moved on meanwhile. */
+  async function install(run: number): Promise<boolean> {
+    if (!selected || (requirements && requirements.total_download_bytes === 0)) return run === generation;
+    downloading = true;
+    downloadDone = 0;
+    downloadTotal = downloadBytes;
+    try {
+      await ensureConnectorComponents(selected.id);
+      if (run !== generation) return false;
+      requirements = { connector_id: selected.id, components: [], total_download_bytes: 0 } as ConnectorRequirements;
+      return true;
+    } finally {
+      if (run === generation) downloading = false;
+    }
+  }
+
+  function setTelegramMethod(method: 'qr' | 'phone') {
+    if (fields.telegramMethod === method) return;
+    abandon();
+    fields.telegramMethod = method;
+    if (method === 'qr' && requirements?.total_download_bytes === 0) void beginAuth();
   }
 
   function collectCredentials(): Record<string, string> {
     const out: Record<string, string> = {};
-    const kind = selectedConnector?.auth_type;
+    const put = (key: string, value: string) => {
+      if (value.trim()) out[key] = value.trim();
+    };
+    const kind = selected?.auth_type;
     if (kind === 'phone') {
-      if (selectedConnector?.id === 'telegram') out.login_method = telegramMethod;
-      const phone = phoneNumber.trim().startsWith('+') ? phoneNumber.trim() : `+${phoneNumber.trim()}`;
-      if (phone.length > 1 && !(selectedConnector?.id === 'telegram' && telegramMethod === 'qr')) out.phone = phone;
+      if (selected?.id === 'telegram') out.login_method = fields.telegramMethod;
+      const phone = fields.phone.trim();
+      if (phone && !usesQr) out.phone = phone.startsWith('+') ? phone : `+${phone}`;
     }
     if (kind === 'password') {
-      if (username.trim()) {
-        out.username = username.trim();
-        out.email = username.trim();
-      }
-      if (password) out.password = password;
+      put('username', fields.username);
+      put('email', fields.username);
+      if (fields.password) out.password = fields.password;
     }
     if (kind === 'email') {
-      out.provider = mailProvider;
+      out.provider = fields.mailProvider;
       // Logging in again sends an empty field to clear it, but only once it showed what is stored:
       // a field left out keeps the stored mailbox.
-      if (mailProvider === 'graph' && (sharedMailbox.trim() || (relogin && sharedShown))) {
-        out.shared_mailbox = sharedMailbox.trim();
+      if (fields.mailProvider === 'graph' && (fields.sharedMailbox.trim() || (relogin && sharedShown))) {
+        out.shared_mailbox = fields.sharedMailbox.trim();
       }
-      if (mailProvider !== 'imap') {
-        if (clientId.trim()) out.client_id = clientId.trim();
-        if (mailProvider === 'gmail' && clientId.trim() && clientSecret) out.client_secret = clientSecret;
+      if (fields.mailProvider !== 'imap') {
+        put('client_id', fields.clientId);
+        if (fields.mailProvider === 'gmail' && out.client_id && fields.clientSecret) out.client_secret = fields.clientSecret;
         return out;
       }
-      if (username.trim()) out.username = username.trim();
-      if (emailAddress.trim()) out.email = emailAddress.trim();
-      if (password) out.password = password;
-      if (imapHost.trim()) out.imap_host = imapHost.trim();
-      if (smtpHost.trim()) out.smtp_host = smtpHost.trim();
-      if (imapPort.trim()) out.imap_port = imapPort.trim();
-      if (smtpPort.trim()) out.smtp_port = smtpPort.trim();
+      put('username', fields.username);
+      put('email', fields.emailAddress);
+      if (fields.password) out.password = fields.password;
+      put('imap_host', fields.imapHost);
+      put('smtp_host', fields.smtpHost);
+      put('imap_port', fields.imapPort);
+      put('smtp_port', fields.smtpPort);
     }
     return out;
   }
 
-  async function beginAuth() {
-    if (!selectedConnector || !accountName.trim()) return;
-    installError = null;
-    if (selectedConnector.id === 'email' && !allHistory && mailSyncMonths != null &&
-      (!Number.isInteger(mailSyncMonths) || mailSyncMonths < 1 || mailSyncMonths > 1200)) {
-      installError = 'Enter 1–1200 whole months, or choose All history.';
-      return;
+  /** What is missing or wrong in the form, or null when the login can start. */
+  function formProblem(): string | null {
+    if (!selected || usesQr) return null;
+    if (selected.auth_type === 'phone' && fields.phone.replace(/\D/g, '').length < 6) {
+      return 'Enter the phone number with its country code, for example +44 7700 900123.';
     }
-    if (selectedConnector.id === 'email' && mailProvider === 'imap' &&
-      (!/^[^@\s]+@[^@\s]+$/.test(emailAddress.trim()) || !password ||
-        [imapPort, smtpPort].some(port => port && (!/^\d+$/.test(port) || +port < 1 || +port > 65535)))) {
-      installError = 'Enter an email address, password and valid ports (1–65535).';
-      return;
+    if (selected.id === 'signal' && !fields.signalAcknowledged) return 'Tick the box about signal-cli to continue.';
+    if (selected.auth_type === 'password' && (!fields.username.trim() || !fields.password)) {
+      return 'Enter both the login and the password.';
     }
-    if (selectedConnector.id === 'signal' && !signalAcknowledged) {
-      installError = 'Please acknowledge the Signal GPL notice before continuing.';
-      return;
-    }
-    try {
-      if (selectedConnector.id === 'email' && !emailInstalled) {
-        const generation = setupGeneration;
-        downloading = true;
-        downloadLabel = 'email connector';
-        downloadDone = 0;
-        await ensureConnectorComponents('email');
-        if (generation !== setupGeneration) return;
-        emailInstalled = true;
-        requirements = null;
-      } else if (requirements && requirements.total_download_bytes > 0) {
-        downloading = true;
-        downloadDone = 0;
-        downloadTotal = requirements.total_download_bytes;
-        downloadLabel = 'Preparing…';
-        await ensureConnectorComponents(selectedConnector.id);
+    if (selected.id === 'email' && fields.mailProvider === 'imap') {
+      if (!/^[^@\s]+@[^@\s]+$/.test(fields.emailAddress.trim())) return 'Enter a full email address.';
+      if (!fields.password) return 'Enter the password or app password.';
+      if ([fields.imapPort, fields.smtpPort].some((port) => port.trim() && !(/^\d+$/.test(port.trim()) && +port >= 1 && +port <= 65535))) {
+        return 'Ports must be between 1 and 65535.';
       }
-    } catch (e) {
-      installError = e instanceof Error ? e.message : String(e);
-      downloading = false;
-      return;
-    } finally {
-      downloading = false;
     }
+    return null;
+  }
+
+  /** Starts the login, or starts it over after a failure. */
+  async function beginAuth() {
+    if (!selected) return;
+    if (authStarted) abandon();
+    formError = formProblem();
+    if (formError) return;
+    const connector = selected;
+    const run = generation;
+    try {
+      if (!(await install(run))) return;
+    } catch (e) {
+      if (run === generation) formError = e instanceof Error ? e.message : String(e);
+      return;
+    }
+    authStarted = true;
     if (relogin) {
       onrelogin?.(relogin.accountId, collectCredentials());
     } else {
-      oncreate(selectedConnector.id, accountName.trim(), collectCredentials(), accentColor,
-        // 0 asks for everything; an emptied field keeps the 12-month default.
-        selectedConnector.id === 'email' ? (allHistory ? 0 : (mailSyncMonths ?? 12)) : undefined);
+      oncreate(connector.id, finalName(), collectCredentials(), accentColor, connector.id === 'email' ? fields.mailSyncMonths : undefined);
     }
-    authStarted = true;
-    qrReady = false;
   }
 
   function submitFollowUp() {
-    const next: Record<string, string> = { ...collectCredentials() };
-    if (verificationCode.trim()) next.code = verificationCode.trim();
-    if (authMethod === 'password' && password) next.two_factor_password = password;
+    const next = collectCredentials();
+    if (fields.code.trim()) next.code = fields.code.trim();
+    if (followUp === 'password' && fields.password) next.two_factor_password = fields.password;
     onsubmit?.(next);
   }
 
-  function reset() {
-    view = 'list';
-    selectedConnector = null;
-    accountName = '';
-    phoneNumber = '';
-    verificationCode = '';
-    username = '';
-    password = '';
-    ++setupGeneration;
-    mailSyncMonths = 12;
-    allHistory = false;
-    sharedMailbox = '';
-    sharedShown = false;
-    mailProvider = 'gmail';
-    clientId = clientSecret = '';
-    emailAddress = '';
-    imapHost = '';
-    smtpHost = '';
-    imapPort = '';
-    smtpPort = '';
-    telegramMethod = 'qr';
-    qrReady = false;
-    authStarted = false;
-    signalAcknowledged = false;
-    requirements = null;
-    downloading = false;
-    downloadLabel = '';
-    downloadDone = 0;
-    downloadTotal = 0;
-    installError = null;
-  }
-
-  function handleClose() {
+  function close() {
     if (downloading) cancelComponentInstall();
     reset();
     onclose();
   }
 
-  function goBack() {
-    if (relogin) {
-      handleClose();
-      return;
-    }
-    if (view === 'setup') {
-      ++setupGeneration;
-      if (downloading) cancelComponentInstall();
-      downloading = false;
-      oncancel?.();
-      view = 'list';
-      selectedConnector = null;
-      authStarted = false;
-      qrReady = false;
-    }
+  /** Clicking outside or pressing Escape never throws away a login that is under way. */
+  function dismiss() {
+    if (!inProgress && !standalone) close();
   }
 
-  function mockQrDataUri(connectorId: string): string {
-    const n = 25;
-    let seed = 0;
-    for (let i = 0; i < connectorId.length; i++) {
-      seed = (seed * 31 + connectorId.charCodeAt(i)) >>> 0;
+  function onDialogKey(e: KeyboardEvent) {
+    e.stopPropagation();
+    if (e.key === 'Escape') dismiss();
+    if (e.key !== 'Tab' || !dialogEl) return;
+    const stops = [...dialogEl.querySelectorAll<HTMLElement>('button, input, select, summary, a[href]')].filter(
+      (el) => !el.matches(':disabled') && el.offsetParent !== null
+    );
+    const edge = e.shiftKey ? stops[0] : stops[stops.length - 1];
+    if (document.activeElement === edge || document.activeElement === dialogEl) {
+      if (document.activeElement === dialogEl && !e.shiftKey) return;
+      e.preventDefault();
+      (e.shiftKey ? stops[stops.length - 1] : stops[0])?.focus();
     }
-    const fillFinder = (ox: number, oy: number) => {
-      let s = '';
-      for (let y = 0; y < 7; y++) {
-        for (let x = 0; x < 7; x++) {
-          const edge = x === 0 || x === 6 || y === 0 || y === 6;
-          const inner = x >= 2 && x <= 4 && y >= 2 && y <= 4;
-          if (edge || inner) {
-            s += `<rect x="${(ox + x) * 10}" y="${(oy + y) * 10}" width="9" height="9" fill="#111"/>`;
-          }
-        }
-      }
-      return s;
-    };
-    let cells = fillFinder(0, 0) + fillFinder(18, 0) + fillFinder(0, 18);
-    for (let y = 0; y < n; y++) {
-      for (let x = 0; x < n; x++) {
-        if ((x < 8 && y < 8) || (x > 16 && y < 8) || (x < 8 && y > 16)) continue;
-        seed = (seed * 1103515245 + 12345) >>> 0;
-        if ((seed & 0xff) > 100) {
-          cells += `<rect x="${x * 10}" y="${y * 10}" width="9" height="9" fill="#111" rx="1"/>`;
-        }
-      }
-    }
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 250 250">${cells}</svg>`;
-    return `data:image/svg+xml;base64,${btoa(svg)}`;
   }
-
-  $effect(() => {
-    if (qrData) qrReady = true;
-  });
 
   function qrSrc(data: string): string {
-    if (data.startsWith('data:') || data.startsWith('http://') || data.startsWith('https://')) {
-      return data;
-    }
-    return `data:image/png;base64,${data}`;
+    return /^(data:|https?:\/\/)/.test(data) ? data : `data:image/png;base64,${data}`;
   }
 
   /** Draws a login link as an SVG QR code. */
@@ -424,353 +396,314 @@
     return `data:image/svg+xml;base64,${btoa(qr.createSvgTag({ cellSize: 6, margin: 2, scalable: true }))}`;
   }
 
-  const displayQr = $derived(
-    authMethod === 'qr_link' && qrLink ? linkToQr(qrLink) : qrData ? qrSrc(qrData) : null,
-  );
-  const showQrPanel = $derived.by(() => {
-    const connector = selectedConnector;
-    return connector?.auth_type === 'qr' || authMethod === 'qr_link';
-  });
-
-  const authSteps = $derived.by(() => {
-    const connector = selectedConnector;
-    if (!connector) return PHONE_STEPS.default;
-    if (connector.id === 'telegram' && telegramMethod === 'qr') return QR_STEPS.telegram;
-    return connector.auth_type === 'qr'
-      ? (QR_STEPS[connector.id] ?? QR_STEPS.default)
-      : (PHONE_STEPS[connector.id] ?? PHONE_STEPS.default);
-  });
-
   $effect(() => {
-    if (!open) reset();
+    if (!open) {
+      untrack(reset);
+      return;
+    }
+    void tick().then(() => dialogEl?.focus());
   });
 
-  // Logging an existing account in again opens straight on its login step.
+  // Logging an existing account in again opens straight on its login.
   $effect(() => {
-    if (!open || !relogin || view !== 'list') return;
+    if (!open || !relogin || selected) return;
     const target = relogin;
     const connector = connectors.find((c) => c.id === target.connectorId);
     if (!connector) return;
-    void startSetup(connector).then(() => {
+    untrack(() => {
+      void choose(connector);
       accountName = target.name;
-      if (target.connectorId === 'email' && target.mailProvider) {
-        mailProvider = target.mailProvider;
-      }
-      if (target.connectorId === 'email') {
-        void getEmailSharedMailbox(target.accountId)
-          .then((stored) => {
-            sharedMailbox ||= stored ?? '';
-            sharedShown = true;
-          })
-          .catch((e) => console.warn('Could not read the shared mailbox', e));
-      }
+      if (target.connectorId !== 'email') return;
+      if (target.mailProvider) fields.mailProvider = target.mailProvider;
+      const run = generation;
+      void getEmailSharedMailbox(target.accountId)
+        .then((stored) => {
+          if (run !== generation) return;
+          fields.sharedMailbox ||= stored ?? '';
+          sharedShown = true;
+        })
+        .catch((e) => console.warn('Could not read the shared mailbox', e));
     });
+  });
+
+  const submitLabel = $derived.by(() => {
+    if (downloading) return 'Downloading…';
+    if (formLocked) return 'Connecting…';
+    if (selected?.id === 'email' && fields.mailProvider === 'gmail') return 'Sign in with Google';
+    if (selected?.id === 'email' && fields.mailProvider === 'graph') return 'Sign in with Microsoft';
+    if (error && authStarted) return 'Try again';
+    if (selected?.auth_type === 'phone') return 'Send code';
+    return 'Connect';
   });
 </script>
 
-{#snippet brandIcon(id: string)}
-  {#if id === 'whatsapp'}
-    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <path
-        d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.435 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413z"
-      />
-    </svg>
-  {:else if id === 'telegram'}
-    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <path
-        d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z"
-      />
-    </svg>
-  {:else if id === 'signal'}
-    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <path
-        d="M12 0C5.373 0 0 5.373 0 12s5.373 12 12 12 12-5.373 12-12S18.627 0 12 0zm0 2.4c5.302 0 9.6 4.298 9.6 9.6S17.302 21.6 12 21.6 2.4 17.302 2.4 12 6.698 2.4 12 2.4zM7.2 11.4a.6.6 0 0 0-.6.6v.6a.6.6 0 0 0 .6.6h9.6a.6.6 0 0 0 .6-.6v-.6a.6.6 0 0 0-.6-.6H7.2zm0 3.6a.6.6 0 0 0-.6.6v.6a.6.6 0 0 0 .6.6h6a.6.6 0 0 0 .6-.6v-.6a.6.6 0 0 0-.6-.6h-6z"
-      />
-    </svg>
-  {:else if id === 'messenger'}
-    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <path
-        d="M12 0C5.373 0 0 4.974 0 11.111c0 3.498 1.744 6.614 4.469 8.654V24l4.088-2.242c1.092.3 2.246.464 3.443.464 6.627 0 12-4.974 12-11.111C24 4.974 18.627 0 12 0zm1.191 14.963l-3.055-3.259-5.963 3.259L10.732 8.1l3.13 3.259 5.889-3.259-3.56 6.863z"
-      />
-    </svg>
-  {:else if id === 'discord'}
-    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-      <path
-        d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028 14.09 14.09 0 0 0 1.226-1.994.076.076 0 0 0-.041-.106 13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.03z"
-      />
-    </svg>
-  {:else}
-    <span class="fallback-letter">{id[0]?.toUpperCase() ?? '?'}</span>
+{#snippet problem(text: string)}
+  <p class="problem" role="alert">{text}</p>
+{/snippet}
+
+{#snippet progress()}
+  <div class="download" role="status">
+    <div class="download-bar">
+      <div class="download-fill" style:transform="scaleX({downloadTotal > 0 ? Math.min(1, downloadDone / downloadTotal) : 0.08})"></div>
+    </div>
+    <p class="note">
+      Downloading {selected?.name} support{downloadTotal > 0 ? `, ${formatBytes(downloadDone)} of ${formatBytes(downloadTotal)}` : '…'}
+    </p>
+  </div>
+{/snippet}
+
+{#snippet identity()}
+  {#if !relogin}
+    <div class="field">
+      <label for="account-name">Name in Shuttle</label>
+      <div class="identity">
+        <input id="account-name" bind:value={accountName} oninput={identityChanged} placeholder={selected ? defaultName(selected) : ''} maxlength="60" />
+        <input type="color" aria-label="Account colour" title="Account colour" bind:value={accentColor} oninput={identityChanged} />
+      </div>
+    </div>
   {/if}
 {/snippet}
 
 {#if open}
-  <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-  <div
-    class="overlay"
-    class:standalone
-    role="presentation"
-    onclick={standalone ? undefined : handleClose}
-    transition:fade={{ duration: 150 }}
-  >
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div class="overlay" class:standalone role="presentation" onclick={(e) => e.target === e.currentTarget && dismiss()} transition:fade={{ duration: 120 }}>
     <div
-      class="modal"
-      class:modal-wide={view === 'setup' && authStarted}
+      class="dialog"
+      class:single={!!relogin}
+      bind:this={dialogEl}
       role="dialog"
       tabindex="-1"
       aria-modal="true"
       aria-labelledby="setup-title"
-      onclick={(e) => e.stopPropagation()}
-      onkeydown={(e) => e.stopPropagation()}
-      transition:fly={{ y: 8, duration: 180 }}
+      onkeydown={onDialogKey}
     >
-      {#if view === 'list'}
-        <div class="security-banner">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-          </svg>
-          <span>
-            Your messages are stored locally on this device.
-            If this computer is ever compromised, use “Sign out everywhere” on the account to
-            invalidate its login.
-          </span>
-        </div>
+      <header>
+        <h2 id="setup-title">{relogin ? `Log in to ${relogin.name} again` : 'Add an account'}</h2>
+        <button type="button" class="close" onclick={close} aria-label="Close">
+          <UiIcon name="close" size={18} />
+        </button>
+      </header>
 
-        <header>
-          <h2 id="setup-title">Add an account</h2>
-          <button class="close" onclick={handleClose} aria-label="Close">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M18 6L6 18M6 6l12 12" />
-            </svg>
-          </button>
-        </header>
+      <div class="columns">
+        {#if !relogin}
+          <nav class="networks" aria-label="Networks">
+            {#each connectors as c (c.id)}
+              <button type="button" class="network" class:active={selected?.id === c.id} aria-pressed={selected?.id === c.id} onclick={() => void choose(c)}>
+                <NetworkTile connectorId={c.id} size={34} />
+                <span class="network-text">
+                  <span class="network-name">{c.name}</span>
+                  <span class="network-summary">{NETWORKS[c.id]?.summary ?? 'Connect your account'}</span>
+                </span>
+              </button>
+            {/each}
+          </nav>
+        {/if}
 
-        <div class="connector-list">
-          {#each connectors as c, i (c.id)}
-            {@const meta = brandMeta(c.id)}
-            <div class="connector-row" class:last={i === connectors.length - 1}>
-              <span class="row-icon" style="background: {meta.gradient}">
-                {@render brandIcon(c.id)}
-              </span>
-              <span class="row-name">{c.name}</span>
-              <button class="add-btn" onclick={() => startSetup(c)}>Add</button>
+        <div class="pane">
+          {#if !selected}
+            <div class="blank">
+              <p class="blank-title">Choose a network to connect</p>
+              <p class="note">You can add several accounts of the same network. Messages and logins stay on this device.</p>
             </div>
-          {/each}
-        </div>
-      {:else if selectedConnector}
-        {@const meta = brandMeta(selectedConnector.id)}
-        {@const isQr = showQrPanel}
-
-        <header class="setup-header">
-          <div class="header-left">
-            <button class="back" onclick={goBack} aria-label="Go back">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M15 18l-6-6 6-6" />
-              </svg>
-            </button>
-            <div class="header-title">
-              <span class="row-icon small" style="background: {meta.gradient}">
-                {@render brandIcon(selectedConnector.id)}
-              </span>
-              <h2 id="setup-title">{selectedConnector.name}</h2>
-            </div>
-          </div>
-          <button class="close" onclick={handleClose} aria-label="Close">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M18 6L6 18M6 6l12 12" />
-            </svg>
-          </button>
-        </header>
-
-        <div class="setup-body">
-          <label for="account-name">Account name</label>
-          <input
-            id="account-name"
-            bind:value={accountName}
-            placeholder="e.g. Work WhatsApp"
-            disabled={authStarted || !!relogin}
-          />
-          <label for="account-accent">Account accent colour</label>
-          <input id="account-accent" class="account-accent" type="color" bind:value={accentColor} disabled={authStarted || downloading || !!relogin} />
-          <p class="hint">{meta.tagline}</p>
-          {#if requirements && requirements.total_download_bytes > 0}
-            <p class="download-estimate">
-              First-time setup downloads about {formatBytes(requirements.total_download_bytes)} of connector files.
-            </p>
-          {/if}
-          {#if selectedConnector.id === 'signal'}
-            <div class="gpl-notice">
-              <p>
-                Signal support downloads <strong>signal-cli</strong> (GPL-3.0, ~350 MB). Source:
-                <a href="https://github.com/AsamK/signal-cli" target="_blank" rel="noreferrer">github.com/AsamK/signal-cli</a>
-              </p>
-              <label class="gpl-check">
-                <input type="checkbox" bind:checked={signalAcknowledged} disabled={authStarted || downloading} />
-                I understand signal-cli is GPL-3.0 and will be downloaded to this device.
-              </label>
-            </div>
-          {/if}
-          {#if installError}
-            <p class="auth-error">{installError}</p>
-          {/if}
-          {#if downloading}
-            <div class="download-panel">
-              <div class="download-bar">
-                <div
-                  class="download-fill"
-                  style="width: {downloadTotal > 0 ? Math.min(100, (downloadDone / downloadTotal) * 100) : 35}%"
-                ></div>
-              </div>
-              <p class="download-status">
-                Downloading {downloadLabel || 'components'}…
-                {#if downloadTotal > 0}
-                  ({formatBytes(downloadDone)} / {formatBytes(downloadTotal)})
-                {/if}
-              </p>
-            </div>
-          {/if}
-          {#if authMessage}
-            <p class="hint">{authMessage}</p>
-          {/if}
-
-          {#if selectedConnector.auth_type === 'phone'}
-            {#if selectedConnector.id === 'telegram'}
-              <div class="method-switch" role="radiogroup" aria-label="Telegram login method">
-                <button type="button" role="radio" aria-checked={telegramMethod === 'qr'} class:active={telegramMethod === 'qr'} disabled={authStarted} onclick={() => (telegramMethod = 'qr')}>QR code</button>
-                <button type="button" role="radio" aria-checked={telegramMethod === 'phone'} class:active={telegramMethod === 'phone'} disabled={authStarted} onclick={() => (telegramMethod = 'phone')}>Phone number</button>
-              </div>
-            {/if}
-            {#if selectedConnector.id !== 'telegram' || telegramMethod === 'phone'}
-              <label for="phone">Phone number</label>
-              <input
-                id="phone"
-                type="tel"
-                bind:value={phoneNumber}
-                placeholder="+15551234567"
-                disabled={authStarted && authMethod === 'code'}
-              />
-            {/if}
-          {:else if selectedConnector.auth_type === 'password'}
-            <label for="username">Email or username</label>
-            <input id="username" bind:value={username} autocomplete="username" disabled={authStarted && !!authMethod} />
-            <label for="password">Password</label>
-            <input id="password" type="password" bind:value={password} autocomplete="current-password" />
-          {:else if selectedConnector.auth_type === 'email'}
-            <label for="mail-provider">Email service</label>
-            <select id="mail-provider" bind:value={mailProvider} disabled={authStarted}>
-              <option value="gmail">Gmail or Google Workspace</option>
-              <option value="graph">Outlook.com or Microsoft 365 (Exchange Online)</option>
-              <option value="imap">Other provider (IMAP and SMTP)</option>
-            </select>
-            {#if !relogin}
-              <label for="mail-months">Sync the last (months)</label>
-              <input id="mail-months" type="number" min="1" max="1200" step="1" placeholder="12" bind:value={mailSyncMonths} disabled={authStarted || allHistory} />
-              <label class="check-row"><input type="checkbox" bind:checked={allHistory} disabled={authStarted} /> All history</label>
-              <p class="hint">The past year by default. Older mail can be added later in Settings.</p>
-            {/if}
-            {#if mailProvider === 'graph'}
-              <label for="mail-shared">Shared mailbox (optional)</label>
-              <input id="mail-shared" type="email" bind:value={sharedMailbox} placeholder="team@example.com" disabled={authStarted} />
-              <p class="hint">{relogin ? 'Leave empty to open your own mailbox.' : 'Opens this mailbox instead of your own, using your sign-in.'}</p>
-            {/if}
-            {#if mailProvider !== 'imap'}
-              <p class="hint">Continue in your browser to allow Shuttle to read, organize and send mail, and use your account name and photo.</p>
-              <details>
-                <summary>Use your own OAuth application</summary>
-                <label for="mail-client">Desktop application client ID</label>
-                <input id="mail-client" bind:value={clientId} />
-                {#if mailProvider === 'gmail'}
-                  <label for="mail-secret">Google client secret</label>
-                  <input id="mail-secret" type="password" bind:value={clientSecret} />
-                {/if}
-              </details>
-            {:else}
-            <label for="email-address">Email address</label>
-            <input id="email-address" type="email" bind:value={emailAddress} placeholder="you@example.com" />
-            <label for="mail-user">Login name (defaults to email address)</label>
-            <input id="mail-user" bind:value={username} />
-            <label for="email-password">Password or app password</label>
-            <input id="email-password" type="password" bind:value={password} />
-            <label for="imap-host">IMAP host (optional)</label>
-            <input id="imap-host" bind:value={imapHost} placeholder="imap.example.com" />
-            <label for="smtp-host">SMTP host (optional)</label>
-            <input id="smtp-host" bind:value={smtpHost} placeholder="smtp.example.com" />
-            <label for="imap-port">IMAP TLS port (optional)</label>
-            <input id="imap-port" type="text" inputmode="numeric" pattern="[0-9]*" bind:value={imapPort} placeholder="993" />
-            <label for="smtp-port">SMTP port (optional)</label>
-            <input id="smtp-port" type="text" inputmode="numeric" pattern="[0-9]*" bind:value={smtpPort} placeholder="587" />
-            {/if}
-          {/if}
-
-          {#if !authStarted}
-            <button
-              class="primary connect-action"
-              onclick={beginAuth}
-              disabled={!accountName.trim() || downloading || (selectedConnector.id === 'signal' && !signalAcknowledged)}
-            >
-              {downloading ? 'Downloading…' : selectedConnector.id === 'email' && mailProvider !== 'imap' ? 'Sign in with ' + (mailProvider === 'gmail' ? 'Google' : 'Microsoft') : 'Connect'}
-            </button>
           {:else}
-            <div class="auth-section">
-              {#if isQr}
-                <div class="qr-panel">
-                  <div class="qr-frame" class:ready={!!displayQr}>
-                    {#if !displayQr}
-                      <div class="qr-loading">
-                        <div class="spinner"></div>
-                        <span>Generating QR code…</span>
+            {#if risk && !relogin && !followUp}
+              <p class="warning">
+                {risk}
+                <a href="https://smsheese.github.io/shuttle/terms.html#connectors" target="_blank" rel="noreferrer">Terms</a>
+              </p>
+            {/if}
+            {#if selected.id === 'telegram' && !followUp}
+              <div class="segments" role="group" aria-label="Telegram login method">
+                <button type="button" aria-pressed={fields.telegramMethod === 'qr'} onclick={() => setTelegramMethod('qr')}>QR code</button>
+                <button type="button" aria-pressed={fields.telegramMethod === 'phone'} onclick={() => setTelegramMethod('phone')}>Phone number</button>
+              </div>
+            {/if}
+
+            {#if followUp}
+              <form class="fields" onsubmit={(e) => { e.preventDefault(); submitFollowUp(); }}>
+                {#if authMessage}<p class="note">{authMessage}</p>{/if}
+                <div class="field">
+                  {#if followUp === 'password'}
+                    <label for="tfa">Two-step password</label>
+                    <!-- svelte-ignore a11y_autofocus -->
+                    <input id="tfa" type="password" autocomplete="current-password" autofocus bind:value={fields.password} />
+                  {:else}
+                    <label for="verify-code">{followUp === 'captcha' ? 'Captcha token' : 'Verification code'}</label>
+                    <!-- svelte-ignore a11y_autofocus -->
+                    <input id="verify-code" autocomplete="one-time-code" autofocus bind:value={fields.code} placeholder={followUp === 'captcha' ? 'signalcaptcha://…' : '12345'} />
+                  {/if}
+                </div>
+                {#if error}{@render problem(error)}{/if}
+                <button class="primary" disabled={followUp === 'password' ? !fields.password : !fields.code.trim()}>Continue</button>
+              </form>
+            {:else if usesQr}
+              <div class="pairing">
+                <div class="code" class:ready={!!displayQr && !error}>
+                  {#if error}
+                    {@render problem(error)}
+                    <button type="button" class="primary" onclick={() => void beginAuth()}>
+                      <UiIcon name="retry" size={15} /> Try again
+                    </button>
+                  {:else if displayQr}
+                    <img src={displayQr} alt="{selected.name} login QR code" />
+                  {:else if downloading}
+                    {@render progress()}
+                  {:else if downloadBytes > 0 && !authStarted}
+                    <p class="note">{selected.name} needs a one-time download of {formatBytes(downloadBytes)}.</p>
+                    <button type="button" class="primary" onclick={() => void beginAuth()}>Download</button>
+                  {:else}
+                    <div class="spinner"></div>
+                    <p class="note" role="status">Getting the QR code…</p>
+                  {/if}
+                </div>
+                <ol class="steps">
+                  {#each NETWORKS[selected.id]?.qr ?? [] as step, i (step.title)}
+                    <li>
+                      <span class="step-num" aria-hidden="true">{i + 1}</span>
+                      <div><strong>{step.title}</strong><p>{step.detail}</p></div>
+                    </li>
+                  {/each}
+                </ol>
+              </div>
+              {#if authMessage && !error && !displayQr}<p class="note">{authMessage}</p>{/if}
+              {@render identity()}
+            {:else}
+              <form class="fields" novalidate onsubmit={(e) => { e.preventDefault(); void beginAuth(); }}>
+                <fieldset disabled={formLocked}>
+                  {#if NETWORKS[selected.id]?.hint}<p class="note">{NETWORKS[selected.id].hint}</p>{/if}
+
+                  {#if selected.auth_type === 'phone'}
+                    <div class="field">
+                      <label for="phone">Phone number</label>
+                      <input id="phone" type="tel" autocomplete="tel" bind:value={fields.phone} placeholder="+44 7700 900123" />
+                    </div>
+                  {:else if selected.auth_type === 'password'}
+                    <div class="field">
+                      <label for="username">{selected.id === 'messenger' ? 'Facebook email or phone' : 'Username or email'}</label>
+                      <input id="username" autocomplete="username" bind:value={fields.username} />
+                    </div>
+                    <div class="field">
+                      <label for="password">Password</label>
+                      <input id="password" type="password" autocomplete="current-password" bind:value={fields.password} />
+                    </div>
+                  {:else if selected.auth_type === 'email'}
+                    <div class="providers" role="group" aria-label="Email service">
+                      {#each MAIL_PROVIDERS as p (p.id)}
+                        <button type="button" aria-pressed={fields.mailProvider === p.id} onclick={() => { fields.mailProvider = p.id; formError = null; }}>
+                          <MailProviderIcon provider={p.id} size={22} />
+                          <span class="provider-name">{p.label}</span>
+                          <span class="provider-detail">{p.detail}</span>
+                        </button>
+                      {/each}
+                    </div>
+                    {#if fields.mailProvider === 'imap'}
+                      <div class="field">
+                        <label for="email-address">Email address</label>
+                        <input id="email-address" type="email" autocomplete="email" bind:value={fields.emailAddress} placeholder="you@example.com" />
+                      </div>
+                      <div class="field">
+                        <label for="email-password">Password or app password</label>
+                        <input id="email-password" type="password" autocomplete="current-password" bind:value={fields.password} />
                       </div>
                     {:else}
-                      <img src={displayQr} alt="Pairing QR code" class="qr" />
+                      <p class="note">Your browser opens so you can allow Shuttle to read, organise and send mail, and use your account name and photo.</p>
                     {/if}
-                  </div>
-                  <p class="qr-hint">
-                    {#if displayQr}
-                      Keep this window open and scan with your phone
-                    {:else}
-                      Keep this window open while pairing
+                  {/if}
+
+                  {#if selected.id === 'signal'}
+                    <p class="warning">Connecting registers this number on this computer, which signs it out of Signal on your phone.</p>
+                    <label class="tick">
+                      <input type="checkbox" bind:checked={fields.signalAcknowledged} />
+                      <span>
+                        Download signal-cli to this device. It is separate software (about 350 MB) under the GPL-3.0.
+                        <a href="https://github.com/AsamK/signal-cli" target="_blank" rel="noreferrer">Source code</a>
+                      </span>
+                    </label>
+                  {/if}
+
+                  {@render identity()}
+
+                  {#if selected.auth_type === 'email'}
+                    {#if !relogin}
+                      <div class="field">
+                        <label for="mail-months">Mail to sync</label>
+                        <select id="mail-months" bind:value={fields.mailSyncMonths}>
+                          {#each MAIL_SYNC_CHOICES as choice (choice.months)}<option value={choice.months}>{choice.label}</option>{/each}
+                        </select>
+                      </div>
                     {/if}
-                  </p>
-                </div>
-              {:else if authMethod === 'code' || authMethod === 'captcha'}
-                <div class="phone-form">
-                  <label for="verify-code">{authMethod === 'captcha' ? 'Captcha token' : 'Verification code'}</label>
-                  <input id="verify-code" bind:value={verificationCode} placeholder={authMethod === 'captcha' ? 'signalcaptchas.org token' : '12345'} />
-                  <button class="primary full" onclick={submitFollowUp} disabled={connecting || !verificationCode.trim()}>
-                    Continue
-                  </button>
-                </div>
-              {:else if authMethod === 'password' && selectedConnector.auth_type === 'phone'}
-                <div class="phone-form">
-                  <label for="tfa">Two-step password</label>
-                  <input id="tfa" type="password" bind:value={password} />
-                  <button class="primary full" onclick={submitFollowUp} disabled={connecting || !password}>
-                    Unlock
-                  </button>
-                </div>
-              {:else if connecting}
-                <p class="qr-hint">Connecting…</p>
-              {/if}
+                    <details>
+                      <summary>Advanced</summary>
+                      <div class="advanced">
+                        {#if fields.mailProvider === 'imap'}
+                          <p class="note">Leave these empty to let Shuttle find the servers.</p>
+                          <div class="field">
+                            <label for="mail-user">Login name, if it is not the address</label>
+                            <input id="mail-user" autocomplete="username" bind:value={fields.username} />
+                          </div>
+                          <div class="server">
+                            <div class="field">
+                              <label for="imap-host">IMAP server</label>
+                              <input id="imap-host" bind:value={fields.imapHost} placeholder="imap.example.com" />
+                            </div>
+                            <div class="field">
+                              <label for="imap-port">Port</label>
+                              <input id="imap-port" inputmode="numeric" bind:value={fields.imapPort} placeholder="993" />
+                            </div>
+                            <div class="field">
+                              <label for="smtp-host">SMTP server</label>
+                              <input id="smtp-host" bind:value={fields.smtpHost} placeholder="smtp.example.com" />
+                            </div>
+                            <div class="field">
+                              <label for="smtp-port">Port</label>
+                              <input id="smtp-port" inputmode="numeric" bind:value={fields.smtpPort} placeholder="587" />
+                            </div>
+                          </div>
+                        {:else}
+                          {#if fields.mailProvider === 'graph'}
+                            <div class="field">
+                              <label for="mail-shared">Shared mailbox</label>
+                              <input id="mail-shared" type="email" bind:value={fields.sharedMailbox} placeholder="team@example.com" />
+                              <p class="note">{relogin ? 'Leave empty to open your own mailbox.' : 'Opens this mailbox instead of your own, using your sign-in.'}</p>
+                            </div>
+                          {/if}
+                          <div class="field">
+                            <label for="mail-client">Your own OAuth client ID</label>
+                            <input id="mail-client" bind:value={fields.clientId} />
+                          </div>
+                          {#if fields.mailProvider === 'gmail'}
+                            <div class="field">
+                              <label for="mail-secret">Google client secret</label>
+                              <input id="mail-secret" type="password" autocomplete="off" bind:value={fields.clientSecret} />
+                            </div>
+                          {/if}
+                        {/if}
+                      </div>
+                    </details>
+                  {/if}
+                </fieldset>
 
-              {#if errorMessage}
-                <p class="auth-error">{errorMessage}</p>
-              {/if}
-
-              <ol class="steps">
-                {#each authSteps as s, i}
-                  <li class="step" class:done={connecting && i === 0}>
-                    <span class="step-num">{i + 1}</span>
-                    <div>
-                      <strong>{s.title}</strong>
-                      <p>{s.detail}</p>
-                    </div>
-                  </li>
-                {/each}
-              </ol>
-            </div>
+                {#if downloading}
+                  {@render progress()}
+                {:else if downloadBytes > 0 && selected.id !== 'signal'}
+                  <p class="note">The first {selected.name} account downloads {formatBytes(downloadBytes)} of support files.</p>
+                {/if}
+                {#if error}
+                  {@render problem(error)}
+                {:else if formLocked && authMessage}
+                  <p class="note" role="status">{authMessage}</p>
+                {/if}
+                <div class="actions">
+                  {#if formLocked}
+                    <button type="button" class="secondary" onclick={abandon}>Cancel</button>
+                  {/if}
+                  <button class="primary" disabled={formLocked || downloading || checking}>{submitLabel}</button>
+                </div>
+              </form>
+            {/if}
           {/if}
         </div>
-      {/if}
+      </div>
     </div>
   </div>
 {/if}
@@ -779,489 +712,486 @@
   .overlay {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.88);
-    backdrop-filter: blur(4px);
+    z-index: 100;
     display: flex;
     align-items: center;
     justify-content: center;
-    z-index: 100;
     padding: 16px;
+    background: rgba(0, 0, 0, 0.6);
   }
-
   .overlay.standalone {
     background: var(--bg-main);
-    backdrop-filter: none;
   }
-
-  .modal {
-    background: var(--bg-panel);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    width: 100%;
-    max-width: 400px;
-    max-height: 90vh;
-    overflow: hidden;
+  .dialog {
     display: flex;
     flex-direction: column;
-    box-shadow: 0 16px 48px rgba(0, 0, 0, 0.4);
+    width: 100%;
+    max-width: 780px;
+    height: min(560px, 100%);
+    overflow: hidden;
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    box-shadow: 0 16px 48px rgba(0, 0, 0, 0.35);
+    outline: none;
   }
-
-  .modal-wide {
-    max-width: 520px;
+  .dialog.single {
+    max-width: 540px;
+    height: auto;
+    max-height: 100%;
   }
-
-  .security-banner {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 12px 20px;
-    font-size: 12px;
-    color: var(--text-muted);
-    background: var(--bg-input);
-    border-bottom: 1px solid var(--border);
-    line-height: 1.4;
-  }
-
-  .security-banner svg {
-    flex-shrink: 0;
-    opacity: 0.7;
-    color: var(--text-muted);
-  }
-
   header {
     display: flex;
+    align-items: center;
     justify-content: space-between;
-    align-items: center;
-    padding: 18px 20px 0;
+    gap: 12px;
+    padding: 14px 14px 14px 20px;
+    border-bottom: 1px solid var(--border-subtle);
   }
-
-  .setup-header {
-    align-items: flex-start;
-    padding-bottom: 0;
-  }
-
-  .header-left {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-  }
-
-  .header-title {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
-  }
-
   h2 {
+    min-width: 0;
+    overflow: hidden;
     font-size: 17px;
     font-weight: 600;
     letter-spacing: -0.01em;
-    line-height: 1.2;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
-
-  .back,
   .close {
+    display: flex;
+    flex-shrink: 0;
+    padding: 7px;
     border: none;
+    border-radius: var(--radius-sm);
     background: transparent;
     color: var(--text-muted);
     cursor: pointer;
-    padding: 6px;
-    border-radius: 6px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    transition: background 0.15s, color 0.15s;
   }
-
-  .back:hover,
   .close:hover {
     background: var(--bg-hover);
     color: var(--text);
   }
-
-  .connector-list {
-    padding: 8px 0 12px;
+  .columns {
+    display: flex;
+    flex: 1;
+    min-height: 0;
   }
 
-  .connector-row {
+  .networks {
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+    gap: 2px;
+    width: 250px;
+    padding: 10px;
+    overflow-y: auto;
+    border-right: 1px solid var(--border-subtle);
+  }
+  .network {
     display: flex;
     align-items: center;
     gap: 12px;
-    padding: 12px 20px;
-    border-bottom: 1px solid var(--border);
+    padding: 9px 10px;
+    border: none;
+    border-radius: var(--radius-md);
+    background: transparent;
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.12s;
   }
-
-  .connector-row.last {
-    border-bottom: none;
+  .network:hover {
+    background: var(--bg-hover);
   }
-
-  .row-icon {
-    width: 36px;
-    height: 36px;
-    border-radius: 8px;
+  .network.active {
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+  }
+  .network-text {
     display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    color: white;
-  }
-
-  .row-icon.small {
-    width: 28px;
-    height: 28px;
-    border-radius: 6px;
-  }
-
-  .row-icon :global(svg) {
-    width: 20px;
-    height: 20px;
-  }
-
-  .row-icon.small :global(svg) {
-    width: 16px;
-    height: 16px;
-  }
-
-  .fallback-letter {
-    font-size: 15px;
-    font-weight: 700;
-  }
-
-  .row-name {
-    flex: 1;
-    font-size: 15px;
-    font-weight: 500;
+    flex-direction: column;
+    gap: 1px;
     min-width: 0;
   }
-
-  .add-btn {
-    flex-shrink: 0;
-    padding: 6px 14px;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    background: transparent;
-    color: var(--text);
-    font-size: 13px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: background 0.15s, border-color 0.15s;
-  }
-
-  .add-btn:hover {
-    background: var(--bg-hover);
-    border-color: var(--text-muted);
-  }
-
-  .setup-body {
-    padding: 16px 20px 24px;
-    overflow-y: auto;
-  }
-
-  label.check-row {
-    align-items: center;
-    display: flex;
-    gap: 8px;
-    margin-top: 8px;
-  }
-
-  .check-row input {
-    width: auto;
-    flex: none;
-    margin: 0;
-  }
-
-  label {
-    display: block;
-    font-size: 13px;
-    font-weight: 500;
-    color: var(--text-muted);
-    margin-bottom: 6px;
-  }
-
-  input {
-    width: 100%;
-    padding: 10px 12px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--bg-input);
-    color: var(--text);
-    font-size: 15px;
-    outline: none;
-    transition: border-color 0.15s;
-  }
-
-  input:focus {
-    border-color: var(--accent);
-  }
-
-  input:disabled {
-    opacity: 0.6;
-  }
-
-  .account-accent { width: 54px; height: 36px; padding: 3px; margin-bottom: 8px; cursor: pointer; }
-
-  .hint {
-    font-size: 12px;
-    color: var(--text-muted);
-    margin-top: 6px;
-    margin-bottom: 16px;
-  }
-
-  .download-estimate {
-    font-size: 12px;
-    color: var(--text-muted);
-    margin: -8px 0 12px;
-  }
-
-  .gpl-notice {
-    margin-bottom: 14px;
-    padding: 12px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--bg-input);
-    font-size: 12px;
-    line-height: 1.45;
-    color: var(--text-muted);
-  }
-
-  .gpl-notice a {
-    color: var(--accent);
-  }
-
-  .gpl-check {
-    display: flex;
-    gap: 8px;
-    align-items: flex-start;
-    margin-top: 10px;
-    color: var(--text);
-  }
-
-  .download-panel {
-    margin-bottom: 14px;
-  }
-
-  .download-bar {
-    height: 8px;
-    border-radius: 999px;
-    background: var(--bg-input);
-    overflow: hidden;
-    border: 1px solid var(--border);
-  }
-
-  .download-fill {
-    height: 100%;
-    background: var(--accent);
-    transition: width 0.2s ease;
-  }
-
-  .download-status {
-    margin-top: 8px;
-    font-size: 12px;
-    color: var(--text-muted);
-  }
-
-  .connect-action {
-    width: 100%;
-    margin-top: 4px;
-  }
-
-  .primary {
-    padding: 10px 16px;
-    border-radius: 8px;
+  .network-name {
     font-size: 14px;
     font-weight: 600;
-    cursor: pointer;
-    border: none;
-    background: var(--accent);
-    color: white;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    transition: opacity 0.15s;
+  }
+  .network-summary {
+    overflow: hidden;
+    font-size: 12px;
+    color: var(--text-secondary);
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
-  .primary:hover:not(:disabled) {
-    filter: brightness(1.06);
-  }
-
-  .primary:disabled {
-    opacity: 0.45;
-    cursor: default;
-  }
-
-  .auth-section {
-    margin-top: 20px;
-    padding-top: 20px;
-    border-top: 1px solid var(--border);
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 20px;
-    align-items: start;
-  }
-
-  .method-switch {
+  .pane {
     display: flex;
-    gap: 4px;
-    padding: 3px;
-    border-radius: 10px;
-    background: rgba(128, 128, 128, 0.18);
-  }
-
-  .method-switch button {
     flex: 1;
-    border: 0;
-    border-radius: 8px;
+    flex-direction: column;
+    gap: 18px;
+    min-width: 0;
+    padding: 20px 24px 24px;
+    overflow-y: auto;
+  }
+  .blank {
+    margin: auto;
+    max-width: 300px;
+    text-align: center;
+  }
+  .blank-title {
+    margin-bottom: 6px;
+    font-size: 15px;
+    font-weight: 600;
+  }
+  .note {
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+  }
+
+  .segments {
+    display: flex;
+    gap: 3px;
+    padding: 3px;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+  }
+  .segments button {
+    flex: 1;
     padding: 7px 10px;
-    font: inherit;
-    color: inherit;
+    border: none;
+    border-radius: calc(var(--radius-md) - 3px);
     background: transparent;
+    color: var(--text-secondary);
+    font-size: 13px;
     cursor: pointer;
   }
-
-  .method-switch button.active {
-    background: rgba(255, 255, 255, 0.85);
-    color: #222;
+  .segments button[aria-pressed='true'] {
+    background: var(--bg-panel);
+    color: var(--text);
     font-weight: 600;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15);
+    box-shadow: var(--shadow-sm);
   }
 
-  .method-switch button:disabled {
-    cursor: default;
-    opacity: 0.7;
-  }
-
-  .qr-panel {
-    display: flex;
-    flex-direction: column;
+  .pairing {
+    display: grid;
+    grid-template-columns: 212px minmax(0, 1fr);
+    gap: 24px;
     align-items: center;
   }
-
-  .qr-frame {
-    position: relative;
-    background: white;
-    border-radius: 8px;
-    padding: 16px;
-    border: 1px solid rgba(0, 0, 0, 0.08);
-  }
-
-  .qr {
-    display: block;
-    width: 160px;
-    height: 160px;
-    border-radius: 2px;
-  }
-
-  .qr-loading {
-    width: 160px;
-    height: 160px;
+  .code {
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 10px;
-    color: #666;
-    font-size: 12px;
-  }
-
-  .qr-hint {
-    font-size: 11px;
-    color: var(--text-muted);
-    margin-top: 8px;
+    gap: 12px;
+    width: 212px;
+    height: 212px;
+    padding: 14px;
+    overflow: auto;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
     text-align: center;
   }
-
-  .auth-error {
-    font-size: 12px;
-    color: #ff7675;
-    margin-top: 10px;
-    text-align: center;
+  .code.ready {
+    padding: 10px;
+    background: #fff;
+    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.1);
   }
-
-  .phone-form {
+  .code img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+  }
+  .steps {
     display: flex;
     flex-direction: column;
+    gap: 16px;
+    list-style: none;
+  }
+  .steps li {
+    display: flex;
     gap: 10px;
   }
-
-  .full {
-    width: 100%;
-    margin-top: 4px;
+  .step-num {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: var(--bg-active);
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .steps strong {
+    display: block;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 22px;
+  }
+  .steps p {
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--text-secondary);
   }
 
-  .steps {
-    list-style: none;
+  .fields,
+  fieldset {
     display: flex;
     flex-direction: column;
     gap: 14px;
-    padding: 0;
+    min-width: 0;
+    border: none;
   }
-
-  .step {
+  .field {
     display: flex;
-    gap: 10px;
-    align-items: flex-start;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
   }
-
-  .step-num {
-    width: 24px;
-    height: 24px;
-    border-radius: 50%;
-    background: var(--bg-input);
-    border: 1px solid var(--border);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 11px;
-    font-weight: 600;
+  label,
+  summary {
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .field input:not([type='color']) {
+    width: 100%;
+    padding: 9px 11px;
+    font-size: 14px;
+  }
+  .field input::placeholder {
     color: var(--text-muted);
+  }
+  select {
+    width: 100%;
+  }
+  .identity {
+    display: flex;
+    gap: 8px;
+  }
+  .identity input[type='color'] {
     flex-shrink: 0;
+    width: 44px;
+    height: auto;
+    padding: 4px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    cursor: pointer;
+  }
+  fieldset:disabled {
+    opacity: 0.6;
   }
 
-  .step.done .step-num {
-    background: var(--accent);
+  .providers {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .providers button {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    padding: 14px 6px 11px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: transparent;
+    color: var(--text);
+    cursor: pointer;
+    transition: border-color 0.12s, background 0.12s;
+  }
+  .providers button:hover {
+    background: var(--bg-hover);
+  }
+  .providers button[aria-pressed='true'] {
     border-color: var(--accent);
-    color: white;
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
   }
-
-  .step strong {
-    display: block;
+  .provider-name {
+    margin-top: 5px;
     font-size: 13px;
     font-weight: 600;
-    margin-bottom: 2px;
+  }
+  .provider-detail {
+    font-size: 11.5px;
+    color: var(--text-secondary);
   }
 
-  .step p {
-    font-size: 12px;
-    color: var(--text-muted);
-    line-height: 1.45;
+  .warning {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--warning) 14%, transparent);
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+  .tick {
+    display: flex;
+    gap: 10px;
+    font-size: 12.5px;
+    font-weight: 400;
+    line-height: 1.5;
+    cursor: pointer;
+  }
+  .tick input {
+    margin-top: 1px;
+  }
+  .warning a,
+  .tick a {
+    color: inherit;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  summary {
+    width: fit-content;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+  summary:hover {
+    color: var(--text);
+  }
+  .advanced {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding-top: 12px;
+  }
+  .server {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 84px;
+    gap: 14px 8px;
   }
 
+  .actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+  .primary,
+  .secondary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    min-height: 38px;
+    padding: 8px 18px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .primary {
+    background: var(--accent);
+    color: var(--text-on-accent);
+  }
+  .primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+  }
+  .primary:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+  .secondary {
+    border-color: var(--border);
+    background: transparent;
+    color: var(--text);
+  }
+  .secondary:hover {
+    background: var(--bg-hover);
+  }
+  button:focus-visible,
+  summary:focus-visible,
+  input[type='color']:focus-visible,
+  a:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .problem {
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: color-mix(in srgb, var(--destructive) 72%, var(--text));
+    overflow-wrap: anywhere;
+  }
+  .download {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: 100%;
+  }
+  .download-bar {
+    height: 6px;
+    overflow: hidden;
+    border-radius: var(--radius-full);
+    background: var(--bg-active);
+  }
+  .download-fill {
+    height: 100%;
+    background: var(--accent);
+    transform-origin: left;
+    transition: transform 0.2s ease-out;
+  }
   .spinner {
-    width: 24px;
-    height: 24px;
-    border: 2px solid rgba(108, 92, 231, 0.2);
+    width: 22px;
+    height: 22px;
+    border: 2px solid var(--border);
     border-top-color: var(--accent);
     border-radius: 50%;
     animation: spin 0.7s linear infinite;
   }
-
   @keyframes spin {
     to {
       transform: rotate(360deg);
     }
   }
-
-  @media (max-width: 560px) {
-    .auth-section {
-      grid-template-columns: 1fr;
+  @media (prefers-reduced-motion: reduce) {
+    .spinner {
+      animation-duration: 2s;
     }
+  }
 
-    .modal-wide {
-      max-width: 400px;
+  /* Phone width: the networks become a strip of logos above the login, still one page. */
+  @media (max-width: 639px) {
+    .overlay {
+      padding: 0;
+    }
+    .dialog,
+    .dialog.single {
+      height: 100%;
+      border: none;
+      border-radius: 0;
+    }
+    .columns {
+      flex-direction: column;
+    }
+    .networks {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
+      width: 100%;
+      border-right: none;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .network {
+      flex-direction: column;
+      gap: 6px;
+      text-align: center;
+    }
+    .network-name {
+      font-size: 12.5px;
+    }
+    .network-summary {
+      display: none;
+    }
+    .pane {
+      padding: 18px 16px 24px;
+    }
+    .pairing {
+      grid-template-columns: minmax(0, 1fr);
+      justify-items: center;
     }
   }
 </style>

@@ -1,6 +1,6 @@
 # Privacy policy
 
-Last updated: 2026-12-23. See also the [website privacy policy](https://smsheese.github.io/shuttle/privacy.html).
+Last updated: 2026-12-29. See also the [website privacy policy](https://smsheese.github.io/shuttle/privacy.html).
 
 Shuttle is a local-first desktop app. Your messages, contacts and sessions stay on your computer. The project has no server that receives your chats and no account system. This page lists every case where data leaves your machine, who receives it and how to turn it off.
 
@@ -17,7 +17,7 @@ We never receive or read any of this.
 
 ## Messaging networks
 
-Shuttle connects to WhatsApp, Telegram, Signal, Messenger, Instagram and email directly from your computer, through local helper programs. Those networks receive and process your messages under their own terms and privacy policies. Shuttle is not affiliated with them. WhatsApp access uses an unofficial client, and WhatsApp may restrict numbers that use one.
+Shuttle connects to WhatsApp, Telegram, Signal, Messenger, Instagram and email directly from your computer, through local helper programs. Those networks receive and process your messages under their own terms and privacy policies. Shuttle is not affiliated with them. WhatsApp, Signal, Messenger and Instagram access uses unofficial third-party clients, and those networks may restrict, suspend or ban accounts that use one. See [Third-party connectors and your accounts](README.md#third-party-connectors-and-your-accounts).
 
 ## Anonymous diagnostics (off by default)
 

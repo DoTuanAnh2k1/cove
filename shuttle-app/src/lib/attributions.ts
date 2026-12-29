@@ -55,6 +55,19 @@ export const ATTRIBUTION_SECTIONS: AttributionSection[] = [
         url: 'https://github.com/Giphy/giphy-js',
       },
       {
+        name: 'Simple Icons',
+        role: 'Network logos',
+        license: 'CC0-1.0',
+        url: 'https://github.com/simple-icons/simple-icons',
+        notes: 'The logos remain trademarks of their owners',
+      },
+      {
+        name: 'Lucide',
+        role: 'Settings and account setup icons',
+        license: 'ISC',
+        url: 'https://github.com/lucide-icons/lucide',
+      },
+      {
         name: 'SunCalc',
         role: 'Sunrise and sunset times for the automatic theme',
         license: 'BSD-2-Clause',
@@ -141,4 +154,4 @@ export const ATTRIBUTION_SECTIONS: AttributionSection[] = [
 ];
 
 export const TRADEMARK_NOTICE =
-  'WhatsApp, Telegram, Signal, Messenger, Instagram, Facebook, and other network names/logos are trademarks of their respective owners. Shuttle is an independent project and is not affiliated with or endorsed by those companies.';
+  'WhatsApp, Telegram, Signal, Messenger, Instagram, Facebook, Google, Microsoft, and other network names/logos are trademarks of their respective owners. Shuttle is an independent project and is not affiliated with or endorsed by those companies. It connects through third-party connectors, most of them unofficial. A network may limit, suspend or ban accounts that use them, and you connect accounts at your own risk.';
