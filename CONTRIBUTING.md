@@ -17,7 +17,7 @@ git clone https://github.com/DoTuanAnh2k1/fedchat.git && cd fedchat
 cd shuttle-app && npm ci && npm run dev      # the interface with made-up chats, no accounts needed
 ```
 
-`./scripts/build-linux.sh` builds the whole app into `dist/fedchat`.
+`./scripts/build-linux.sh` builds the whole app into `dist/fedchat`. On macOS and Windows (Git Bash, with MSYS2), `./scripts/build-installer.sh` builds the installer.
 
 ## Where things are
 
@@ -58,4 +58,4 @@ Sign off each commit with `git commit -s`. This adds a `Signed-off-by` line, whi
 
 ## Releases (maintainers)
 
-Set the new version in `shuttle-app/package.json`, `tauri.conf.json` and `Cargo.toml`, update `CHANGELOG.md`, and push a matching tag such as `v0.13.0`. CI builds it and prepares a draft release to check and publish.
+Set the new version in `shuttle-app/package.json`, `tauri.conf.json` and `Cargo.toml`, update `CHANGELOG.md`, push, and run the **Release** workflow from the Actions tab. It builds Fedchat for every system and prepares a draft release. Publishing the draft creates the tag.

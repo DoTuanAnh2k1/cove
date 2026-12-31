@@ -20,10 +20,7 @@ cargo build --release --locked --features tauri/custom-protocol
 target="${CARGO_TARGET_DIR:-$PWD/target}"
 
 echo "3/3 Messenger, Instagram and Zalo"
-# These share the encrypted SQLite the app was just built with.
-lib="$(mktemp -d)"; trap 'rm -rf "$lib"' EXIT
-"$root/scripts/cipher-lib.sh" "$lib"
-export CGO_ENABLED=1 CGO_CFLAGS="-O2 -I$lib" CGO_LDFLAGS="-L$lib -lcrypto -lm -ldl -lpthread"
+source "$root/scripts/cgo-env.sh"
 mkdir -p "$out"
 for name in messenger instagram zalo; do
   (cd "$root/connectors/$name" && go build -trimpath -tags libsqlite3 -ldflags=-s -o "$out/hop-thu-$name" .)

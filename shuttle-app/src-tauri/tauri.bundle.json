@@ -1,0 +1,8 @@
+{
+  "identifier": "io.github.dotuananh2k1.fedchat",
+  "mainBinaryName": "fedchat",
+  "bundle": {
+    "externalBin": ["binaries/hop-thu-messenger", "binaries/hop-thu-instagram", "binaries/hop-thu-zalo"],
+    "macOS": { "signingIdentity": "-" }
+  }
+}

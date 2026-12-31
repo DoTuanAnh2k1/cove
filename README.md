@@ -61,11 +61,11 @@ The name is short for **Federation chat**: separate networks, one place to talk.
 
 ## Install
 
-Fedchat is built and used on **Ubuntu with GNOME** (Wayland). Other Linux desktops should run it, but there you have to bind a key to `hop-thu --toggle` yourself. The code it is based on also supports Windows and macOS; Fedchat has not been tested there.
+Fedchat is built and used on **Ubuntu with GNOME** (Wayland). Other Linux desktops should run it, but there you have to bind a key to `hop-thu --toggle` yourself. There are also test builds for **macOS** and **Windows**: they start, but nobody has used them with real accounts yet, and they are not signed, so the system warns before opening them.
 
 **1. Get the app**
 
-Download the `.tar.gz` file and `SHA256SUMS` from the [latest release](https://github.com/DoTuanAnh2k1/fedchat/releases/latest). They are for 64-bit Intel and AMD computers with Ubuntu 24.04 or newer. In the folder you saved them to:
+Download the `.tar.gz` file and `SHA256SUMS` from the [latest release](https://github.com/DoTuanAnh2k1/fedchat/releases/latest). They are for 64-bit Intel and AMD computers with Ubuntu 24.04 or newer. If there is no release yet, build it yourself as shown below. In the folder you saved them to:
 
 ```bash
 sudo apt install libwebkit2gtk-4.1-0 libayatana-appindicator3-1 libxdo3 gnome-keyring python3 ffmpeg

@@ -18,7 +18,7 @@ use reqwest::{redirect::Policy, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const USER_AGENT: &str = concat!("Shuttle/", env!("CARGO_PKG_VERSION"), " (desktop messaging app)");
+const USER_AGENT: &str = concat!("Fedchat/", env!("CARGO_PKG_VERSION"), " (desktop messaging app)");
 /// Pages are read only up to `</head>`, but YouTube's head alone is about 860 KB, so the
 /// ceiling is generous. Nothing past `</head>` is ever read.
 const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;

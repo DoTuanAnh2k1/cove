@@ -1,6 +1,6 @@
 [package]
 name = "shuttle"
-version = "0.13.0"
+version = "0.1.0"
 description = "Local-first unified messaging desktop app"
 authors = ["Sheese Sheikh <https://shee.se>", "DoTuanAnh2k1 and Fedchat contributors"]
 homepage = "https://github.com/DoTuanAnh2k1/fedchat"
@@ -75,6 +75,11 @@ windows-sys = { version = "0.59", features = [
 # microphone prompt, which wry leaves to the host app.
 webview2-com = "0.38"
 windows-core = "0.61"
+
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+# The panel shortcut and starting with the system. Linux does both through GNOME.
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-autostart = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Same crate and version wry links. `v2_8` carries the audio/video flags on the media request.

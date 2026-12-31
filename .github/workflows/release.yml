@@ -1,34 +1,40 @@
 name: Release
 
-# Pushing a tag such as v0.13.0 builds Fedchat and prepares a draft release to check and publish.
+# Run by hand from the Actions tab. It builds Fedchat for every system and puts the files in a draft
+# release that only maintainers see. Nothing is public, and no tag exists, until someone publishes it.
 on:
-  push:
-    tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  linux:
+  build:
+    uses: ./.github/workflows/build.yml
+
+  draft:
+    needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-      - name: The tag matches the app version
-        run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./shuttle-app/package.json').version")"
-      - run: ./scripts/build-linux.sh
-      - run: ./scripts/test-connectors.sh
-      - name: Pack
-        run: |
-          cp -r LICENSE NOTICE ATTRIBUTION.md THIRD-PARTY-NOTICES.md README.md dist/fedchat/
-          awk -v v="[${GITHUB_REF_NAME#v}]" '/^## /{on=index($0,v)>0;next} on' CHANGELOG.md > dist/notes.md
-          test -s dist/notes.md
-          name="fedchat-$GITHUB_REF_NAME-linux-x86_64"
-          tar czf "dist/$name.tar.gz" -C dist --transform "s,^fedchat,$name," fedchat
-          cd dist && sha256sum "$name.tar.gz" > SHA256SUMS
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Fedchat ${GITHUB_REF_NAME#v}" --notes-file dist/notes.md dist/*.tar.gz dist/SHA256SUMS
+        run: |
+          version="$(node -p "require('./shuttle-app/package.json').version")"
+          awk -v v="[$version]" '/^## /{on=index($0,v)>0;next} on' CHANGELOG.md > notes.md
+          test -s notes.md
+          find files -type f -exec mv {} . \;
+          sha256sum fedchat-*.tar.gz Fedchat_*.dmg Fedchat_*-setup.exe > SHA256SUMS
+          cat SHA256SUMS
+          if [ "$(gh release view "v$version" --json isDraft --jq .isDraft 2>/dev/null)" = true ]; then
+            gh release delete "v$version" --yes
+          fi
+          gh release create "v$version" --draft --target "$GITHUB_SHA" --title "Fedchat $version" \
+            --notes-file notes.md fedchat-*.tar.gz Fedchat_*.dmg Fedchat_*-setup.exe SHA256SUMS

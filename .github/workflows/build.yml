@@ -1,0 +1,64 @@
+name: Build
+
+# Fedchat for every system, ready to try. Run it by hand from the Actions tab; release.yml uses it too.
+on:
+  workflow_dispatch:
+  workflow_call:
+  push:
+    branches: [main]
+    paths: ['shuttle-app/**', 'connectors/**', 'scripts/**', '.github/workflows/build.yml', '.github/actions/**']
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux x86_64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - run: ./scripts/build-linux.sh
+      - name: Pack
+        run: |
+          name="fedchat-$(node -p "require('./shuttle-app/package.json').version")-linux-x86_64"
+          cp LICENSE NOTICE ATTRIBUTION.md THIRD-PARTY-NOTICES.md README.md dist/fedchat/
+          tar czf "dist/$name.tar.gz" -C dist --transform "s,^fedchat,$name," fedchat
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-x86_64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  desktop:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS Apple silicon, id: macos-arm64, os: macos-latest }
+          - { name: macOS Intel, id: macos-x86_64, os: macos-15-intel }
+          - { name: Windows x86_64, id: windows-x86_64, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - run: ./scripts/build-installer.sh
+      - name: App tests for this system
+        working-directory: shuttle-app/src-tauri
+        run: |
+          cargo test --release --locked --lib --features tauri/custom-protocol -- hotkey components::
+      - name: Go connector tests
+        run: ./scripts/test-connectors.sh
+      - name: The app starts and stays up
+        run: ./scripts/smoke-test.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.id }}
+          path: |
+            shuttle-app/src-tauri/target/release/bundle/dmg/*.dmg
+            shuttle-app/src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error

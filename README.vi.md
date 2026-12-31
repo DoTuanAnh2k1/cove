@@ -61,11 +61,11 @@ Fedchat là viết tắt của **Federation chat**: nhiều mạng riêng, trò 
 
 ## Cài đặt
 
-Fedchat được làm và dùng hằng ngày trên **Ubuntu với GNOME** (Wayland). Các bản Linux khác chắc cũng chạy được, nhưng bạn phải tự gán phím tắt cho lệnh `hop-thu --toggle`. Mã nguồn gốc có hỗ trợ Windows và macOS, còn Fedchat thì chưa thử trên đó.
+Fedchat được làm và dùng hằng ngày trên **Ubuntu với GNOME** (Wayland). Các bản Linux khác chắc cũng chạy được, nhưng bạn phải tự gán phím tắt cho lệnh `hop-thu --toggle`. Có cả bản thử cho **macOS** và **Windows**: mở lên được, nhưng chưa ai dùng với tài khoản thật, và chưa được ký nên hệ thống sẽ cảnh báo trước khi mở.
 
 **1. Tải app**
 
-Tải file `.tar.gz` và `SHA256SUMS` ở [bản phát hành mới nhất](https://github.com/DoTuanAnh2k1/fedchat/releases/latest). Bản này dành cho máy Intel hoặc AMD 64-bit chạy Ubuntu 24.04 trở lên. Mở terminal ở thư mục vừa tải về:
+Tải file `.tar.gz` và `SHA256SUMS` ở [bản phát hành mới nhất](https://github.com/DoTuanAnh2k1/fedchat/releases/latest). Bản này dành cho máy Intel hoặc AMD 64-bit chạy Ubuntu 24.04 trở lên. Nếu chưa có bản phát hành nào, bạn tự build theo hướng dẫn bên dưới. Mở terminal ở thư mục vừa tải về:
 
 ```bash
 sudo apt install libwebkit2gtk-4.1-0 libayatana-appindicator3-1 libxdo3 gnome-keyring python3 ffmpeg

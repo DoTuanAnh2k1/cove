@@ -205,7 +205,9 @@ Artifacts land under `shuttle-app/src-tauri/target/release/bundle/`.
 
 `.github/workflows/ci.yml` runs on every pull request and every push to `main`, on Linux (amd64): interface, Python and Rust tests, a full build with `scripts/build-linux.sh`, the Go connector tests, and checks for leaked secrets, licenses and known flaws. The build is kept for seven days so it can be tried out.
 
-`.github/workflows/release.yml` runs when a tag such as `v0.13.0` is pushed. It builds Fedchat for Linux and prepares a draft release. Fedchat has no Windows, macOS or arm64 builds.
+`.github/workflows/build.yml` builds Fedchat for Linux (x86_64), macOS (Apple silicon and Intel) and Windows (x86_64) when the code on `main` changes. On macOS and Windows it also starts the app once with an empty data folder. The builds are not signed, and nobody has used them with real accounts on macOS or Windows yet.
+
+`.github/workflows/release.yml` is started by hand. It runs the builds and puts them in a draft release.
 
 ## Prerequisites by OS
 

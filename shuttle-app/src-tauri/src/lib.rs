@@ -1,3 +1,4 @@
+#[cfg_attr(not(target_os = "linux"), path = "autostart_plugin.rs")]
 mod autostart;
 mod calendar;
 mod clipboard;
@@ -10,6 +11,7 @@ mod db;
 mod diagnostics;
 mod email_auth;
 mod env;
+#[cfg_attr(not(target_os = "linux"), path = "hotkey_global.rs")]
 mod hotkey;
 mod link_preview;
 mod main_window;
@@ -172,6 +174,15 @@ pub fn run() {
         }));
     }
 
+    #[cfg(not(target_os = "linux"))]
+    {
+        builder = builder
+            .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+            .plugin(tauri_plugin_autostart::init(
+                tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+                Some(vec!["--hidden"]),
+            ));
+    }
     builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -206,6 +217,11 @@ pub fn run() {
                     hotkey::prepare(&data_dir);
                     autostart::prepare(&data_dir);
                 });
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                hotkey::prepare(app.handle(), state.db.data_dir());
+                autostart::prepare(app.handle(), state.db.data_dir());
             }
             app.manage(state);
             *APP_HANDLE.lock() = Some(app.handle().clone());
