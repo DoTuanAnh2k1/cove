@@ -39,7 +39,7 @@ tar xzf fedchat-*-linux-x86_64.tar.gz -C ~/.local/opt/fedchat --strip-components
 ~/.local/opt/fedchat/hop-thu
 ```
 
-**macOS** (test build): open the `.dmg` and drag Fedchat to Applications. The first time, allow it under **System Settings → Privacy & Security → Open Anyway**.
+**macOS** 13 or newer (test build): open the `.dmg` and drag Fedchat to Applications. The first time, allow it under **System Settings → Privacy & Security → Open Anyway**.
 
 **Windows** (test build): run the `-setup.exe`. If Windows warns you, choose **More info → Run anyway**.
 

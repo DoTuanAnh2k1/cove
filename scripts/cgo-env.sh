@@ -33,7 +33,11 @@ case "$(uname -s)" in
     cp "$(newest '*/libsqlite3-sys[-/]*/out/libsqlcipher.a')" "$lib/libsqlite3.a"
     cp "$(newest '*/openssl-sys[-/]*/out/*/libcrypto.a')" "$lib/"
     system="-lm -lpthread"
-    [ "$(uname -s)" = Darwin ] || system="$system -ldl"
+    if [ "$(uname -s)" = Darwin ]; then
+      export MACOSX_DEPLOYMENT_TARGET=13.0 # as in build-installer.sh
+    else
+      system="$system -ldl"
+    fi
     ;;
 esac
 export CGO_CFLAGS="-O2 -I$lib" CGO_LDFLAGS="-L$lib -lcrypto $system"

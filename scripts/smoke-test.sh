@@ -5,7 +5,16 @@ set -euo pipefail
 [ -n "${CI:-}" ] || { echo "This is for CI: it would open your own Fedchat data." >&2; exit 1; }
 cd "$(dirname "$0")/../shuttle-app/src-tauri"
 case "$(uname -s)" in
-  Darwin) dir="target/release/bundle/macos/Fedchat.app/Contents/MacOS"; exe=""; data="$HOME/Library/Application Support/shuttle" ;;
+  Darwin)
+    # Start it from the .dmg, as it reaches people.
+    hdiutil attach -nobrowse -readonly -mountpoint /tmp/fedchat-dmg target/release/bundle/dmg/*.dmg
+    cp -R /tmp/fedchat-dmg/Fedchat.app /tmp/Fedchat.app; hdiutil detach /tmp/fedchat-dmg
+    codesign --verify --deep --strict /tmp/Fedchat.app
+    dir="/tmp/Fedchat.app/Contents/MacOS"; exe=""; data="$HOME/Library/Application Support/shuttle"
+    for program in "$dir"/*; do
+      echo "$(basename "$program") needs macOS $(vtool -show-build "$program" | awk '$1 == "minos" { print $2 }')"
+    done
+    ;;
   *) dir="target/release"; exe=.exe; data="$(cygpath -u "$APPDATA")/shuttle" ;;
 esac
 ls -l "$dir" | grep -iE 'fedchat|hop-thu'

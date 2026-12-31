@@ -3,6 +3,6 @@
   "mainBinaryName": "fedchat",
   "bundle": {
     "externalBin": ["binaries/hop-thu-messenger", "binaries/hop-thu-instagram", "binaries/hop-thu-zalo"],
-    "macOS": { "signingIdentity": "-" }
+    "macOS": { "signingIdentity": "-", "minimumSystemVersion": "13.0" }
   }
 }

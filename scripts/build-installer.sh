@@ -5,7 +5,8 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 case "$(uname -s)" in
-  Darwin) kind=dmg; exe="" ;;
+  # The oldest macOS that Go supports. Without it the programs only run on the version they were built on.
+  Darwin) kind=dmg; exe=""; export MACOSX_DEPLOYMENT_TARGET=13.0 ;;
   MINGW* | MSYS*) kind=nsis; exe=.exe ;;
   *) echo "On Linux, use scripts/build-linux.sh." >&2; exit 1 ;;
 esac

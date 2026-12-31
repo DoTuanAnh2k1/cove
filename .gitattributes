@@ -1,3 +1,5 @@
+# The same line ends on every system: Windows checkouts would otherwise fail the gofmt check.
+* text=auto eol=lf
 # Shell scripts, patches and checksum lists are read by tools that need LF, also on Windows.
 *.sh text eol=lf
 *.patch text eol=lf
