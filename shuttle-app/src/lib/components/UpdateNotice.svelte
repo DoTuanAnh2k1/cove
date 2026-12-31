@@ -19,7 +19,7 @@
 
 <div class="notice" role="dialog" aria-label="Update available">
   <div class="head">
-    <strong>Shuttle v{update.latest} is available</strong>
+    <strong>Cove v{update.latest} is available</strong>
     <button type="button" class="close" onclick={onclose} aria-label="Dismiss">×</button>
   </div>
   <p class="sub">You have v{update.current}.</p>

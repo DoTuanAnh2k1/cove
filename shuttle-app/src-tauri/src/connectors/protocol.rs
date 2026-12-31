@@ -398,7 +398,7 @@ pub enum ConnectorResponse {
         code: Option<String>,
     },
     /// A connector's refreshed session for the core to seal on disk. The connector never writes
-    /// it: `data_base64` holds its own session state (instagrapi settings, fbchat cookies).
+    /// it: `data_base64` holds its own session state (such as the cookies of a website).
     SessionSave {
         #[serde(default)]
         account_id: Option<String>,

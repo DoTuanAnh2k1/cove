@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Shuttle",
+  "productName": "Cove",
   "version": "0.12.0",
   "identifier": "com.shuttle.app",
   "build": {
@@ -13,15 +13,17 @@
     "windows": [
       {
         "label": "main",
-        "title": "Shuttle",
-        "width": 1280,
+        "title": "Cove",
+        "width": 420,
         "height": 800,
-        "minWidth": 640,
-        "minHeight": 500,
-        "decorations": true,
+        "minWidth": 340,
+        "minHeight": 420,
+        "decorations": false,
         "resizable": true,
-        "visible": true,
-        "dragDropEnabled": true
+        "visible": false,
+        "dragDropEnabled": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true
       }
     ],
     "security": {
@@ -37,10 +39,10 @@
     "targets": "all",
     "publisher": "Sheese Sheikh",
     "homepage": "https://shee.se",
-    "copyright": "Copyright \u00a9 2026 Sheese Sheikh.",
+    "copyright": "Copyright © 2026 Sheese Sheikh.",
     "category": "SocialNetworking",
     "shortDescription": "Local-first unified messaging for your desktop",
-    "longDescription": "Shuttle is a local-first unified messaging desktop app. One inbox for WhatsApp, Telegram, Signal, Messenger, Instagram, and email \u2014 on your machine, not in the cloud.\n\nCreated by Sheese Sheikh (https://shee.se, github.com/smsheese).",
+    "longDescription": "Cove is a local-first unified messaging desktop app. One inbox for WhatsApp, Telegram, Signal, Messenger, Instagram, and email — on your machine, not in the cloud.\n\nCreated by Sheese Sheikh (https://shee.se, github.com/smsheese).",
     "icon": [
       "icons/icon.png",
       "icons/icon.icns",
@@ -58,10 +60,14 @@
     },
     "linux": {
       "deb": {
-        "depends": ["ffmpeg"]
+        "depends": [
+          "ffmpeg"
+        ]
       },
       "rpm": {
-        "depends": ["/usr/bin/ffmpeg"]
+        "depends": [
+          "/usr/bin/ffmpeg"
+        ]
       },
       "appimage": {
         "bundleMediaFramework": false

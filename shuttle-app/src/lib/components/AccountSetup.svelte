@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { hold } from '$lib/hold';
   import { fade } from 'svelte/transition';
   import { onMount, tick, untrack } from 'svelte';
   import {
@@ -7,11 +8,10 @@
     formatBytes,
     getConnectorRequirements,
     getEmailSharedMailbox,
-    onComponentInstallProgress,
-  } from '$lib/api';
+    onComponentInstallProgress, openExternal } from '$lib/api';
   import MailProviderIcon from '$lib/components/MailProviderIcon.svelte';
   import NetworkTile from '$lib/components/NetworkTile.svelte';
-  import UiIcon from '$lib/components/UiIcon.svelte';
+  import UiIcon, { type UiIconName } from '$lib/components/UiIcon.svelte';
   import { CONNECTOR_COLORS, type Account, type ConnectorInfo, type ConnectorRequirements } from '$lib/types';
   import type { UnlistenFn } from '@tauri-apps/api/event';
   import qrcode from 'qrcode-generator';
@@ -65,13 +65,13 @@
   type Step = { title: string; detail: string };
 
   /** What each network's login looks like. `qr` steps are shown beside the code. */
-  const NETWORKS: Record<string, { summary: string; hint?: string; qr?: Step[] }> = {
+  const NETWORKS: Record<string, { summary: string; hint?: string; facts?: [UiIconName, string][]; qr?: Step[] }> = {
     whatsapp: {
       summary: 'Scan a QR code',
       qr: [
         { title: 'Open WhatsApp on your phone', detail: 'Go to Settings, then Linked devices.' },
         { title: 'Tap Link a device', detail: 'Unlock your phone if it asks.' },
-        { title: 'Point the camera at this code', detail: 'Shuttle connects as soon as it is scanned.' },
+        { title: 'Point the camera at this code', detail: 'Cove connects as soon as it is scanned.' },
       ],
     },
     telegram: {
@@ -79,25 +79,50 @@
       hint: 'Telegram sends a login code to the app on your other devices.',
       qr: [
         { title: 'Open Telegram on your phone', detail: 'Go to Settings, then Devices.' },
-        { title: 'Tap Link Desktop Device', detail: 'Allow the camera if it asks.' },
-        { title: 'Point the camera at this code', detail: 'With two-step verification on, Shuttle then asks for your password.' },
+        { title: 'Tap Link Desktop Device', detail: 'Allow the camera if asked.' },
+        { title: 'Scan this code', detail: 'With two-step verification on, you enter your Telegram password next.' },
       ],
     },
     signal: { summary: 'Phone number and SMS', hint: 'Signal sends a verification code to this number.' },
-    messenger: { summary: 'Facebook login', hint: 'Use the email and password of your Facebook account.' },
-    instagram: { summary: 'Instagram login', hint: 'Use the login of the Instagram account whose messages you want.' },
+    messenger: { summary: 'Facebook login', facts: [
+      ['integrations', 'Facebook’s sign-in page opens in its own window'],
+      ['privacy', 'Your password goes only to Facebook. This app keeps the login it returns'],
+      ['about', 'Your Messenger PIN opens older encrypted messages'],
+    ] },
+    zalo: {
+      summary: 'Scan a QR code',
+      hint: 'Opening Zalo Web or Zalo PC signs Cove out until you connect it again.',
+      qr: [
+        { title: 'Open Zalo on your phone', detail: 'Tap the QR icon at the top of the screen.' },
+        { title: 'Scan this code', detail: 'Then confirm the login on the phone.' },
+        { title: 'Allow message sync if asked', detail: 'Recent chats come from your phone. Without it, only new messages show.' },
+      ],
+    },
+    instagram: { summary: 'Instagram login', facts: [
+      ['integrations', 'Instagram’s sign-in page opens in its own window'],
+      ['privacy', 'Your password goes only to Instagram. This app keeps the login it returns'],
+      ['about', 'Message requests stay in Instagram until you accept them there'],
+    ] },
+    workai: {
+      summary: 'Work account',
+      facts: [
+        ['integrations', 'WorkAI’s sign-in page opens in its own window'],
+        ['privacy', 'Your password goes only to WorkAI. This app cannot read it'],
+        ['about', 'Chats that WorkAI does not let you save show only their name'],
+      ],
+    },
     email: { summary: 'Gmail, Outlook or any IMAP' },
   };
 
-  const UNOFFICIAL = ['whatsapp', 'signal', 'messenger', 'instagram'];
+  const UNOFFICIAL = ['whatsapp', 'signal', 'messenger', 'zalo', 'instagram', 'workai'];
 
   /** Said before a login starts. Email signs in the way its provider intends, so it has no such risk. */
   function accountRisk(connector: ConnectorInfo): string | null {
     if (connector.id === 'email') return null;
     const how = UNOFFICIAL.includes(connector.id)
-      ? `Shuttle reaches ${connector.name} through an unofficial third-party connector.`
-      : `Shuttle is a third-party app for ${connector.name}.`;
-    return `${how} ${connector.name} may suspend or ban accounts that use third-party apps. You connect at your own risk, and Shuttle is not responsible if that happens.`;
+      ? `Cove reaches ${connector.name} through an unofficial third-party connector.`
+      : `Cove is a third-party app for ${connector.name}.`;
+    return `${how} ${connector.name} may suspend or ban accounts that use third-party apps. You connect at your own risk, and Cove is not responsible if that happens.`;
   }
 
   const MAIL_PROVIDERS = [
@@ -132,6 +157,8 @@
     smtpHost: '',
     smtpPort: '',
     telegramMethod: 'qr' as 'qr' | 'phone',
+    apiId: '',
+    apiHash: '',
     signalAcknowledged: false,
   });
 
@@ -168,8 +195,31 @@
     };
   });
 
+  /** Telegram gives every app its own pair of codes. They are typed once and kept with the account. */
+  let keysEntered = $state(false);
+  const needsKeys = $derived(selected?.id === 'telegram' && !!selected.needs_api_keys && !relogin && !keysEntered);
+
+  function submitKeys() {
+    if (!/^\d{4,12}$/.test(fields.apiId.trim())) formError = 'api_id is a number, for example 12345678.';
+    else if (!/^[0-9a-f]{32}$/i.test(fields.apiHash.trim())) formError = 'api_hash is exactly 32 letters and digits.';
+    else {
+      formError = null;
+      keysEntered = true;
+      if (usesQr) void beginAuth();
+    }
+  }
+
+  function editKeys() {
+    abandon();
+    keysEntered = false;
+  }
+
   const risk = $derived(selected ? accountRisk(selected) : null);
   const inProgress = $derived(authStarted || downloading);
+  $effect(() => {
+    hold('login', inProgress);
+    return () => hold('login', false);
+  });
   const usesQr = $derived(
     selected?.auth_type === 'qr' || (selected?.id === 'telegram' && fields.telegramMethod === 'qr')
   );
@@ -211,6 +261,19 @@
     formError = null;
   }
 
+  /** The apps this inbox is for come first; the rest stay reachable below them. */
+  const MAIN = ['messenger', 'whatsapp', 'telegram', 'zalo', 'instagram', 'workai'];
+  const groups = $derived([
+    { label: 'Your apps', list: MAIN.flatMap((id) => connectors.filter((c) => c.id === id)) },
+    { label: 'More', list: connectors.filter((c) => !MAIN.includes(c.id)) },
+  ].filter((g) => g.list.length > 0));
+
+  function backToApps() {
+    abandon();
+    reset();
+    void tick().then(() => dialogEl?.focus());
+  }
+
   function reset() {
     ++generation;
     selected = null;
@@ -227,9 +290,12 @@
     abandon();
     const run = generation;
     selected = connector;
+    // The card that was clicked may be hidden now; keep the keyboard inside the dialog.
+    void tick().then(() => dialogEl?.focus());
     accountName = defaultName(connector);
     accentColor = CONNECTOR_COLORS[connector.id] ?? '#888888';
     fields = emptyFields();
+    keysEntered = false;
     requirements = null;
     checking = true;
     try {
@@ -239,7 +305,7 @@
       checking = false;
       if (connector.id === 'email') await install(run);
       // A QR login needs nothing typed, so it starts at once unless it would download first.
-      else if (usesQr && needed.total_download_bytes === 0) await beginAuth();
+      else if (usesQr && !needsKeys && needed.total_download_bytes === 0) await beginAuth();
     } catch (e) {
       if (run === generation) formError = e instanceof Error ? e.message : String(e);
     } finally {
@@ -277,7 +343,11 @@
     };
     const kind = selected?.auth_type;
     if (kind === 'phone') {
-      if (selected?.id === 'telegram') out.login_method = fields.telegramMethod;
+      if (selected?.id === 'telegram') {
+        out.login_method = fields.telegramMethod;
+        put('api_id', fields.apiId);
+        put('api_hash', fields.apiHash);
+      }
       const phone = fields.phone.trim();
       if (phone && !usesQr) out.phone = phone.startsWith('+') ? phone : `+${phone}`;
     }
@@ -371,7 +441,7 @@
 
   function onDialogKey(e: KeyboardEvent) {
     e.stopPropagation();
-    if (e.key === 'Escape') dismiss();
+    if (e.key === 'Escape') selected && !relogin && !inProgress ? backToApps() : dismiss();
     if (e.key !== 'Tab' || !dialogEl) return;
     const stops = [...dialogEl.querySelectorAll<HTMLElement>('button, input, select, summary, a[href]')].filter(
       (el) => !el.matches(':disabled') && el.offsetParent !== null
@@ -433,6 +503,7 @@
     if (selected?.id === 'email' && fields.mailProvider === 'graph') return 'Sign in with Microsoft';
     if (error && authStarted) return 'Try again';
     if (selected?.auth_type === 'phone') return 'Send code';
+    if (selected?.auth_type === 'web') return 'Open sign-in page';
     return 'Connect';
   });
 </script>
@@ -455,7 +526,7 @@
 {#snippet identity()}
   {#if !relogin}
     <div class="field">
-      <label for="account-name">Name in Shuttle</label>
+      <label for="account-name">Name in Cove</label>
       <div class="identity">
         <input id="account-name" bind:value={accountName} oninput={identityChanged} placeholder={selected ? defaultName(selected) : ''} maxlength="60" />
         <input type="color" aria-label="Account colour" title="Account colour" bind:value={accentColor} oninput={identityChanged} />
@@ -470,6 +541,8 @@
     <div
       class="dialog"
       class:single={!!relogin}
+      class:picked={!!selected}
+      style:--net={selected ? (CONNECTOR_COLORS[selected.id] ?? '#5b7bb0') : null}
       bind:this={dialogEl}
       role="dialog"
       tabindex="-1"
@@ -478,6 +551,11 @@
       onkeydown={onDialogKey}
     >
       <header>
+        {#if selected && !relogin}
+          <button type="button" class="close back" onclick={backToApps} aria-label="All apps" title="All apps">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6" /></svg>
+          </button>
+        {/if}
         <h2 id="setup-title">{relogin ? `Log in to ${relogin.name} again` : 'Add an account'}</h2>
         <button type="button" class="close" onclick={close} aria-label="Close">
           <UiIcon name="close" size={18} />
@@ -487,14 +565,18 @@
       <div class="columns">
         {#if !relogin}
           <nav class="networks" aria-label="Networks">
-            {#each connectors as c (c.id)}
-              <button type="button" class="network" class:active={selected?.id === c.id} aria-pressed={selected?.id === c.id} onclick={() => void choose(c)}>
+            {#each groups as group (group.label)}
+            <p class="group-label">{group.label}</p>
+            {#each group.list as c (c.id)}
+              {@const linked = accounts.filter((a) => a.connector_id === c.id).length}
+              <button type="button" class="network" class:main={MAIN.includes(c.id)} style:--c={CONNECTOR_COLORS[c.id] ?? '#5b7bb0'} class:active={selected?.id === c.id} aria-pressed={selected?.id === c.id} onclick={() => void choose(c)}>
                 <NetworkTile connectorId={c.id} size={34} />
                 <span class="network-text">
                   <span class="network-name">{c.name}</span>
-                  <span class="network-summary">{NETWORKS[c.id]?.summary ?? 'Connect your account'}</span>
+                  <span class="network-summary">{linked ? `${linked} connected` : (NETWORKS[c.id]?.summary ?? 'Connect your account')}</span>
                 </span>
               </button>
+            {/each}
             {/each}
           </nav>
         {/if}
@@ -506,20 +588,45 @@
               <p class="note">You can add several accounts of the same network. Messages and logins stay on this device.</p>
             </div>
           {:else}
+            <div class="hero">
+              <NetworkTile connectorId={selected.id} size={64} />
+              <p class="hero-title">{selected.name}</p>
+              <p class="hero-sub">{NETWORKS[selected.id]?.summary ?? 'Connect your account'}</p>
+            </div>
             {#if risk && !relogin && !followUp}
-              <p class="warning">
+              <p class="warning risk">
                 {risk}
                 <a href="https://smsheese.github.io/shuttle/terms.html#connectors" target="_blank" rel="noreferrer">Terms</a>
               </p>
             {/if}
-            {#if selected.id === 'telegram' && !followUp}
+            {#if selected.id === 'telegram' && !followUp && !needsKeys}
               <div class="segments" role="group" aria-label="Telegram login method">
                 <button type="button" aria-pressed={fields.telegramMethod === 'qr'} onclick={() => setTelegramMethod('qr')}>QR code</button>
                 <button type="button" aria-pressed={fields.telegramMethod === 'phone'} onclick={() => setTelegramMethod('phone')}>Phone number</button>
               </div>
             {/if}
 
-            {#if followUp}
+            {#if needsKeys}
+              <form class="fields" novalidate onsubmit={(e) => { e.preventDefault(); submitKeys(); }}>
+                <p class="note">Telegram requires each app to have its own pair of codes. They are free and you only do this once.</p>
+                <ol class="steps">
+                  <li><span class="step-num" aria-hidden="true">1</span><div><strong>Sign in to my.telegram.org</strong><p>Enter your phone number as +84…. The confirmation code arrives in your Telegram app.</p>
+                    <button type="button" class="link-open" onclick={() => void openExternal('https://my.telegram.org/apps')}>Open my.telegram.org</button></div></li>
+                  <li><span class="step-num" aria-hidden="true">2</span><div><strong>Create an application</strong><p>Choose API development tools. Use any App title and Short name, pick Desktop as the platform, then click Create application.</p></div></li>
+                  <li><span class="step-num" aria-hidden="true">3</span><div><strong>Copy both codes here</strong><p>They stay on this computer. Do not share them.</p></div></li>
+                </ol>
+                <div class="field">
+                  <label for="tg-api-id">api_id</label>
+                  <input id="tg-api-id" inputmode="numeric" autocomplete="off" spellcheck="false" bind:value={fields.apiId} placeholder="12345678" />
+                </div>
+                <div class="field">
+                  <label for="tg-api-hash">api_hash</label>
+                  <input id="tg-api-hash" autocomplete="off" spellcheck="false" bind:value={fields.apiHash} placeholder="32 characters" />
+                </div>
+                {#if error}{@render problem(error)}{/if}
+                <button class="primary" disabled={!fields.apiId.trim() || !fields.apiHash.trim()}>Continue</button>
+              </form>
+            {:else if followUp}
               <form class="fields" onsubmit={(e) => { e.preventDefault(); submitFollowUp(); }}>
                 {#if authMessage}<p class="note">{authMessage}</p>{/if}
                 <div class="field">
@@ -566,10 +673,18 @@
                 </ol>
               </div>
               {#if authMessage && !error && !displayQr}<p class="note">{authMessage}</p>{/if}
+              {#if keysEntered && error}<button type="button" class="link-open" onclick={editKeys}>Edit api_id and api_hash</button>{/if}
               {@render identity()}
             {:else}
               <form class="fields" novalidate onsubmit={(e) => { e.preventDefault(); void beginAuth(); }}>
                 <fieldset disabled={formLocked}>
+                  {#if NETWORKS[selected.id]?.facts}
+                    <ul class="facts">
+                      {#each NETWORKS[selected.id].facts ?? [] as [icon, text] (text)}
+                        <li><span class="fact-icon"><UiIcon name={icon} size={16} /></span>{text}</li>
+                      {/each}
+                    </ul>
+                  {/if}
                   {#if NETWORKS[selected.id]?.hint}<p class="note">{NETWORKS[selected.id].hint}</p>{/if}
 
                   {#if selected.auth_type === 'phone'}
@@ -579,7 +694,7 @@
                     </div>
                   {:else if selected.auth_type === 'password'}
                     <div class="field">
-                      <label for="username">{selected.id === 'messenger' ? 'Facebook email or phone' : 'Username or email'}</label>
+                      <label for="username">Username or email</label>
                       <input id="username" autocomplete="username" bind:value={fields.username} />
                     </div>
                     <div class="field">
@@ -606,7 +721,7 @@
                         <input id="email-password" type="password" autocomplete="current-password" bind:value={fields.password} />
                       </div>
                     {:else}
-                      <p class="note">Your browser opens so you can allow Shuttle to read, organise and send mail, and use your account name and photo.</p>
+                      <p class="note">Your browser opens so you can allow Cove to read, organise and send mail, and use your account name and photo.</p>
                     {/if}
                   {/if}
 
@@ -636,7 +751,7 @@
                       <summary>Advanced</summary>
                       <div class="advanced">
                         {#if fields.mailProvider === 'imap'}
-                          <p class="note">Leave these empty to let Shuttle find the servers.</p>
+                          <p class="note">Leave these empty to let Cove find the servers.</p>
                           <div class="field">
                             <label for="mail-user">Login name, if it is not the address</label>
                             <input id="mail-user" autocomplete="username" bind:value={fields.username} />
@@ -1193,5 +1308,41 @@
       grid-template-columns: minmax(0, 1fr);
       justify-items: center;
     }
+  }
+  .link-open { margin-top: 8px; padding: 7px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-input); color: var(--text); font: 500 13px var(--font); cursor: pointer; }
+  .link-open:hover { background: var(--bg-hover); }
+  .link-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .back { margin-left: -8px; }
+  .back + h2 { flex: 1; }
+  .group-label { padding: 6px 10px 2px; font-size: 12.5px; font-weight: 600; color: var(--text-secondary); }
+  .hero { display: grid; justify-items: center; gap: 4px; text-align: center; }
+  .hero-title { margin-top: 10px; font-size: 21px; font-weight: 600; letter-spacing: -0.01em; }
+  .hero-sub { font-size: 13.5px; color: var(--text-secondary); }
+  .facts { display: grid; list-style: none; border-radius: var(--radius-md); background: #ffffff0a; box-shadow: inset 0 0 0 1px #ffffff0f; }
+  .facts li { display: flex; align-items: center; gap: 12px; padding: 11px 14px; font-size: 13px; line-height: 1.45; }
+  .facts li + li { box-shadow: 0 -1px 0 #ffffff0f; }
+  .fact-icon { display: grid; place-items: center; flex: none; width: 32px; height: 32px; border-radius: 10px; background: color-mix(in oklab, var(--net) 26%, var(--raised)); color: color-mix(in oklab, var(--net) 35%, #fff); }
+  .risk { background: none; padding: 0 4px; font-size: 12px; color: var(--text-secondary); }
+
+  /* Phone width: pick an app from cards, then its own page in its own colour. */
+  @media (max-width: 639px) {
+    .dialog { background: radial-gradient(130% 380px at 50% -90px, color-mix(in oklab, var(--net, #4a62a0) 52%, var(--ink)) 0%, transparent 100%), linear-gradient(var(--deep-top), var(--deep-bottom)); }
+    header { border-bottom: 0; }
+    .picked .networks { display: none; }
+    .networks { grid-template-columns: 1fr 1fr; gap: 10px; padding: 4px 16px 0; border-bottom: 0; overflow: visible; }
+    .group-label { grid-column: 1 / -1; padding: 6px 2px 0; }
+    .network { flex-direction: row; gap: 11px; padding: 11px 12px; border-radius: 16px; background: #ffffff0a; box-shadow: inset 0 0 0 1px #ffffff0f; text-align: left; }
+    .network:hover { background: #ffffff14; }
+    .network.main { flex-direction: column; align-items: flex-start; gap: 26px; padding: 14px; border-radius: 20px; background: linear-gradient(155deg, color-mix(in oklab, var(--c) 46%, var(--ink)), color-mix(in oklab, var(--c) 14%, var(--ink)) 78%); box-shadow: inset 0 1px 0 #ffffff1f, inset 0 0 0 1px #ffffff0f; }
+    .network.main:hover { background: linear-gradient(155deg, color-mix(in oklab, var(--c) 58%, var(--ink)), color-mix(in oklab, var(--c) 24%, var(--ink)) 78%); }
+    .network.main .network-name { font-size: 15px; }
+    .network.main .network-summary { display: block; color: #d3dbec; }
+    .blank { margin: 18px auto 0; }
+    .blank-title { display: none; }
+    .actions { flex-direction: row-reverse; }
+    .actions .primary { flex: 1; }
+    .primary { min-height: 46px; border-radius: 14px; }
+    .secondary { min-height: 46px; border-radius: 14px; }
+    .code { border-radius: 24px; }
   }
 </style>

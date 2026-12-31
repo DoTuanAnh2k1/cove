@@ -1,3 +1,7 @@
+@import '@fontsource/be-vietnam-pro/400.css';
+@import '@fontsource/be-vietnam-pro/500.css';
+@import '@fontsource/be-vietnam-pro/600.css';
+
 :root {
   --bg-main: #09090b;
   --bg-panel: #111114;
@@ -34,6 +38,13 @@
   --mobile-nav-height: 64px;
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-top: env(safe-area-inset-top, 0px);
+  --ink: var(--bg-panel);
+  --deep-top: var(--bg-panel);
+  --deep-bottom: var(--bg-main);
+  --raised: var(--bg-hover);
+  --raised-hover: var(--bg-active);
+  --float: var(--bg-input);
+  --keycap: var(--bg-active);
   --select-bg: color-mix(in oklch, var(--accent) 10%, var(--bg-input));
   --select-border: color-mix(in oklch, var(--accent) 28%, var(--border));
 }
@@ -68,6 +79,48 @@
 
 :root[data-theme='dark'] {
   color-scheme: dark;
+}
+
+:root[data-preset='shuttle'][data-theme='dark'] {
+  --font: 'Be Vietnam Pro', system-ui, sans-serif;
+  --bg-main: #161b2a;
+  --bg-panel: #161b2a;
+  --bg-sidebar: #161b2a;
+  --bg-input: #222a3e;
+  --bg-hover: #20283b;
+  --bg-active: #2b3550;
+  --bg-bubble-in: #252e44;
+  --bg-bubble-out: #3b5278;
+  --border: #3f4c69;
+  --border-subtle: #283148;
+  --text: #eef1f8;
+  --text-primary: #eef1f8;
+  --text-secondary: #c0c9dc;
+  --text-muted: #96a2bb;
+  --text-on-accent: #2a1a08;
+  --accent: #f6b67a;
+  --accent-hover: #ffc896;
+  --accent-muted: rgba(246, 182, 122, 0.16);
+  --accent-glow: rgba(246, 182, 122, 0.25);
+  --select-bg: var(--bg-input);
+  --select-border: var(--border);
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --edge: inset 0 1px 0 #ffffff0d;
+  --ink: #1b2236;
+  --deep-top: #181e2f;
+  --deep-bottom: #121624;
+  --raised: #1f2740;
+  --raised-hover: #263050;
+  --float: #222a40;
+  --keycap: #2a3450;
+}
+
+/* Mixing the warm accent into this blue turns it purple, so selects light up plainly instead. */
+:root[data-preset='shuttle'][data-theme='dark'] select:is(:hover, :focus, :focus-visible) {
+  background-color: var(--bg-active);
+  border-color: var(--text-muted);
 }
 
 :root[data-preset='zinc'][data-theme='dark'] {
@@ -353,3 +406,7 @@ input[type='search']::-webkit-search-results-decoration {
 .pop-body button:hover {
   background: var(--bg-hover);
 }
+
+/* The picture viewer is over the whole screen: see viewerWidth.ts. */
+html.viewer-wide .app { flex: none; width: var(--panel-width); visibility: hidden; }
+html.viewer-wide .lightbox { visibility: visible; }

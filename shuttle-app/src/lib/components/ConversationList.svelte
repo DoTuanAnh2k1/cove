@@ -19,10 +19,10 @@
     normalizePhoneInput,
   } from '$lib/contactPicker';
   import { formatPhone } from '$lib/senderIdentity';
-  import { previewSenderPrefix } from '$lib/senderIdentity';
-  import PreviewDirection from '$lib/components/PreviewDirection.svelte';
+  import { previewSenderPrefix, senderHue } from '$lib/senderIdentity';
   import { matchSnippet } from '$lib/inboxSearch';
   import { compareConversations } from '$lib/conversationOrder';
+  import { isTypingTarget } from '$lib/shortcuts';
   import { displayName } from '$lib/displayName';
   import { legacySubjectFromTitle } from '$lib/email';
   import NetworkIcon from '$lib/components/NetworkIcon.svelte';
@@ -35,6 +35,8 @@
   interface Props {
     conversations: Conversation[];
     accounts: Account[];
+    /** Unread messages per account id, for the counts on the app filter. */
+    unreadCounts?: Record<string, number>;
     selectedAccountId: string | null;
     selectedId: string | null;
     /** A one-line preview of the unsent text per conversation id; a non-empty one shows as "Draft: ..." in place of the preview. */
@@ -55,10 +57,18 @@
     onsearchall?: () => void;
     onsearchhit?: (hit: SearchMessageHit) => void;
     onselect: (id: string) => void;
+    onsettings?: () => void;
+    /** Like `ontogglenetwork`, but never goes back to every app. */
+    onpicknetwork?: (connectorId: string) => void;
+    onnetworkmenu?: (connectorId: string, x: number, y: number) => void;
+    mutedNetworks?: string[];
+    notificationsOn?: boolean;
+    onnotifications?: (on: boolean) => void;
+    onaddaccount?: () => void;
     /** A chat was just started from New > Contact; it may have no messages yet. */
     onstartchat?: (conv: Conversation) => void;
     onaccountselect?: (id: string | null) => void;
-    /** Networks ticked in the filter row (connector ids); several can be on at once. */
+    /** The network picked in the filter row, empty for all of them. */
     selectedNetworks?: string[];
     ontogglenetwork?: (connectorId: string) => void;
     oncompose?: () => void;
@@ -89,6 +99,7 @@
   let {
     conversations,
     accounts,
+    unreadCounts = {},
     selectedAccountId,
     selectedId,
     searchQuery,
@@ -105,6 +116,13 @@
     onsearchall,
     onsearchhit,
     onselect,
+    onsettings,
+    onpicknetwork,
+    onnetworkmenu,
+    mutedNetworks = [],
+    notificationsOn = true,
+    onnotifications,
+    onaddaccount,
     onstartchat,
     onaccountselect,
     selectedNetworks = [],
@@ -130,10 +148,8 @@
     onfolderselect,
   }: Props = $props();
 
-  let searchExpanded = $state(false);
   let toastMessage = $state<string | null>(null);
   let searchInputEl = $state<HTMLInputElement | undefined>();
-  let desktopSearchInputEl = $state<HTMLInputElement | undefined>();
   let newMenuOpen = $state(false);
   let composeModal = $state<null | 'contact' | 'group'>(null);
   let contacts = $state<Contact[]>([]);
@@ -161,7 +177,6 @@
       /* per-session only */
     }
   }
-  let pinnedRowEl = $state<HTMLDivElement | undefined>();
   let listEl = $state<HTMLDivElement | undefined>();
   let loadSentinel = $state<HTMLDivElement | undefined>();
 
@@ -170,6 +185,8 @@
     telegram: 'Telegram',
     signal: 'Signal',
     messenger: 'Messenger',
+    zalo: 'Zalo',
+    workai: 'WorkAI',
     instagram: 'Instagram',
     slack: 'Slack',
     discord: 'Discord',
@@ -191,11 +208,17 @@
     return filters;
   });
 
-  function isFilterActive(connectorId: string): boolean {
-    if (!selectedAccountId && selectedNetworks.length === 0) return true;
-    if (selectedNetworks.includes(connectorId)) return true;
-    return accounts.find((a) => a.id === selectedAccountId)?.connector_id === connectorId;
+  const pickedNetwork = $derived(
+    networkFilters.find(
+      (f) =>
+        selectedNetworks.includes(f.connectorId) ||
+        accounts.find((a) => a.id === selectedAccountId)?.connector_id === f.connectorId
+    )
+  );
+  function unreadIn(connectorId: string): number {
+    return accounts.reduce((sum, a) => sum + (a.connector_id === connectorId ? (unreadCounts[a.id] ?? 0) : 0), 0);
   }
+  const searchLabel = $derived(pickedNetwork ? `Search ${pickedNetwork.label}` : 'Search all apps');
 
   function isStatusRemote(remoteId: string | null | undefined): boolean {
     const id = (remoteId || '').toLowerCase();
@@ -227,10 +250,10 @@
   // plain inbox view. Search results and the archive keep every chat in the vertical list so
   // nothing becomes unreachable.
   const groupedView = $derived(!searchQuery && !showArchived);
-  const pinnedConversations = $derived(groupedView ? sortedConversations.filter((c) => c.pinned) : []);
+  // Pinned chats stay in the one list, sorted first, so every chat has one place and one number.
   const listConversations = $derived(
     groupedView
-      ? sortedConversations.filter((c) => !c.pinned && c.conversation_type !== 'channel')
+      ? sortedConversations.filter((c) => c.conversation_type !== 'channel')
       : sortedConversations
   );
   // Search can mix accounts. A result only earns an account label when it is not limited to one.
@@ -473,6 +496,81 @@
     }
   }
 
+  /** The preview cut at every place the search words appear, so they can be highlighted. */
+  function markMatch(text: string): { text: string; hit: boolean }[] {
+    const words = searchQuery.trim().split(/\s+/).filter(Boolean).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    if (!words.length) return [{ text, hit: false }];
+    return text
+      .split(new RegExp(`(${words.join('|')})`, 'giu'))
+      .map((part, i) => ({ text: part, hit: i % 2 === 1 }))
+      .filter((part) => part.text);
+  }
+
+  const DAY = 86_400_000;
+  /** Time today, weekday this week, date before that. */
+  function shortTime(iso: string | null): string {
+    if (!iso) return '';
+    const d = new Date(iso);
+    const midnight = new Date().setHours(0, 0, 0, 0);
+    if (d.getTime() >= midnight) return d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+    if (d.getTime() >= midnight - DAY) return 'Yesterday';
+    return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`;
+  }
+
+  /** The heading a chat is listed under. The list is sorted pinned first, then newest first. */
+  function sectionOf(conv: Conversation): string {
+    if (conv.pinned) return 'Pinned';
+    const at = conv.last_message_at ? new Date(conv.last_message_at).getTime() : 0;
+    return at >= new Date().setHours(0, 0, 0, 0) ? 'Today' : 'Earlier';
+  }
+
+  /** The chats a number key opens, in the order shown. */
+  const numbered = $derived(searchQuery ? [] : listConversations.slice(0, 9));
+
+  /** The window just came up and nothing was pressed or clicked in it yet. */
+  let justShown = true; // a page that just loaded was opened to be used
+  const isEmptyField = (target: EventTarget | null) =>
+    (target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) && !target.value;
+
+  /** 1-9 opens a chat while the list shows, and Alt with the digit while typing too. Right after
+   *  the window came up the digit also works from an empty field, because the last chat may still
+   *  be open with the cursor in its reply box. Ctrl with the digit picks an app in the order of
+   *  the row above the list, from anywhere. */
+  function onNumberKey(e: KeyboardEvent) {
+    const first = justShown;
+    if (!e.ctrlKey && !['Alt', 'Control', 'Meta', 'Shift'].includes(e.key)) justShown = false;
+    const digit = /^(?:Digit|Numpad)([1-9])$/.exec(e.code)?.[1];
+    if (!digit || e.shiftKey || e.metaKey || e.repeat || composeModal) return;
+    if (e.ctrlKey) {
+      const app = networkFilters[Number(digit) - 2];
+      if (e.altKey || networkFilters.length < 2 || (digit !== '1' && !app)) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (!app) onaccountselect?.(null);
+      else if (pickedNetwork !== app || !listEl?.offsetParent) onpicknetwork?.(app.connectorId);
+      return;
+    }
+    const free = first ? !isTypingTarget(e.target) || isEmptyField(e.target) : !isTypingTarget(e.target) && listEl?.offsetParent;
+    if (!e.altKey && !free) return;
+    const conv = numbered[Number(digit) - 1];
+    if (!conv) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    onselect(conv.id);
+  }
+  $effect(() => {
+    const shown = () => (justShown = true);
+    const used = () => (justShown = false);
+    window.addEventListener('focus', shown);
+    window.addEventListener('pointerdown', used, true);
+    window.addEventListener('keydown', onNumberKey, true);
+    return () => {
+      window.removeEventListener('focus', shown);
+      window.removeEventListener('pointerdown', used, true);
+      window.removeEventListener('keydown', onNumberKey, true);
+    };
+  });
+
   function focusOnMount(node: HTMLElement, enabled = true) {
     if (enabled) node.focus();
   }
@@ -497,33 +595,6 @@
     }
   }
 
-  // Any pinned chat that gets a message jumps to the left end; bring that end into view.
-  let pinnedSeen = new Map<string, { at: number; unread: number }>();
-  $effect(() => {
-    const before = pinnedSeen;
-    const after = new Map<string, { at: number; unread: number }>();
-    let gotMessage = false;
-    for (const conv of pinnedConversations) {
-      const at = conv.last_message_at ? Date.parse(conv.last_message_at) || 0 : 0;
-      const unread = conv.unread_count;
-      after.set(conv.id, { at, unread });
-      const was = before.get(conv.id);
-      if (!was) continue;
-      if (unread > was.unread || at > was.at) gotMessage = true;
-    }
-    pinnedSeen = after;
-    if (gotMessage && pinnedRowEl && pinnedRowEl.scrollLeft > 0) {
-      pinnedRowEl.scrollTo({ left: 0, behavior: 'smooth' });
-    }
-  });
-
-  function onPinnedWheel(e: WheelEvent) {
-    if (!pinnedRowEl) return;
-    if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
-    e.preventDefault();
-    pinnedRowEl.scrollLeft += e.deltaY;
-  }
-
   function accountColor(account: Account | undefined): string {
     const color = account?.metadata?.accent_color;
     return typeof color === 'string' && /^#[0-9a-f]{6}$/i.test(color) ? color : CONNECTOR_COLORS[account?.connector_id ?? ''] ?? '#888888';
@@ -531,7 +602,7 @@
 
   function displayTitle(conv: Conversation): string {
     const names = conv.metadata?.names as Record<string, string> | undefined;
-    if (conv.conversation_type !== 'direct' || conv.metadata?.is_self || names?.contact || names?.verified || !names?.push || !/^[0-9]+@s\.whatsapp\.net$/.test(conv.remote_id)) return displayName(conv);
+    if (conv.nickname || conv.conversation_type !== 'direct' || conv.metadata?.is_self || names?.contact || names?.verified || !names?.push || !/^[0-9]+@s\.whatsapp\.net$/.test(conv.remote_id)) return displayName(conv);
     return `+${conv.remote_id.split('@')[0]} · ${names.push}`;
   }
 
@@ -561,12 +632,10 @@
   }
 
   function openSearch() {
-    searchExpanded = true;
     requestAnimationFrame(() => searchInputEl?.focus());
   }
 
   function closeSearch() {
-    searchExpanded = false;
     if (searchQuery) onsearch('');
   }
 
@@ -575,7 +644,7 @@
     if (!focusSearchNonce) return;
     openSearch();
     requestAnimationFrame(() => {
-      const el = desktopSearchInputEl ?? searchInputEl;
+      const el = searchInputEl;
       el?.focus();
       el?.select();
     });
@@ -595,36 +664,11 @@
   });
 </script>
 
-{#snippet searchAllButton()}
-  {#if searchFiltered}
-    <button
-      class="search-all"
-      class:active={searchAll}
-      aria-pressed={searchAll}
-      onclick={onsearchall}
-      title={searchAll ? 'Searching all networks. Click to search only this view.' : 'Search all networks'}
-      aria-label="Search all networks"
-      type="button"
-    >
-      All
-    </button>
-  {/if}
-{/snippet}
 
-{#snippet newMenuContent()}
-  {#if newMenuMode === 'email'}
-    <button type="button" role="menuitem" onclick={() => void openNewEmail()}>Mail</button>
-    <button type="button" role="menuitem" onclick={openNewEvent}>Event</button>
-  {:else if newMenuMode === 'chat'}
-    <button type="button" role="menuitem" onclick={() => openCompose('contact')}>Chat</button>
-    <button type="button" role="menuitem" onclick={() => openCompose('group')}>Group</button>
-  {:else}
-    <button type="button" role="menuitem" onclick={() => openCompose('group')}>Group</button>
-    <button type="button" role="menuitem" onclick={() => openCompose('contact')}>Contact</button>
-  {/if}
-{/snippet}
 
-{#snippet convRow(conv: Conversation, open = () => onselect(conv.id))}
+
+
+{#snippet convRow(conv: Conversation, open = () => onselect(conv.id), slot = 0)}
   {@const account = accountFor(conv.account_id)}
   {@const isEmail = account?.connector_id === 'email'}
   {@const accountLabel = searchAcrossAccounts ? account?.name : undefined}
@@ -636,7 +680,7 @@
   {@const previewLine = isEmail
     ? emailSubject
     : previewText
-      ? previewSenderPrefix(conv) + previewText
+      ? (conv.last_message_from_me ? 'You: ' : previewSenderPrefix(conv)) + previewText
       : ''}
   {@const avatarLabel = isEmail ? emailAvatarLabel(conv) : titleText}
   <button
@@ -654,17 +698,16 @@
       oncontext?.(conv, e.clientX, e.clientY);
     }}
   >
+    <span class="slot" aria-hidden="true">{#if slot}<kbd>{slot}</kbd>{/if}</span>
     <div class="avatar-wrap">
-      <div class="avatar" style="background: {avatarColor(avatarLabel)}">
+      <div class="avatar" class:group={conv.conversation_type === 'group'} style="--h: {senderHue(titleText)}">
         {#if conversationAvatar(conv)}
           <img class="avatar-img" src={conversationAvatar(conv) ?? ''} alt="" />
         {:else}
           {getInitials(avatarLabel)}
         {/if}
       </div>
-      {#if conv.pinned}
-        <span class="pin-icon" title="Pinned" aria-label="Pinned"><svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16 9V4h1a1 1 0 0 0 0-2H7a1 1 0 0 0 0 2h1v5c0 1.66-1.34 3-3 3v2h5v6l1-1 1 1v-6h5v-2c-1.66 0-3-1.34-3-3z"/></svg></span>
-      {/if}
+
       {#if account && !selectedAccountId}
         <span
           class="network-badge"
@@ -686,182 +729,93 @@
             <span class="account-chip" title={accountLabel}>{accountLabel}</span>
           {/if}
         </span>
-        {#if conv.unread_count > 0}
-          <span class="unread-badge">{conv.unread_count > 99 ? '99+' : conv.unread_count}</span>
-        {/if}
+        {#if conv.pinned}
+        <span class="pin-icon" title="Pinned" aria-label="Pinned"><svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16 9V4h1a1 1 0 0 0 0-2H7a1 1 0 0 0 0 2h1v5c0 1.66-1.34 3-3 3v2h5v6l1-1 1 1v-6h5v-2c-1.66 0-3-1.34-3-3z"/></svg></span>
+      {/if}
+        <span class="time">{shortTime(conv.last_message_at)}</span>
       </div>
       <div class="row preview-row">
         {#if drafts[conv.id] !== undefined}
           <span class="preview" use:marquee title={draftDisplay}><span><span class="draft-label">Draft:</span> {draftDisplay || (isEmail ? 'Email draft' : '…')}</span></span>
         {:else}
-          {#if previewText && conv.last_message_from_me != null}
-            <PreviewDirection fromMe={conv.last_message_from_me} />
-          {/if}
           <span class="preview" use:marquee title={previewLine}><span>{previewLine}</span></span>
         {/if}
-        <span class="time">{formatTime(conv.last_message_at, datetimeFormat)}</span>
+        {#if conv.unread_count > 0}
+          <span class="unread-badge" aria-label="{conv.unread_count} unread">{conv.unread_count > 99 ? '99+' : conv.unread_count}</span>
+        {/if}
       </div>
     </div>
   </button>
 {/snippet}
 
-{#snippet filterChips(extraClass: string)}
-  {#if onaccountselect && networkFilters.length > 0}
-    <div class="filters {extraClass}" role="group" aria-label="Filter by network">
-      {#each networkFilters as filter (filter.connectorId)}
-        <button
-          class="filter-chip icon-only"
-          class:active={isFilterActive(filter.connectorId)}
-          role="checkbox"
-          aria-checked={isFilterActive(filter.connectorId)}
-          aria-label={filter.label}
-          title={filter.label}
-          style="--chip-color: {CONNECTOR_COLORS[filter.connectorId] ?? '#888'}"
-          onclick={() => (ontogglenetwork ? ontogglenetwork(filter.connectorId) : onaccountselect(filter.accountId))}
-          type="button"
-        >
-          <NetworkIcon connectorId={filter.connectorId} size={18} />
-        </button>
-      {/each}
-    </div>
-  {/if}
+
+
+{#snippet bellOff(size: number)}
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 20a2 2 0 0 0 4 0M8 5.5A6 6 0 0 1 18 10c0 3 .8 4.7 1.5 5.8M6 10c0 4.5-2 6-2 6h12M3 3l18 18"/></svg>
 {/snippet}
 
 <svelte:window onkeydown={onWindowKey} />
 
-<div class="conv-list">
-  <header class="header" class:search-open={searchExpanded}>
-    <!-- Mobile collapsed: single row -->
-    <div class="header-mobile-bar">
-      <div class="header-title-row">
-        <h1>{headerTitle}</h1>
-        {#if unreadInView > 0}
-          <span class="header-badge">{unreadInView}</span>
-        {/if}
-      </div>
-      <div class="header-actions">
-        {#if accountActions}
-          <button
-            class="header-text-btn"
-            class:active={showArchived}
-            onclick={() => onarchivedtoggle?.()}
-            type="button"
-          >
-            Archived
-          </button>
-          <div class="new-wrap">
-            <button class="compose-btn" onclick={handleComposeClick} aria-label="New" type="button">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
-              </svg>
-            </button>
-            {#if newMenuOpen}
-              <div class="new-menu" role="menu">
-                {@render newMenuContent()}
-              </div>
-            {/if}
-          </div>
-        {/if}
-        <button class="search-toggle" onclick={openSearch} aria-label="Search conversations" type="button">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-            <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
-          </svg>
+<div class="conv-list" style={pickedNetwork ? `--net: ${CONNECTOR_COLORS[pickedNetwork.connectorId] ?? '#5b7bb0'}` : undefined}>
+  <header class="bar">
+    <label class="search" class:has-value={searchQuery.length > 0}>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/>
+      </svg>
+      <input
+        bind:this={searchInputEl}
+        type="text"
+        placeholder={searchLabel}
+        value={searchQuery}
+        oninput={(e) => onsearch(e.currentTarget.value)}
+        onkeydown={submitSearchKey}
+        aria-label={searchLabel}
+        data-inbox-search
+      />
+      {#if searchQuery}
+        <button class="clear-search" onclick={closeSearch} aria-label="Clear search" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
-      </div>
-    </div>
-
-    <!-- Mobile expanded search panel -->
-    <div class="header-mobile-search">
-      <label class="search search-expanded" class:has-value={searchQuery.length > 0}>
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-          <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
-        </svg>
-        <input
-          bind:this={searchInputEl}
-          type="text"
-          placeholder={searchPlaceholder}
-          value={searchQuery}
-          oninput={(e) => onsearch(e.currentTarget.value)}
-          onkeydown={submitSearchKey}
-          aria-label="Search conversations"
-          data-inbox-search
-        />
-        {@render searchAllButton()}
-        <button class="search-close" onclick={closeSearch} aria-label="Close search" type="button">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
-          </svg>
-        </button>
-      </label>
-      {@render filterChips('filters-mobile')}
-    </div>
-
-    <!-- Desktop header -->
-    <div class="header-desktop">
-      <div class="header-top">
-        <div class="header-title-row">
-          <h1>{headerTitle}</h1>
-          {#if unreadInView > 0}
-            <span class="header-badge">{unreadInView}</span>
+      {/if}
+    </label>
+    <div class="new-wrap">
+      <button class="bar-btn" onclick={handleComposeClick} aria-label="More" title="More" aria-expanded={newMenuOpen} type="button">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M5 7h14M5 12h14M5 17h14"/></svg>
+        {#if !notificationsOn}<span class="bar-muted" title="Notifications are off">{@render bellOff(11)}</span>{/if}
+      </button>
+      {#if newMenuOpen}
+        <div class="new-menu" role="menu">
+          {#if accountActions}
+            <button type="button" role="menuitem" onclick={() => openCompose('contact')}>New chat</button>
+            <button type="button" role="menuitem" onclick={() => openCompose('group')}>New group</button>
           {/if}
+          <button type="button" role="menuitem" onclick={() => { newMenuOpen = false; onarchivedtoggle?.(); }}>{showArchived ? 'All chats' : 'Archived'}</button>
+          <button type="button" role="menuitem" onclick={() => { newMenuOpen = false; onnotifications?.(!notificationsOn); }}>{notificationsOn ? 'Turn off notifications' : 'Turn on notifications'}</button>
+          <button type="button" role="menuitem" onclick={() => { newMenuOpen = false; onsettings?.(); }}>Settings</button>
         </div>
-        {#if accountActions}
-          <div class="header-actions header-actions-desktop">
-            <button
-              class="header-text-btn"
-              class:active={showArchived}
-              onclick={() => onarchivedtoggle?.()}
-              type="button"
-            >
-              Archived
-            </button>
-            <div class="new-wrap">
-              <button class="header-text-btn new-btn" onclick={handleComposeClick} type="button">
-                New
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
-                  <path d="m6 9 6 6 6-6"/>
-                </svg>
-              </button>
-              {#if newMenuOpen}
-                <div class="new-menu" role="menu">
-                  {@render newMenuContent()}
-                </div>
-              {/if}
-            </div>
-          </div>
-        {/if}
-      </div>
-      {@render filterChips('filters-desktop')}
-      <label class="search" class:has-value={searchQuery.length > 0}>
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-          <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
-        </svg>
-        <input
-          bind:this={desktopSearchInputEl}
-          type="text"
-          placeholder={searchPlaceholder}
-          value={searchQuery}
-          oninput={(e) => onsearch(e.currentTarget.value)}
-          onkeydown={submitSearchKey}
-          aria-label="Search conversations"
-          data-inbox-search
-        />
-        {#if searchQuery}
-          <button
-            class="clear-search"
-            onclick={() => onsearch('')}
-            aria-label="Clear search"
-            type="button"
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
-            </svg>
-          </button>
-        {/if}
-        {@render searchAllButton()}
-      </label>
+      {/if}
     </div>
   </header>
+  {#if networkFilters.length > 1}
+    <div class="apps" class:tight={networkFilters.length > 5} role="group" aria-label="Filter by app">
+      <button type="button" class:on={!pickedNetwork} aria-pressed={!pickedNetwork} title="All apps (Ctrl+1)" onclick={() => pickedNetwork && onaccountselect?.(null)}>
+        <span class="app-tile all" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="3" width="8" height="8" rx="2.5"/><rect x="13" y="3" width="8" height="8" rx="2.5"/><rect x="3" y="13" width="8" height="8" rx="2.5"/><rect x="13" y="13" width="8" height="8" rx="2.5"/></svg></span>
+        <span class="app-name">All</span>
+      </button>
+      {#each networkFilters as app, i (app.connectorId)}
+        {@const muted = mutedNetworks.includes(app.connectorId)}
+        {@const on = pickedNetwork === app}
+        {@const count = unreadIn(app.connectorId)}
+        <button type="button" class:on aria-pressed={on} aria-label={app.label} title={`${app.label}${i < 8 ? ` (Ctrl+${i + 2})` : ''}${count ? `, ${count} unread` : ''}${muted ? ', muted' : ''}`} oncontextmenu={(e) => { e.preventDefault(); onnetworkmenu?.(app.connectorId, e.clientX, e.clientY); }} style="--net: {CONNECTOR_COLORS[app.connectorId] ?? '#5b7bb0'}" onclick={() => (on ? onaccountselect?.(null) : ontogglenetwork?.(app.connectorId))}>
+          <span class="app-tile"><NetworkIcon connectorId={app.connectorId} size={19} />{#if count}<span class="app-count" aria-hidden="true">{count > 99 ? '99+' : count}</span>{/if}{#if muted}<span class="app-muted" aria-hidden="true">{@render bellOff(11)}</span>{/if}</span>
+          <span class="app-name">{app.label}</span>
+        </button>
+      {/each}
+    </div>
+  {/if}
+  {#if showArchived}
+    <button class="archive-strip" type="button" onclick={() => onarchivedtoggle?.()}>Showing archived chats. Click to go back.</button>
+  {/if}
 
   {#if toastMessage}
     <div class="toast" role="status" aria-live="polite">{toastMessage}</div>
@@ -1016,62 +970,6 @@
     <FolderBar {folders} selectedId={selectedFolderId} onselect={(id) => onfolderselect?.(id)} />
   {/if}
 
-  {#if pinnedConversations.length > 0}
-    <div
-      class="pinned-row"
-      bind:this={pinnedRowEl}
-      role="group"
-      aria-label="Pinned conversations"
-      onwheel={onPinnedWheel}
-      use:dragScroll
-    >
-      {#each pinnedConversations as conv (conv.id)}
-        {@const account = accountFor(conv.account_id)}
-        {@const pinTitle = listTitle(conv)}
-        {@const pinAvatarLabel = account?.connector_id === 'email' ? emailAvatarLabel(conv) : pinTitle}
-        <button
-          type="button"
-          class="pin-item"
-          class:selected={selectedId === conv.id}
-          class:unread={conv.unread_count > 0}
-          class:muted={conv.muted}
-          title={pinTitle}
-          onclick={() => onselect(conv.id)}
-          oncontextmenu={(e) => {
-            e.preventDefault();
-            oncontext?.(conv, e.clientX, e.clientY);
-          }}
-        >
-          <span class="avatar-wrap">
-            <span class="pin-avatar" style="background: {avatarColor(pinAvatarLabel)}">
-              {#if conversationAvatar(conv)}
-                <img class="avatar-img" src={conversationAvatar(conv) ?? ''} alt="" loading="lazy" />
-              {:else}
-                {getInitials(pinAvatarLabel)}
-              {/if}
-            </span>
-            {#if account && !selectedAccountId}
-              <span
-                class="network-badge"
-                style="background: {channelColor?.(account.connector_id) ?? CONNECTOR_COLORS[account.connector_id] ?? '#888'}"
-                title={account.name}
-              >
-                <NetworkIcon connectorId={account.connector_id} size={10} />
-              </span>
-            {/if}
-            {#if conv.unread_count > 0}
-              <span class="unread-badge pin-badge">{conv.unread_count > 99 ? '99+' : conv.unread_count}</span>
-            {/if}
-          </span>
-          <span class="pin-name" use:marquee><span>{pinTitle}</span></span>
-          {#if account && !selectedAccountId}
-            <span class="pin-accent" style="--account-color: {accountColor(account)}" aria-hidden="true"></span>
-          {/if}
-        </button>
-      {/each}
-    </div>
-  {/if}
-
   <div class="list" role="list" bind:this={listEl}>
     {#if updates && groupedView}
       {@render updates()}
@@ -1079,7 +977,7 @@
 
     {#if searchQuery}
       {#if searchNameHits.length > 0}
-        <div class="section-label section-label-desktop">Contacts and chats</div>
+        <div class="section-label section-label-desktop">Chats and contacts</div>
       {/if}
       {#each searchNameHits as hit ('conversation' in hit ? hit.conversation.id : hit.contact.id)}
         {#if 'conversation' in hit}
@@ -1097,8 +995,11 @@
         {/if}
       {/each}
     {:else}
-      {#each listConversations as conv (conv.id)}
-        {@render convRow(conv)}
+      {#each listConversations as conv, at (conv.id)}
+        {#if groupedView && (at === 0 || sectionOf(conv) !== sectionOf(listConversations[at - 1]))}
+          <div class="section-label section-label-desktop">{sectionOf(conv)}</div>
+        {/if}
+        {@render convRow(conv, undefined, at < 9 ? at + 1 : 0)}
       {/each}
     {/if}
 
@@ -1113,7 +1014,7 @@
     {#if searchMessageHits.length > 0}
       {#each searchMessageHits as hit, index (hit.message.id)}
         {#if index === 0 || hit.typo !== searchMessageHits[index - 1].typo}
-          <div class="section-label section-label-desktop">{hit.typo ? 'Similar spelling' : 'Messages'}</div>
+          <div class="section-label section-label-desktop">{hit.typo ? 'Similar' : 'Messages'}</div>
         {/if}
         {@const account = accountFor(hit.conversation.account_id)}
         {@const accountLabel = searchAcrossAccounts ? account?.name : undefined}
@@ -1124,14 +1025,30 @@
           style="--account-color: {accountColor(account)}"
           onclick={() => onsearchhit?.(hit)}
         >
+          <span class="avatar-wrap">
+            <span class="avatar" class:group={hit.conversation.conversation_type === 'group'} style="--h: {senderHue(displayTitle(hit.conversation))}">
+              {#if conversationAvatar(hit.conversation)}
+                <img class="avatar-img" src={conversationAvatar(hit.conversation) ?? ''} alt="" />
+              {:else}
+                {getInitials(displayTitle(hit.conversation))}
+              {/if}
+            </span>
+            {#if account}
+              <span class="network-badge" style="background: {channelColor?.(account.connector_id) ?? CONNECTOR_COLORS[account.connector_id] ?? '#888'}">
+                <NetworkIcon connectorId={account.connector_id} size={10} />
+              </span>
+            {/if}
+          </span>
+          <span class="search-hit-text">
           <span class="search-hit-head">
             <span class="search-hit-title">{listTitle(hit.conversation)}</span>
             {#if accountLabel}
               <span class="account-chip" title={accountLabel}>{accountLabel}</span>
             {/if}
-            <span class="search-hit-time">{formatTime(hit.message.timestamp, datetimeFormat)}</span>
+            <span class="search-hit-time">{shortTime(hit.message.timestamp)}</span>
           </span>
-          <span class="search-hit-body">{hit.matched_filename ? '📎 ' : ''}{matchPreview(hit)}</span>
+          <span class="search-hit-body">{hit.matched_filename ? '📎 ' : ''}{#each markMatch(matchPreview(hit)) as part}{#if part.hit}<mark>{part.text}</mark>{:else}{part.text}{/if}{/each}</span>
+          </span>
         </button>
       {/each}
     {/if}
@@ -1142,16 +1059,29 @@
       <div class="list-loading" role="status">{searchStage === 'mail' ? 'Searching the mail server…' : 'Searching…'}</div>
     {:else if searchQuery.trim() ? searchNameHits.length === 0 && searchMessageHits.length === 0 : !searchQuery && conversations.length === 0}
       <div class="empty">
+        {#if !searchQuery && !showArchived && accounts.length === 0}
+          <div class="welcome">
+            <div class="orbit" aria-hidden="true">
+              {#each ['messenger', 'whatsapp', 'telegram', 'zalo', 'instagram', 'workai'] as id (id)}
+                <span style="--c: {CONNECTOR_COLORS[id]}"><NetworkIcon connectorId={id} size={24} /></span>
+              {/each}
+            </div>
+            <h2>All your messages in one place</h2>
+            <p>Connect the apps you use. Messages stay on this computer.</p>
+            <button type="button" onclick={() => onaddaccount?.()}>Connect an account</button>
+          </div>
+        {:else}
         <div class="empty-icon">
           <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
             <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
           </svg>
         </div>
         {#if searchQuery}
-          <p>No matches</p>
+          <p>Nothing found. Try a shorter word.</p>
         {:else}
-          <p>{showArchived ? 'No archived chats' : 'No conversations yet'}</p>
-          <p class="hint">{showArchived ? 'Archived chats for this account will show up here' : 'Connect an account to get started'}</p>
+          <p>{showArchived ? 'No archived chats' : 'No chats yet'}</p>
+          <p class="hint">{showArchived ? 'Right-click a chat to archive it' : 'Connect an account in Settings'}</p>
+        {/if}
         {/if}
       </div>
     {/if}
@@ -2353,4 +2283,107 @@
       display: flex;
     }
   }
+
+  /* ---- Panel look: people carry the colour, the chrome stays quiet ---- */
+  .conv-list { background: radial-gradient(130% 260px at 20% -60px, #2c3858 0%, transparent 100%) var(--bg-panel); }
+  .bar { display: flex; align-items: center; gap: 6px; padding: 14px 12px 12px 14px; position: relative; z-index: 40; background: none; }
+  .bar .search { flex: 1; min-width: 0; height: 42px; border-radius: 14px; background: color-mix(in oklab, var(--bg-input) 80%, transparent); box-shadow: inset 0 0 0 1px var(--border-subtle); transition: box-shadow .15s, background .15s; }
+  .bar .search:focus-within { background: var(--bg-input); box-shadow: inset 0 0 0 1.5px var(--accent); }
+  .bar-btn { display: grid; place-items: center; width: 42px; height: 42px; border: 0; border-radius: 14px; background: transparent; color: var(--text-secondary); cursor: pointer; transition: background .15s, color .15s; }
+  .bar-btn:hover, .bar-btn[aria-expanded='true'] { background: var(--bg-hover); color: var(--text); }
+  .bar-btn:focus-visible, .archive-strip:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .apps { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 14px 10px; }
+  .apps button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-width: 44px; height: 34px; padding: 0 13px; border: 0; border-radius: 12px; background: var(--bg-hover); color: var(--text-secondary); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; transition: background .15s, color .15s; }
+  .apps button:hover { color: var(--text); background: var(--bg-active); }
+  .apps button.on { background: color-mix(in oklab, var(--net, var(--accent)) 62%, #18203a); color: #fff; }
+  .apps button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .archive-strip { margin: 0 14px 8px; padding: 9px 13px; border: 0; border-radius: 12px; background: var(--bg-hover); color: var(--text-secondary); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+  .conv-list .list { padding: 0 8px 12px; background: none; }
+  .list .conv-item { width: 100%; margin: 0 0 2px; padding: 10px 12px 10px 4px; min-height: 68px; gap: 11px; border-radius: 16px; transition: background .15s; }
+  .list .conv-item.unread { background: none; }
+  .list .conv-item:hover { background: var(--bg-hover); }
+  .list .conv-item:active { background: var(--bg-active); }
+  .list .conv-item.account-stripe::before, .list .search-hit-row.account-stripe::before { display: none; }
+  .list .conv-item:focus-visible, .list .search-hit-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .list .conv-item.selected { background: var(--bg-active); box-shadow: none; }
+  .slot { flex: 0 0 20px; display: grid; place-items: center; }
+  .slot kbd { border: 0; background: none; font: 500 12px/1 var(--font); font-variant-numeric: tabular-nums; color: var(--text-muted); }
+  .conv-item:hover .slot kbd { color: var(--text); }
+  .list .avatar { display: grid; place-items: center; width: 46px; height: 46px; font-size: 15px; font-weight: 600; border-radius: 50%; color: #fff; background: linear-gradient(150deg, oklch(0.62 0.115 var(--h, 260)), oklch(0.44 0.105 calc(var(--h, 260) + 28))); overflow: hidden; }
+  .list .avatar.group { border-radius: 15px; }
+  .list .network-badge { width: 19px; height: 19px; right: -4px; bottom: -4px; border: 2.5px solid var(--bg-panel); box-sizing: content-box; width: 17px; height: 17px; }
+  .list .conv-item:hover .network-badge { border-color: var(--bg-hover); }
+  .list .title { font-size: 15px; font-weight: 500; color: var(--text-secondary); }
+  .list .unread .title { font-weight: 600; color: var(--text); }
+  .list .preview { font-size: 13px; color: var(--text-muted); font-weight: 400; }
+  .list .unread .preview { color: var(--text-secondary); }
+  .list .time { font-size: 12px; color: var(--text-muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+  .list .unread .time { color: var(--accent); }
+  .list .unread.muted .time { color: var(--text-muted); }
+  .list .pin-icon { position: static; display: inline-flex; width: auto; height: auto; padding: 0; margin-left: auto; background: none; border: 0; box-shadow: none; color: var(--text-muted); }
+  .list .pin-icon + .time { margin-left: 0; }
+  .list .unread-badge { display: grid; place-items: center; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; background: var(--accent); color: var(--text-on-accent); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; animation: none; box-shadow: none; }
+  .list .muted .unread-badge { background: var(--bg-active); color: var(--text-secondary); }
+  .list .search-hit-row { display: flex; flex-direction: row; align-items: center; gap: 13px; padding: 9px 12px; border: 0; border-radius: 16px; }
+  .list .search-hit-row:hover { background: var(--bg-hover); }
+  .search-hit-text { flex: 1; min-width: 0; display: grid; gap: 3px; }
+  .list .search-hit-title { font-size: 14.5px; font-weight: 600; }
+  .list .search-hit-body { font-size: 13px; color: var(--text-secondary); }
+  .search-hit-body mark { padding: 0 2px; border-radius: 4px; background: var(--accent-muted); color: var(--accent-hover); }
+  .list .account-chip { display: none; }
+  .list .search-hit-time { margin-left: auto; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .list .title, .list .preview { letter-spacing: 0; }
+  .list .section-label { padding: 10px 12px 6px; text-transform: none; letter-spacing: 0; font-size: 13px; font-weight: 500; color: var(--text-muted); }
+  .new-menu { border-radius: 14px; box-shadow: 0 16px 40px #0008; }
+
+  .welcome { display: grid; justify-items: center; gap: 10px; padding: 64px 24px 0; text-align: center; }
+  .orbit { display: flex; margin-bottom: 18px; }
+  .orbit span { display: grid; place-items: center; width: 60px; height: 60px; margin: 0 -5px; border-radius: 20px; background: var(--c); color: #fff; box-shadow: 0 0 0 4px var(--bg-panel), 0 14px 30px -10px var(--c); }
+  .orbit span:nth-child(odd) { transform: translateY(8px) rotate(-5deg); }
+  .orbit span:nth-child(even) { transform: translateY(-6px) rotate(4deg); }
+  .welcome h2 { font-size: 21px; font-weight: 600; color: var(--text); letter-spacing: -0.01em; }
+  .welcome p { max-width: 30ch; font-size: 14px; line-height: 1.6; color: var(--text-secondary); }
+  .welcome button { margin-top: 12px; min-height: 44px; padding: 0 22px; border: 0; border-radius: 14px; background: var(--accent); color: var(--text-on-accent); font: 600 14.5px var(--font); cursor: pointer; transition: background .15s; }
+  .welcome button:hover { background: var(--accent-hover); }
+  .welcome button:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+  /* ---- Depth: the panel takes the colour of the picked app, unread chats stand on their own ---- */
+  .conv-list { background: radial-gradient(130% 300px at 20% -70px, color-mix(in oklab, var(--net, #4a62a0) 48%, var(--ink)) 0%, transparent 100%), linear-gradient(var(--deep-top), var(--deep-bottom)); }
+  .bar .search { box-shadow: inset 0 0 0 1px #ffffff12, var(--edge, none); }
+  .bar, .archive-strip { flex: none; }
+  .apps { flex: none; flex-wrap: nowrap; gap: 2px; margin: 0 12px 8px; padding: 5px; border-radius: 20px; background: #0d111c66; box-shadow: inset 0 0 0 1px #ffffff0f; overflow-x: auto; scrollbar-width: none; }
+  .apps button { flex: 1 0 auto; flex-direction: column; gap: 5px; min-width: 44px; height: auto; padding: 8px 2px 7px; border-radius: 16px; background: none; }
+  .apps button:hover { background: #ffffff0d; }
+  .apps button.on { background: color-mix(in oklab, var(--net, #7f94c4) 30%, var(--ink)); box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--net, #7f94c4) 55%, transparent); }
+  .app-tile { position: relative; display: grid; place-items: center; width: 32px; height: 32px; border-radius: 11px; background: linear-gradient(160deg, color-mix(in oklab, var(--net) 88%, #fff), var(--net)); color: #fff; box-shadow: 0 6px 14px -6px var(--net); }
+  .app-tile.all { background: linear-gradient(160deg, #56658a, #3a4767); box-shadow: none; }
+  .app-name { font-size: 11.5px; font-weight: 500; line-height: 1.2; }
+  .apps .on .app-name { font-weight: 600; }
+  /* Seven items still share one row at the panel's width. */
+  .apps.tight { gap: 0; margin: 0 8px 8px; }
+  .apps.tight button { min-width: 40px; }
+  .apps.tight .app-name { font-size: 10.5px; letter-spacing: -.01em; }
+  .app-count { position: absolute; top: -6px; right: -9px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--accent); color: var(--text-on-accent); font-size: 11px; font-weight: 600; line-height: 18px; text-align: center; font-variant-numeric: tabular-nums; box-shadow: 0 0 0 2.5px var(--ink); }
+  .conv-list .list { padding: 0 12px 16px; }
+  .list .section-label { padding: 12px 6px 6px; font-size: 12.5px; font-weight: 600; color: var(--text-secondary); }
+  .list .conv-item { margin-bottom: 4px; padding: 10px 12px 10px 6px; border-radius: 18px; }
+  .list .conv-item:hover { background: #ffffff0d; }
+  .list .conv-item.unread { background: linear-gradient(100deg, color-mix(in oklab, var(--account-color) 24%, var(--raised)), var(--raised) 75%); box-shadow: inset 0 0 0 1px #ffffff12; }
+  .list .conv-item.unread:hover { background: linear-gradient(100deg, color-mix(in oklab, var(--account-color) 32%, var(--raised-hover)), var(--raised-hover) 75%); }
+  .list .conv-item.unread.muted { background: none; box-shadow: none; }
+  .list .network-badge { border-color: var(--ink); }
+  .list .conv-item:hover .network-badge { border-color: var(--raised); }
+  .slot { flex-basis: 24px; }
+  .slot kbd { display: grid; place-items: center; width: 20px; height: 21px; border-radius: 6px; background: var(--keycap); color: var(--text-secondary); font-size: 11.5px; box-shadow: inset 0 -2px 0 #0d111c80, inset 0 1px 0 #ffffff14; transition: transform .1s, box-shadow .1s; }
+  .conv-item:hover .slot kbd { background: #35416390; }
+  .conv-item:active .slot kbd { transform: translateY(1px); box-shadow: inset 0 1px 0 #ffffff14; }
+  .list .avatar { box-shadow: var(--edge, none); }
+  .new-menu { background: var(--float); border-color: #ffffff14; padding: 6px; }
+  .new-menu button { border-radius: 10px; padding: 10px 12px; font-size: 13.5px; }
+  .new-menu button:hover { background: #ffffff12; }
+  @media (prefers-reduced-motion: reduce) { .slot kbd { transition: none; } }
+  .new-menu button { white-space: nowrap; }
+  .bar-btn { position: relative; }
+  .bar-muted, .app-muted { position: absolute; display: grid; place-items: center; width: 17px; height: 17px; border-radius: 50%; background: #3a4566; color: #e4eaf8; box-shadow: 0 0 0 2px var(--ink); }
+  .bar-muted { right: 1px; bottom: 1px; }
+  .app-muted { right: -5px; bottom: -4px; }
 </style>

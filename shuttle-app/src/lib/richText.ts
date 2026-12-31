@@ -1,4 +1,4 @@
-export type RichTextTarget = 'whatsapp' | 'telegram' | 'signal' | 'email' | 'messenger' | 'instagram' | string;
+export type RichTextTarget = 'whatsapp' | 'telegram' | 'signal' | 'email' | 'messenger' | 'instagram' | 'zalo' | string;
 
 const MARKS = {
   bold: ['**', '**'],
@@ -26,7 +26,7 @@ export function wrapSelection(
 }
 
 export function normalizeRichText(text: string, target: RichTextTarget): string {
-  if (target === 'messenger' || target === 'instagram') {
+  if (target === 'messenger' || target === 'instagram' || target === 'zalo') {
     return stripMarkup(text);
   }
   if (target === 'email') {

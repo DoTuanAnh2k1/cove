@@ -64,8 +64,8 @@
       <div class="gutter"></div>
       {#each columns as column (dayKey(column.day))}
         <div class="head" class:today={dayKey(column.day) === dayKey(new Date(now))}>
-          <span>{column.day.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric' })}</span>
-          <button type="button" class="add-day" aria-label="Add on {column.day.toLocaleDateString()}" onclick={(e) => onadd(dayKey(column.day), undefined, e.currentTarget)}>+</button>
+          <span>{column.day.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric' })}</span>
+          <button type="button" class="add-day" aria-label="Add on {column.day.toLocaleDateString('en-GB')}" onclick={(e) => onadd(dayKey(column.day), undefined, e.currentTarget)}>+</button>
           {#each column.whole as item (item.id)}
             <button type="button" class="chip" class:faded={item.done || item.response === 'declined'} style="--item-color:{itemColor(item)}" title={item.title} onclick={(e) => onpick(item, e.currentTarget)}>
               {item.title || '(No title)'}

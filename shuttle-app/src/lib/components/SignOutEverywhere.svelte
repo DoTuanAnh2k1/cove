@@ -36,17 +36,19 @@
   const explanation = $derived.by(() => {
     switch (network) {
       case 'whatsapp':
-        return 'Shuttle unlinks this computer as a linked device on WhatsApp, then deletes its own copy of the login. Your phone stays signed in.';
+        return 'Cove unlinks this computer as a linked device on WhatsApp, then deletes its own copy of the login. Your phone stays signed in.';
       case 'telegram':
-        return 'Shuttle asks Telegram to end this app\u2019s login, then deletes its own copy. Your phone stays signed in unless you also choose to sign out your other sessions below.';
+        return 'Cove asks Telegram to end this app\u2019s login, then deletes its own copy. Your phone stays signed in unless you also choose to sign out your other sessions below.';
       case 'instagram':
-        return 'Shuttle asks Instagram to end this login, then deletes its own copy. Instagram cannot confirm that a copy of the login taken earlier stops working, so check Meta Accounts Center too.';
+        return 'Cove asks Instagram to end this login, then deletes its own copy. Instagram cannot confirm that a copy of the login taken earlier stops working, so check Meta Accounts Center too.';
       case 'messenger':
-        return 'Shuttle asks Facebook to end this login, then deletes its own copy. Facebook cannot confirm that a copy of the login taken earlier stops working, so check Meta Accounts Center too.';
+        return 'Cove asks Facebook to end this login, then deletes its own copy. Facebook cannot confirm that a copy of the login taken earlier stops working, so check Meta Accounts Center too.';
+      case 'zalo':
+        return 'Cove asks Zalo to end this login, then deletes its own copy. Your phone stays signed in. Zalo cannot confirm that a copy of the login taken earlier stops working, so check the login list in Zalo\u2019s settings too.';
       case 'email':
-        return 'Shuttle removes your saved login from this computer. Revoke access or rotate the app password at your mail provider to end remote access.';
+        return 'Cove removes your saved login from this computer. Revoke access or rotate the app password at your mail provider to end remote access.';
       default:
-        return 'Shuttle asks the network to end this login, then deletes its own copy.';
+        return 'Cove asks the network to end this login, then deletes its own copy.';
     }
   });
 

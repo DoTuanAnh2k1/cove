@@ -23,7 +23,8 @@ Shuttle integrates with separate connector backends (GOWA, TDLib, signal-cli, Py
 | signal-cli | GPL-3.0 | downloaded on demand when adding Signal |
 | Embedded CPython (python-build-standalone) | MPL-2.0 / PSF | downloaded on demand when needed |
 | GOWA / TDLib | MIT / BSL-1.0 | downloaded on demand when adding WhatsApp / Telegram |
-| fbchat, instagrapi | BSD-3-Clause / MIT | downloaded on demand (Messenger / Instagram) |
+| mautrix-meta, whatsmeow | AGPL-3.0 / MPL-2.0 | yes, in the Messenger and Instagram connectors |
+| zca-go | MIT | yes, in the Zalo connector |
 | ntgcalls | LGPL-3.0 | downloaded on demand when adding Telegram; loaded by the connector process, not linked into the app |
 
 Full credits: [ATTRIBUTION.md](../ATTRIBUTION.md) and **Settings → Attributions** in the app.

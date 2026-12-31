@@ -77,7 +77,12 @@ export interface Conversation {
   account_id: string;
   remote_id: string;
   contact_id: string | null;
+  /** The name to show: the nickname when there is one. */
   title: string;
+  /** The user's own name for this chat, kept on this device. */
+  nickname?: string | null;
+  /** The network's name, only when a nickname replaces it. */
+  network_title?: string | null;
   conversation_type: 'direct' | 'group' | 'channel';
   unread_count: number;
   last_message_at: string | null;
@@ -925,6 +930,8 @@ export interface ConversationPatch {
   clear_notify?: boolean;
   send_receipts?: boolean;
   clear_receipts?: boolean;
+  /** Empty removes it. */
+  nickname?: string;
   /** Replaces the chat's overrides (all unset = use the account's choice). */
   auto_download?: AutoDownloadPrefs;
 }
@@ -948,6 +955,8 @@ export const CONNECTOR_COLORS: Record<string, string> = {
   telegram: '#2AABEE',
   signal: '#3A76F0',
   messenger: '#0084FF',
+  zalo: '#0068FF',
+  workai: '#7C3AED',
   instagram: '#E1306C',
   slack: '#4A154B',
   discord: '#5865F2',
@@ -959,12 +968,14 @@ export const CONNECTOR_ICONS: Record<string, string> = {
   telegram: 'T',
   signal: 'S',
   messenger: 'M',
+  zalo: 'Z',
+  workai: 'AI',
   instagram: 'I',
 };
 
 export const THEME_PRESETS = [
   { id: 'cmlhfpjhw000004l4f4ax3m7z', label: 'Light Green (tweakcn)' },
-  { id: 'shuttle', label: 'Shuttle' },
+  { id: 'shuttle', label: 'Cove' },
   { id: 'zinc', label: 'Zinc' },
   { id: 'ocean', label: 'Ocean' },
   { id: 'twilight', label: 'Twilight' },

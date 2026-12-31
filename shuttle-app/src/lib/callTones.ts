@@ -8,7 +8,7 @@
  * `primeCallAudio()` on the first user gesture (and on every call button).
  */
 
-import { getCallAudioContext } from './callMedia';
+import { getCallAudioContext, holdCallAudio } from './callMedia';
 
 export type CallToneKind = 'incoming' | 'outgoing';
 
@@ -148,6 +148,7 @@ export function setCallTone(kind: CallToneKind | null): void {
   if (kind === currentKind) return;
   currentKind = kind;
   stopToneNodes();
+  holdCallAudio('tone', kind !== null);
   if (kind && typeof window !== 'undefined') startTone(kind);
 }
 

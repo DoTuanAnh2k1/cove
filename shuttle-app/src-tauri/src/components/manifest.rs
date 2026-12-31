@@ -47,6 +47,10 @@ impl Manifest {
     }
 }
 
+/// The published set of native libraries this build uses. Upstream has none for every version
+/// (0.12.0 is missing), and the connector scripts come from this build, so the two are separate.
+pub const COMPONENTS_VERSION: &str = "0.11.0";
+
 pub fn manifest_url() -> Option<String> {
     // Unit tests never read the published manifest: its contents change with every release.
     let base = if cfg!(test) {
@@ -58,7 +62,7 @@ pub fn manifest_url() -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let version = env!("CARGO_PKG_VERSION");
+    let version = COMPONENTS_VERSION;
     Some(format!(
         "{}/v{}/manifest.json",
         trimmed.trim_end_matches('/'),

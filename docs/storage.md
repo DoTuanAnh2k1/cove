@@ -35,8 +35,9 @@ shuttle/
 │   ├── whatsapp/<account>/  # sync-state.json: backfilled chats, per-chat cursors, imported history dumps
 │   ├── telegram/<account>/  # TDLib database + files
 │   ├── signal/<account>/    # signal-cli config
-│   ├── messenger/<account>/ # fbchat session cookies (0600)
-│   ├── instagram/<account>/ # instagrapi session (0600)
+│   ├── messenger/<account>/ # session.enc (login) and messenger.db (SQLCipher), sealed
+│   ├── instagram/<account>/ # session.enc (login) and instagram.db (SQLCipher), sealed
+│   ├── zalo/<account>/      # session.enc (login) and zalo.db (SQLCipher), sealed
 │   └── email/<account>/     # session.enc (mail sync index) and send-journal.enc (recent sends), sealed
 ├── gowa/                    # WhatsApp GOWA process state + WhatsApp session DB
 ├── cache/
@@ -186,7 +187,7 @@ After a restore from another install, `secrets/restore-previous-key.enc` holds t
 - Linux without a running Secret Service (or any system with no credential store) falls back to a **0600 JSON file**, which is permission-protected, not encrypted, and logs one warning per account. A locked or failing keyring is reported as an error and never triggers the fallback.
 - `gowa/storages` is `0700` and its files are `0600` on Linux and macOS. History dumps are deleted once every import pass has read them; a dump that could not be read stays for the retry.
 - Backups stream into the `age` encryptor with no plaintext archive on disk and leave out process state (`*.pid`, `*.lock`, sockets, `gowa/runtime.json`). Restore refuses absolute paths, `..` and links.
-- `fbchat` and `instagrapi` talk to **unofficial private APIs**. Session cookies are as sensitive as a password; treat those accounts as higher risk than TDLib / IMAP.
+- The Messenger, Instagram and Zalo connectors talk to **unofficial private APIs**. Session cookies are as sensitive as a password; treat those accounts as higher risk than TDLib / IMAP.
 - `signal-cli` is **GPL-3.0** and unofficial. Release builds bundle it as a sidecar; see [licensing.md](licensing.md) and [ATTRIBUTION.md](../ATTRIBUTION.md).
 - Telegram uses Shuttle's own `api_id` / `api_hash` (`TELEGRAM_API_ID` / `TELEGRAM_API_HASH` in `.env`, or baked into release builds by CI); users are not asked for one.
 - Restore only unpacks into `restore-staged/` and a journalled step applies it at the next start, before any store opens, so a restart is required and a crash mid-apply is finished on the following start (there is no rollback to the old data).

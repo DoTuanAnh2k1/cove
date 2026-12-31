@@ -60,7 +60,8 @@ pub struct PerformanceConfig {
     #[serde(default = "default_true")]
     pub low_memory_webview: bool,
     /// Destroy the main window's WebView once it has sat hidden in the tray, so its renderer
-    /// process exits. Showing the window again rebuilds it. On by default.
+    /// process exits and most of the app's memory comes back. Showing the window again rebuilds
+    /// it, which takes a moment, so it only happens after a long while.
     #[serde(default = "default_true")]
     pub unload_hidden_window: bool,
     /// How long it stays hidden before that happens, in seconds.
@@ -205,6 +206,22 @@ fn default_channel_styles() -> HashMap<String, ChannelStyle> {
         },
     );
     m.insert(
+        "zalo".into(),
+        ChannelStyle {
+            tag: Some("#0068FF".into()),
+            background: None,
+            font: None,
+        },
+    );
+    m.insert(
+        "workai".into(),
+        ChannelStyle {
+            tag: Some("#7C3AED".into()),
+            background: None,
+            font: None,
+        },
+    );
+    m.insert(
         "instagram".into(),
         ChannelStyle {
             tag: Some("#E1306C".into()),
@@ -248,10 +265,10 @@ fn system_scheme() -> String {
     "light".into()
 }
 fn default_theme() -> String {
-    "cmlhfpjhw000004l4f4ax3m7z".into()
+    "shuttle".into()
 }
 fn default_datetime_format() -> String {
-    "12h_full".into()
+    "24h_full".into()
 }
 fn default_font_scale() -> f64 {
     1.0
@@ -260,7 +277,7 @@ fn default_font_scale() -> f64 {
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
-            color_scheme: system_scheme(),
+            color_scheme: "dark".into(),
             theme_id: default_theme(),
             datetime_format: default_datetime_format(),
             font_scale: default_font_scale(),
@@ -355,7 +372,7 @@ fn default_true() -> bool {
     true
 }
 fn default_unload_hidden_after_secs() -> u32 {
-    120
+    600
 }
 fn default_quiet_start() -> String {
     "22:00".into()
@@ -503,17 +520,29 @@ fn load_keys(data_dir: &Path, cfg: &mut AppConfig) {
     cfg.integrations.giphy_api_key = get("giphy_api_key");
 }
 
+/// Every save writes all settings, so one nobody touched is stored with the default of its day.
+/// Unloading used to be off with a wait of 120 seconds; that pair now means "never chosen".
+fn with_new_defaults(mut cfg: AppConfig) -> AppConfig {
+    if !cfg.performance.unload_hidden_window && cfg.performance.unload_hidden_after_secs == 120 {
+        cfg.performance = PerformanceConfig {
+            low_memory_webview: cfg.performance.low_memory_webview,
+            ..PerformanceConfig::default()
+        };
+    }
+    cfg
+}
+
 fn load_config(db: &Database, legacy_path: &Path) -> AppConfig {
     if let Ok(Some(json)) = db.get_app_setting("config") {
         if let Ok(cfg) = serde_json::from_str(&json) {
-            return cfg;
+            return with_new_defaults(cfg);
         }
     }
     if legacy_path.exists() {
         if let Ok(json) = std::fs::read_to_string(legacy_path) {
             if let Ok(cfg) = serde_json::from_str::<AppConfig>(&json) {
                 let _ = db.set_app_setting("config", &json);
-                return cfg;
+                return with_new_defaults(cfg);
             }
         }
     }
@@ -528,6 +557,18 @@ fn load_config(db: &Database, legacy_path: &Path) -> AppConfig {
 #[cfg(test)]
 mod media_config_tests {
     use super::*;
+
+    #[test]
+    fn unloading_follows_its_new_default_unless_it_was_chosen() {
+        let load = |on: bool, secs: u32| {
+            let json = format!(r#"{{"performance":{{"unload_hidden_window":{on},"unload_hidden_after_secs":{secs}}}}}"#);
+            let kept = with_new_defaults(serde_json::from_str(&json).unwrap()).performance;
+            (kept.unload_hidden_window, kept.unload_hidden_after_secs)
+        };
+        assert_eq!(load(false, 120), (true, 600));
+        assert_eq!(load(false, 600), (false, 600));
+        assert_eq!(load(true, 120), (true, 120));
+    }
 
     #[test]
     fn media_defaults_keep_sixty_days_and_save_to_documents() {

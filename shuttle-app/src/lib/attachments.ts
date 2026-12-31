@@ -23,6 +23,8 @@ export interface PendingAttachment {
   data_base64: string;
   /** A `data:` URL for an image, so the bar shows the picture without an extra read. */
   preview: string | null;
+  /** A video's address while it waits to be sent, to show its first picture. */
+  clip?: string;
 }
 
 /** Extensions the platforms leave with an empty mime type, so the file still classifies. */

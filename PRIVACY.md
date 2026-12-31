@@ -1,6 +1,6 @@
 # Privacy policy
 
-Last updated: 2026-12-29. See also the [website privacy policy](https://smsheese.github.io/shuttle/privacy.html).
+Last updated: 2026-12-31. This is the policy of Shuttle, which Cove is based on. A Cove build you make yourself has no PostHog key, so the anonymous diagnostics described below go nowhere even when switched on.
 
 Shuttle is a local-first desktop app. Your messages, contacts and sessions stay on your computer. The project has no server that receives your chats and no account system. This page lists every case where data leaves your machine, who receives it and how to turn it off.
 

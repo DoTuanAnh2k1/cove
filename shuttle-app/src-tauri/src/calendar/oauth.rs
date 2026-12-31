@@ -104,13 +104,13 @@ async fn answer(mut stream: TcpStream, state: &str) -> Option<Result<String, Str
     let (status, message) = match &outcome {
         Redirect::Code(_) => (
             "200 OK",
-            "Signed in. You can close this tab and return to Shuttle.",
+            "Signed in. You can close this tab and return to Cove.",
         ),
         Redirect::Denied(_) => ("200 OK", "Sign-in was cancelled. You can close this tab."),
         Redirect::Ignore => ("404 Not Found", "Nothing here."),
     };
     let body = format!(
-        "<!doctype html><meta charset=utf-8><title>Shuttle</title><body style=\"font-family:system-ui;padding:3rem\"><p>{message}</p>"
+        "<!doctype html><meta charset=utf-8><title>Cove</title><body style=\"font-family:system-ui;padding:3rem\"><p>{message}</p>"
     );
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",

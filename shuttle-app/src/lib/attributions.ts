@@ -130,18 +130,18 @@ export const ATTRIBUTION_SECTIONS: AttributionSection[] = [
         notes: 'Source must remain available when redistributed. See licenses/signal-cli-GPL-3.0.txt in the app bundle.',
       },
       {
-        name: 'fbchat',
-        role: 'Messenger (unofficial API)',
-        license: 'BSD-3-Clause',
-        url: 'https://github.com/fbchat-dev/fbchat',
-        notes: 'Unofficial Meta API — use at your own risk',
+        name: 'zca-go',
+        role: 'Zalo connector library (unofficial API)',
+        license: 'MIT',
+        url: 'https://github.com/panoti/zca-go',
+        notes: 'Unofficial Zalo API. Use at your own risk.',
       },
       {
-        name: 'instagrapi',
-        role: 'Instagram DMs (unofficial API)',
-        license: 'MIT',
-        url: 'https://github.com/subzeroid/instagrapi',
-        notes: 'Unofficial Meta API — use at your own risk',
+        name: 'mautrix-meta',
+        role: 'Messenger and Instagram connector library (unofficial API)',
+        license: 'AGPL-3.0-or-later',
+        url: 'https://github.com/mautrix/meta',
+        notes: 'Unofficial Meta API. Use at your own risk. Encrypted Messenger chats go through whatsmeow (MPL-2.0).',
       },
       {
         name: 'Pimalaya IO',
@@ -154,4 +154,4 @@ export const ATTRIBUTION_SECTIONS: AttributionSection[] = [
 ];
 
 export const TRADEMARK_NOTICE =
-  'WhatsApp, Telegram, Signal, Messenger, Instagram, Facebook, Google, Microsoft, and other network names/logos are trademarks of their respective owners. Shuttle is an independent project and is not affiliated with or endorsed by those companies. It connects through third-party connectors, most of them unofficial. A network may limit, suspend or ban accounts that use them, and you connect accounts at your own risk.';
+  'WhatsApp, Telegram, Signal, Messenger, Instagram, Facebook, Zalo, Google, Microsoft, and other network names/logos are trademarks of their respective owners. Shuttle is an independent project and is not affiliated with or endorsed by those companies. It connects through third-party connectors, most of them unofficial. A network may limit, suspend or ban accounts that use them, and you connect accounts at your own risk.';

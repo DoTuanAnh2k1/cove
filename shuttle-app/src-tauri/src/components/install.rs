@@ -255,7 +255,7 @@ pub fn swap_in_dir(staged: &Path, dest: &Path) -> Result<(), String> {
     if replacing {
         fs::rename(dest, &previous).map_err(|e| {
             format!(
-                "Could not replace {} with a new build while it is in use; quit and reopen Shuttle to retry: {e}",
+                "Could not replace {} with a new build while it is in use; quit and reopen Cove to retry: {e}",
                 dest.display()
             )
         })?;

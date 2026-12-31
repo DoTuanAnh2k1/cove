@@ -6,5 +6,4 @@
 # PyPI has none for macOS Intel. It is deliberately not listed here: requiring it would break
 # `pip install -r` on platforms without a wheel, and Telegram works without calls.
 
-fbchat>=1.9.7,<2
-instagrapi>=3.2.25
+# The other connectors need nothing beyond the standard library.

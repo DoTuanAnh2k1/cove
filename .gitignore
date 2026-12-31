@@ -81,3 +81,36 @@ progress.json
 
 # Accidental local media dumps under the repo root (account UUID dirs)
 /[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-*/
+
+# AI assistants and code indexes: personal, never part of the project
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+.agents/
+.codex/
+.gemini/
+.aider*
+.lessons
+.codegraph/
+.graft/
+.mcp.json
+
+# Sessions, keys and message data must never be committed
+*.db
+*.db-wal
+*.db-shm
+*.enc
+*.pem
+*.key
+*.p12
+secrets/
+media_cache/
+
+# Built programs
+hop-thu
+hop-thu-*
+__debug_bin*
+*.test
+coverage/
+*.tsbuildinfo

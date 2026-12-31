@@ -365,7 +365,7 @@ pub fn format_email_for_chat(mail: &ForwardEmail, connector_id: &str) -> String 
             }
             (lines.join("\n"), 2000usize)
         }
-        "messenger" | "instagram" => {
+        "messenger" | "instagram" | "zalo" => {
             let mut lines = vec![format!("Fwd: {subject}")];
             if !mail.from.is_empty() {
                 lines.push(format!("From: {}", mail.from));

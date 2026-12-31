@@ -67,6 +67,7 @@ export function mediaPathFromMessage(msg: Message): string | null {
 
 export async function resolveMediaUrl(msg: Message): Promise<string | null> {
   const path = mediaPathFromMessage(msg);
+  if (path && !isTauri()) return path;
   if (path && isTauri()) {
     try {
       return await readMessageMedia(path);

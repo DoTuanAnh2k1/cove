@@ -94,7 +94,9 @@ pub fn migrate_catalog(conn: &Connection) -> rusqlite::Result<()> {
             ('telegram', 'Telegram', '1.0.0'),
             ('signal', 'Signal', '1.0.0'),
             ('messenger', 'Messenger', '1.0.0'),
+            ('zalo', 'Zalo', '1.0.0'),
             ('instagram', 'Instagram', '1.0.0'),
+            ('workai', 'WorkAI', '1.0.0'),
             ('email', 'Email', '1.0.0');
 
         INSERT OR IGNORE INTO workspaces (id, name, builtin, sort_order) VALUES
@@ -268,6 +270,8 @@ pub fn migrate_inbox(conn: &Connection) -> rusqlite::Result<()> {
     add_column(conn, "conversations", "notes TEXT NOT NULL DEFAULT ''")?;
     add_column(conn, "conversations", "notify_enabled INTEGER")?;
     add_column(conn, "conversations", "send_receipts INTEGER")?;
+    // The name the user gave this chat. It never leaves this device.
+    add_column(conn, "conversations", "nickname TEXT")?;
     // Per-chat auto-download overrides, same JSON shape; a missing key = inherit the account.
     add_column(conn, "conversations", "auto_download TEXT")?;
     add_column(conn, "messages", "starred INTEGER NOT NULL DEFAULT 0")?;

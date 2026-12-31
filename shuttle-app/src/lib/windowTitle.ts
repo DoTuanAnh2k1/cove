@@ -1,6 +1,6 @@
 /** The native window title: the unread count in front when there is one, then the app name. */
 export function windowTitle(version: string, unread: number): string {
-  return `${unread > 0 ? `(${unread}) ` : ''}Shuttle ${version}`;
+  return `${unread > 0 ? `(${unread}) ` : ''}Cove ${version}`;
 }
 
 let unreadCount = 0;

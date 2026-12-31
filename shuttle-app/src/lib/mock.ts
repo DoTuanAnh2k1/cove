@@ -40,6 +40,7 @@ import type {
   Translation,
   Workspace,
 } from './types';
+import { DEMO_ACCOUNTS, DEMO_CONVERSATIONS, DEMO_MESSAGES } from './demoData';
 import { offeredActions, withMyReaction } from './messageActions';
 import { captionText, mediaFilename } from './messageMedia';
 
@@ -55,216 +56,7 @@ const DEMO_STICKER =
     '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160"><g fill="none" stroke="#e11d48" stroke-width="9" stroke-linecap="round"><path d="M46 118c22-4 40-22 44-44"/><path d="M56 58l-6 14M88 46l-2 16M108 62l-12 10"/></g><circle cx="44" cy="120" r="19" fill="#f59e0b"/><circle cx="116" cy="118" r="9" fill="#22d3ee"/><circle cx="98" cy="96" r="6" fill="#a855f7"/></svg>'
   );
 
-const DEMO_ACCOUNTS: Account[] = [
-  {
-    id: 'wa-1',
-    connector_id: 'whatsapp',
-    name: 'WhatsApp Work',
-    identity: '+1 555-0100',
-    status: 'connected',
-    metadata: {},
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-  },
-  {
-    id: 'tg-1',
-    connector_id: 'telegram',
-    name: 'Telegram Personal',
-    identity: '@alexdev',
-    status: 'connected',
-    metadata: {},
-    created_at: new Date().toISOString(),
-    updated_at: new Date().toISOString(),
-  },
-];
 
-const DEMO_CONVERSATIONS: Conversation[] = [
-  {
-    id: 'c1',
-    account_id: 'wa-1',
-    remote_id: 'r1',
-    contact_id: null,
-    title: 'Sarah Chen',
-    conversation_type: 'direct',
-    unread_count: 2,
-    last_message_at: new Date(Date.now() - 600000).toISOString(),
-    last_message_preview: 'See you tomorrow! 🎉',
-    last_message_from_me: true,
-    pinned: true,
-    archived: false,
-    muted: false,
-    metadata: {},
-  },
-  {
-    id: 'c2',
-    account_id: 'wa-1',
-    remote_id: 'r2',
-    contact_id: null,
-    title: 'Design Team',
-    conversation_type: 'group',
-    unread_count: 5,
-    last_message_at: new Date(Date.now() - 7200000).toISOString(),
-    last_message_preview: 'Updated the mockups in Figma',
-    last_message_from_me: false,
-    last_message_sender_id: 'alex@s.whatsapp.net',
-    last_message_sender_name: 'Alex Rivera',
-    pinned: false,
-    archived: false,
-    muted: false,
-    metadata: {},
-  },
-  {
-    id: 'c3',
-    account_id: 'tg-1',
-    remote_id: 'r3',
-    contact_id: null,
-    title: 'Mom',
-    conversation_type: 'direct',
-    unread_count: 1,
-    last_message_at: new Date(Date.now() - 18000000).toISOString(),
-    last_message_preview: "Don't forget to call grandma this weekend ❤️",
-    last_message_from_me: false,
-    pinned: false,
-    archived: false,
-    muted: false,
-    metadata: {},
-  },
-  {
-    id: 'c4',
-    account_id: 'tg-1',
-    remote_id: 'r4',
-    contact_id: null,
-    title: 'Rust Developers',
-    conversation_type: 'group',
-    unread_count: 12,
-    last_message_at: new Date(Date.now() - 86400000).toISOString(),
-    last_message_preview: 'New async patterns discussion thread',
-    last_message_from_me: false,
-    last_message_sender_id: '+14155550123',
-    last_message_sender_name: null,
-    pinned: false,
-    archived: false,
-    muted: false,
-    metadata: {},
-  },
-  {
-    id: 'c5',
-    account_id: 'wa-1',
-    remote_id: 'r5',
-    contact_id: null,
-    title: 'James Park',
-    conversation_type: 'direct',
-    unread_count: 0,
-    last_message_at: new Date(Date.now() - 172800000).toISOString(),
-    last_message_preview: 'Thanks for the intro!',
-    last_message_from_me: true,
-    pinned: false,
-    archived: false,
-    muted: false,
-    metadata: {},
-  },
-  {
-    id: 'c6',
-    account_id: 'wa-1',
-    remote_id: 'r6@g.us',
-    contact_id: null,
-    title: 'Rent Appartment Riyadh',
-    conversation_type: 'group',
-    unread_count: 3,
-    last_message_at: new Date(Date.now() - 3600000).toISOString(),
-    last_message_preview: 'Maintenance visit on Thursday at 10:00',
-    last_message_from_me: false,
-    last_message_sender_id: '15550123456@s.whatsapp.net',
-    last_message_sender_name: 'Building Manager',
-    pinned: false,
-    archived: false,
-    muted: false,
-    // Only admins may post here and this account is not one: the composer is locked.
-    metadata: { announce_only: true, self_is_admin: false },
-  },
-  // Places where WhatsApp only gave a label, to check the UI never prints one when a real
-  // name is known, and prints a neutral label when it is not.
-  {
-    id: 'g1',
-    account_id: 'wa-1',
-    remote_id: '120363040000000001@g.us',
-    contact_id: null,
-    title: 'Group',
-    conversation_type: 'group',
-    unread_count: 0,
-    last_message_at: new Date(Date.now() - 9000000).toISOString(),
-    last_message_preview: 'Handover notes are in the shared folder',
-    last_message_from_me: false,
-    pinned: false,
-    archived: false,
-    muted: false,
-    metadata: { names: { subject: 'Villa Owners' } },
-  },
-  {
-    id: 'g2',
-    account_id: 'wa-1',
-    remote_id: '120363040000000002@g.us',
-    contact_id: null,
-    title: 'Group',
-    conversation_type: 'group',
-    unread_count: 0,
-    last_message_at: new Date(Date.now() - 30000000).toISOString(),
-    last_message_preview: 'Anyone still in the building?',
-    last_message_from_me: false,
-    pinned: false,
-    archived: false,
-    muted: false,
-    metadata: {},
-  },
-  {
-    id: 'ch1',
-    account_id: 'wa-1',
-    remote_id: '120363040000000003@newsletter',
-    contact_id: null,
-    title: 'Channel',
-    conversation_type: 'channel',
-    unread_count: 3,
-    last_message_at: new Date(Date.now() - 1800000).toISOString(),
-    last_message_preview: 'Shuttle 0.5 is out with a faster inbox',
-    last_message_from_me: false,
-    pinned: false,
-    archived: false,
-    muted: false,
-    metadata: { names: { subject: 'Shuttle News' } },
-  },
-  {
-    id: 'ch2',
-    account_id: 'wa-1',
-    remote_id: '120363040000000004@newsletter',
-    contact_id: null,
-    title: 'Newsletter 120363040000000004',
-    conversation_type: 'channel',
-    unread_count: 0,
-    last_message_at: new Date(Date.now() - 7200000).toISOString(),
-    last_message_preview: 'This week: type scales that hold up',
-    last_message_from_me: false,
-    pinned: false,
-    archived: false,
-    muted: false,
-    metadata: { names: { subject: 'Design Digest' } },
-  },
-  {
-    id: 'ch3',
-    account_id: 'wa-1',
-    remote_id: '120363040000000005@newsletter',
-    contact_id: null,
-    title: 'Newsletter 120363040000000005',
-    conversation_type: 'channel',
-    unread_count: 0,
-    last_message_at: new Date(Date.now() - 90000000).toISOString(),
-    last_message_preview: 'Restock day is Friday',
-    last_message_from_me: false,
-    pinned: false,
-    archived: false,
-    muted: false,
-    metadata: {},
-  },
-];
 
 /** Inline pictures for the mock statuses, so a preview shows without a real media file. */
 function demoShot(from: string, to: string, label: string): string {
@@ -282,596 +74,8 @@ function demoShot(from: string, to: string, label: string): string {
   return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
 }
 
-const DEMO_STATUSES: StatusItem[] = [
-  {
-    account_id: 'wa-1',
-    sender_id: 'r1',
-    sender_name: 'Sarah Chen',
-    timestamp: new Date(Date.now() - 10800000).toISOString(),
-    media_type: 'image',
-    count: 2,
-    posts: [
-      {
-        id: 'sp-sarah-1',
-        media_type: 'image',
-        text: 'Sunrise over the bay',
-        timestamp: new Date(Date.now() - 10800000).toISOString(),
-        thumbnail_path: demoShot('#f59e0b', '#be123c', 'Sunrise'),
-      },
-      {
-        id: 'sp-sarah-2',
-        media_type: 'text',
-        text: 'Same place, ten minutes later',
-        timestamp: new Date(Date.now() - 10400000).toISOString(),
-      },
-    ],
-  },
-  {
-    account_id: 'wa-1',
-    sender_id: 'r9',
-    sender_name: 'Alex Rivera',
-    timestamp: new Date(Date.now() - 7200000).toISOString(),
-    media_type: 'image',
-    count: 1,
-    posts: [
-      {
-        id: 'sp-alex-1',
-        media_type: 'image',
-        text: 'Studio wall',
-        timestamp: new Date(Date.now() - 7200000).toISOString(),
-        thumbnail_path: demoShot('#0ea5e9', '#1e3a8a', 'Studio'),
-      },
-    ],
-  },
-  {
-    account_id: 'wa-1',
-    sender_id: 'r10',
-    sender_name: 'Priya Shah',
-    timestamp: new Date(Date.now() - 5400000).toISOString(),
-    media_type: 'text',
-    count: 1,
-    posts: [
-      {
-        id: 'sp-priya-1',
-        media_type: 'text',
-        text: 'Shipping the new build tonight',
-        timestamp: new Date(Date.now() - 5400000).toISOString(),
-      },
-    ],
-  },
-  {
-    account_id: 'wa-1',
-    sender_id: 'r11',
-    sender_name: 'Maya Okafor',
-    timestamp: new Date(Date.now() - 3600000).toISOString(),
-    media_type: 'text',
-    count: 1,
-    posts: [
-      {
-        id: 'sp-maya-1',
-        media_type: 'text',
-        text: 'https://www.instagram.com/reel/CxYzAbCdEf/',
-        timestamp: new Date(Date.now() - 3600000).toISOString(),
-        link_preview: {
-          url: 'https://www.instagram.com/reel/CxYzAbCdEf/',
-          title: 'Behind the scenes at the studio',
-          thumbnail_path: demoShot('#7c3aed', '#db2777', 'Reel'),
-        },
-      },
-    ],
-  },
-  {
-    account_id: 'wa-1',
-    sender_id: 'r12',
-    sender_name: 'Omar Haddad',
-    timestamp: new Date(Date.now() - 2400000).toISOString(),
-    media_type: 'text',
-    count: 1,
-    posts: [
-      {
-        id: 'sp-omar-1',
-        media_type: 'text',
-        text: 'https://www.facebook.com/watch?v=1098765432',
-        timestamp: new Date(Date.now() - 2400000).toISOString(),
-        link_preview: {
-          url: 'https://www.facebook.com/watch?v=1098765432',
-          title: null,
-          thumbnail_path: null,
-        },
-      },
-    ],
-  },
-  {
-    account_id: 'tg-1',
-    sender_id: 'r3',
-    sender_name: 'Mom',
-    timestamp: new Date(Date.now() - 1800000).toISOString(),
-    media_type: 'text',
-    count: 1,
-    posts: [
-      {
-        id: 'sp-mom-1',
-        media_type: 'text',
-        text: '❤️',
-        timestamp: new Date(Date.now() - 1800000).toISOString(),
-      },
-    ],
-  },
-];
+const DEMO_STATUSES: StatusItem[] = [];
 
-const DEMO_MESSAGES: Record<string, Message[]> = {
-  c1: [
-    {
-      id: 'm1',
-      conversation_id: 'c1',
-      remote_id: 'rm1',
-      sender_id: null,
-      sender_name: 'Sarah Chen',
-      direction: 'inbound',
-      body: 'Hey! Are we still on for lunch tomorrow?',
-      timestamp: new Date(Date.now() - 14400000).toISOString(),
-      status: 'delivered',
-      metadata: {},
-    },
-    {
-      id: 'm1b',
-      conversation_id: 'c1',
-      remote_id: 'rm1b',
-      sender_id: null,
-      sender_name: 'Sarah Chen',
-      direction: 'inbound',
-      body: 'I was thinking that new Thai place on 5th — heard great things',
-      timestamp: new Date(Date.now() - 14340000).toISOString(),
-      status: 'delivered',
-      metadata: {},
-    },
-    {
-      id: 'm2',
-      conversation_id: 'c1',
-      remote_id: 'rm2',
-      sender_id: null,
-      sender_name: 'You',
-      direction: 'outbound',
-      body: 'Yes! How about 12:30?',
-      timestamp: new Date(Date.now() - 10800000).toISOString(),
-      status: 'read',
-      metadata: { reply_to: { remote_id: 'rm1b' } },
-      reply: {
-        remote_id: 'rm1b',
-        message_id: 'm1b',
-        sender_name: 'Sarah Chen',
-        from_me: false,
-        snippet: 'I was thinking that new Thai place on 5th — heard great things',
-        available: true,
-      },
-    },
-    {
-      id: 'm2b',
-      conversation_id: 'c1',
-      remote_id: 'rm2b',
-      sender_id: null,
-      sender_name: 'You',
-      direction: 'outbound',
-      body: 'The usual spot works too if you prefer something closer',
-      timestamp: new Date(Date.now() - 10740000).toISOString(),
-      status: 'read',
-      metadata: {},
-    },
-    {
-      id: 'm3',
-      conversation_id: 'c1',
-      remote_id: 'rm3',
-      sender_id: null,
-      sender_name: 'Sarah Chen',
-      direction: 'inbound',
-      body: 'Perfect, 12:30 at Thai Basil sounds great',
-      timestamp: new Date(Date.now() - 7200000).toISOString(),
-      status: 'delivered',
-      metadata: {},
-    },
-    {
-      id: 'm3b',
-      conversation_id: 'c1',
-      remote_id: 'rm3b',
-      sender_id: null,
-      sender_name: 'Sarah Chen',
-      direction: 'inbound',
-      body: 'Should I book a table?',
-      timestamp: new Date(Date.now() - 7140000).toISOString(),
-      status: 'delivered',
-      metadata: {},
-    },
-    {
-      id: 'm4',
-      conversation_id: 'c1',
-      remote_id: 'rm4',
-      sender_id: null,
-      sender_name: 'You',
-      direction: 'outbound',
-      body: 'Yes please! Party of 2',
-      timestamp: new Date(Date.now() - 5400000).toISOString(),
-      status: 'read',
-      metadata: {},
-    },
-    {
-      id: 'm5',
-      conversation_id: 'c1',
-      remote_id: 'rm5',
-      sender_id: null,
-      sender_name: 'Sarah Chen',
-      direction: 'inbound',
-      body: 'Done ✓ Table for 2 at 12:30',
-      timestamp: new Date(Date.now() - 3600000).toISOString(),
-      status: 'delivered',
-      metadata: {},
-    },
-    {
-      id: 'm6',
-      conversation_id: 'c1',
-      remote_id: 'rm6',
-      sender_id: null,
-      sender_name: 'You',
-      direction: 'outbound',
-      body: "You're the best 🙌",
-      timestamp: new Date(Date.now() - 1800000).toISOString(),
-      status: 'read',
-      metadata: {},
-    },
-    {
-      id: 'm6c',
-      conversation_id: 'c1',
-      remote_id: 'rm6c',
-      sender_id: null,
-      sender_name: 'Sarah Chen',
-      direction: 'inbound',
-      body: 'Contact: Zunaira Sameen (+966 55 610 9476)',
-      timestamp: new Date(Date.now() - 1750000).toISOString(),
-      status: 'delivered',
-      metadata: {},
-    },
-    {
-      id: 'm6l',
-      conversation_id: 'c1',
-      remote_id: 'rm6l',
-      sender_id: null,
-      sender_name: 'Sarah Chen',
-      direction: 'inbound',
-      body: 'https://maps.google.com/?q=24.6803947,46.7077217',
-      timestamp: new Date(Date.now() - 1720000).toISOString(),
-      status: 'delivered',
-      metadata: {},
-    },
-    {
-      id: 'm6k',
-      conversation_id: 'c1',
-      remote_id: 'rm6k',
-      sender_id: null,
-      sender_name: 'Sarah Chen',
-      direction: 'inbound',
-      body: 'Menu is here https://example.com/thai-basil, see you at 12:30',
-      timestamp: new Date(Date.now() - 1700000).toISOString(),
-      status: 'delivered',
-      metadata: {},
-    },
-    {
-      id: 'm6call',
-      conversation_id: 'c1',
-      remote_id: 'rm6call',
-      sender_id: null,
-      sender_name: 'Sarah Chen',
-      direction: 'inbound',
-      body: 'Incoming call',
-      timestamp: new Date(Date.now() - 1690000).toISOString(),
-      status: 'delivered',
-      metadata: { media_type: 'call' },
-    },
-    {
-      id: 'm6u',
-      conversation_id: 'c1',
-      remote_id: 'rm6u',
-      sender_id: null,
-      sender_name: 'Sarah Chen',
-      direction: 'inbound',
-      body: '[order]',
-      timestamp: new Date(Date.now() - 1680000).toISOString(),
-      status: 'delivered',
-      metadata: { media_type: 'order' },
-    },
-    {
-      id: 'm6p',
-      conversation_id: 'c1',
-      remote_id: 'rm6p',
-      sender_id: null,
-      sender_name: 'Sarah Chen',
-      direction: 'inbound',
-      body: 'Sunset from the pier last night',
-      timestamp: new Date(Date.now() - 1500000).toISOString(),
-      status: 'delivered',
-      metadata: { media_type: 'image', media_data: DEMO_PHOTO, mime: 'image/svg+xml', filename: 'pier.svg' },
-    },
-    {
-      id: 'm6q',
-      conversation_id: 'c1',
-      remote_id: 'rm6q',
-      sender_id: null,
-      sender_name: 'Sarah Chen',
-      direction: 'inbound',
-      body: '[Image]',
-      timestamp: new Date(Date.now() - 1400000).toISOString(),
-      status: 'delivered',
-      metadata: { media_type: 'image', media_data: DEMO_PHOTO, mime: 'image/svg+xml' },
-    },
-    {
-      id: 'm6r',
-      conversation_id: 'c1',
-      remote_id: 'rm6r',
-      sender_id: null,
-      sender_name: 'Sarah Chen',
-      direction: 'inbound',
-      body: '[Location]',
-      timestamp: new Date(Date.now() - 1300000).toISOString(),
-      status: 'delivered',
-      metadata: { media_type: 'location', latitude: 40.74, longitude: -73.99 },
-    },
-    {
-      id: 'm6s',
-      conversation_id: 'c1',
-      remote_id: 'rm6s',
-      sender_id: null,
-      sender_name: 'Sarah Chen',
-      direction: 'inbound',
-      body: '[Video]',
-      timestamp: new Date(Date.now() - 1200000).toISOString(),
-      status: 'delivered',
-      metadata: { media_type: 'video', media_error: 'The file is no longer on WhatsApp' },
-    },
-    {
-      id: 'm7',
-      conversation_id: 'c1',
-      remote_id: 'rm7',
-      sender_id: null,
-      sender_name: 'Sarah Chen',
-      direction: 'inbound',
-      body: 'See you tomorrow! 🎉',
-      timestamp: new Date(Date.now() - 600000).toISOString(),
-      status: 'delivered',
-      metadata: {},
-    },
-    {
-      id: 'm7a',
-      conversation_id: 'c1',
-      remote_id: 'rm7a',
-      sender_id: null,
-      sender_name: 'Sarah Chen',
-      direction: 'inbound',
-      body: [
-        'The plan:',
-        '*Book the table* for _eight_ people',
-        '~Six~ _ten_ of us now',
-        'Bring `cash` just in case',
-        '> They close at 11',
-        '1. Table at 12:30',
-        '2. Cake at 13:00',
-        '- candles',
-        '- a lighter',
-        '```',
-        'cash total = 8 * 46.50',
-        '```',
-      ].join(String.fromCharCode(10)),
-      timestamp: new Date(Date.now() - 540000).toISOString(),
-      status: 'delivered',
-      metadata: {},
-    },
-    {
-      id: 'm7b',
-      conversation_id: 'c1',
-      remote_id: 'rm7b',
-      sender_id: null,
-      sender_name: 'You',
-      direction: 'outbound',
-      body: 'Forwarded from the group chat',
-      timestamp: new Date(Date.now() - 480000).toISOString(),
-      status: 'read',
-      metadata: { forwarded: true },
-    },
-    {
-      id: 'm7c',
-      conversation_id: 'c1',
-      remote_id: 'rm7c',
-      sender_id: null,
-      sender_name: 'Sarah Chen',
-      direction: 'inbound',
-      body: '[Sticker]',
-      timestamp: new Date(Date.now() - 420000).toISOString(),
-      status: 'delivered',
-      metadata: { media_type: 'sticker', media_data: DEMO_STICKER, mime: 'image/svg+xml', filename: 'party.svg' },
-    },
-    {
-      id: 'm7p1',
-      conversation_id: 'c1',
-      remote_id: 'rm7p1',
-      sender_id: null,
-      sender_name: 'Sarah Chen',
-      direction: 'inbound',
-      body: 'Where shall we eat on Friday?',
-      timestamp: new Date(Date.now() - 360000).toISOString(),
-      status: 'delivered',
-      metadata: {
-        media_type: 'poll',
-        poll: {
-          question: 'Where shall we eat on Friday?',
-          multiple: false,
-          options: [
-            { id: 'p1a', text: 'The ramen place', votes: 3, voters: [
-              { id: '15550001111@s.whatsapp.net', name: 'Sarah Chen' },
-              { id: '15550002222@s.whatsapp.net', name: 'Alex Rivera' },
-              { id: '15550003333@s.whatsapp.net', name: 'Mina Patel' },
-            ], mine: false },
-            { id: 'p1b', text: 'Pizza by the pier', votes: 1, voters: [
-              { id: '15550004444@s.whatsapp.net', name: 'Tom Okafor' },
-            ], mine: false },
-            { id: 'p1c', text: 'Somewhere with a table for eight', votes: 0, voters: [], mine: false },
-          ],
-        },
-      },
-    },
-    {
-      id: 'm7p2',
-      conversation_id: 'c1',
-      remote_id: 'rm7p2',
-      sender_id: null,
-      sender_name: 'You',
-      direction: 'outbound',
-      body: 'Which night works for the party?',
-      timestamp: new Date(Date.now() - 300000).toISOString(),
-      status: 'read',
-      metadata: {
-        media_type: 'poll',
-        poll: {
-          question: 'Which night works for the party?',
-          multiple: false,
-          options: [
-            { id: 'p2a', text: 'Friday', votes: 2, voters: [
-              { id: '15550001111@s.whatsapp.net', name: 'Sarah Chen' },
-              { id: 'self@s.whatsapp.net', name: 'You' },
-            ], mine: true },
-            { id: 'p2b', text: 'Saturday', votes: 0, voters: [], mine: false },
-          ],
-        },
-      },
-    },
-    {
-      id: 'm7p3',
-      conversation_id: 'c1',
-      remote_id: 'rm7p3',
-      sender_id: null,
-      sender_name: 'Sarah Chen',
-      direction: 'inbound',
-      body: 'Pick the cakes you want',
-      timestamp: new Date(Date.now() - 240000).toISOString(),
-      status: 'delivered',
-      metadata: {
-        media_type: 'poll',
-        poll: {
-          question: 'Pick the cakes you want',
-          multiple: true,
-          options: [
-            { id: 'p3a', text: 'Chocolate', votes: 2, voters: [
-              { id: '15550001111@s.whatsapp.net', name: 'Sarah Chen' },
-              { id: 'self@s.whatsapp.net', name: 'You' },
-            ], mine: true },
-            { id: 'p3b', text: 'Lemon drizzle', votes: 1, voters: [
-              { id: 'self@s.whatsapp.net', name: 'You' },
-            ], mine: true },
-            { id: 'p3c', text: 'Cheesecake', votes: 1, voters: [
-              { id: '15550002222@s.whatsapp.net', name: 'Alex Rivera' },
-            ], mine: false },
-          ],
-        },
-      },
-    },
-    {
-      id: 'm7p4',
-      conversation_id: 'c1',
-      remote_id: 'rm7p4',
-      sender_id: null,
-      sender_name: 'You',
-      direction: 'outbound',
-      body: 'Shall we split the bill?',
-      timestamp: new Date(Date.now() - 180000).toISOString(),
-      status: 'sent',
-      metadata: {
-        media_type: 'poll',
-        poll: {
-          question: 'Shall we split the bill?',
-          multiple: false,
-          options: [
-            { id: 'p4a', text: 'Split it evenly', votes: 0, voters: [], mine: false },
-            { id: 'p4b', text: 'Everyone pays for their own', votes: 0, voters: [], mine: false },
-          ],
-        },
-      },
-    },
-  ],
-  c2: [
-    {
-      id: 'm4',
-      conversation_id: 'c2',
-      remote_id: 'rm4',
-      sender_id: null,
-      sender_name: 'Alex',
-      direction: 'inbound',
-      body: 'Updated the mockups in Figma — take a look when you get a chance',
-      timestamp: new Date(Date.now() - 7200000).toISOString(),
-      status: 'delivered',
-      metadata: {},
-    },
-    {
-      id: 'g1',
-      conversation_id: 'c2',
-      remote_id: 'rg1',
-      sender_id: 'r1',
-      sender_name: 'Sarah Chen',
-      direction: 'inbound',
-      body: 'Love the new header. Can we try it in dark mode too?',
-      timestamp: new Date(Date.now() - 7100000).toISOString(),
-      status: 'delivered',
-      metadata: {},
-    },
-    {
-      id: 'g2',
-      conversation_id: 'c2',
-      remote_id: 'rg2',
-      sender_id: '15550123456@s.whatsapp.net',
-      sender_name: 'Priya Shah',
-      direction: 'inbound',
-      body: 'I can pair on that this afternoon',
-      timestamp: new Date(Date.now() - 7000000).toISOString(),
-      status: 'delivered',
-      metadata: {},
-    },
-    {
-      id: 'g3',
-      conversation_id: 'c2',
-      remote_id: 'rg3',
-      sender_id: null,
-      sender_name: 'You',
-      direction: 'outbound',
-      body: 'Great, thanks both',
-      timestamp: new Date(Date.now() - 6900000).toISOString(),
-      status: 'read',
-      metadata: {},
-    },
-  ],
-  c6: [
-    {
-      id: 'h1',
-      conversation_id: 'c6',
-      remote_id: 'rh1',
-      sender_id: '15550123456@s.whatsapp.net',
-      sender_name: 'Building Manager',
-      direction: 'inbound',
-      body: 'Maintenance visit on Thursday at 10:00',
-      timestamp: new Date(Date.now() - 3600000).toISOString(),
-      status: 'delivered',
-      metadata: {},
-    },
-  ],
-  c3: [
-    {
-      id: 'tg1',
-      conversation_id: 'c3',
-      remote_id: 'rt1',
-      sender_id: null,
-      sender_name: 'Mom',
-      direction: 'inbound',
-      body: 'Markdown here is *stars* and _underscores_, not WhatsApp markup',
-      timestamp: new Date(Date.now() - 2600000).toISOString(),
-      status: 'delivered',
-      metadata: {},
-    },
-  ],
-};
 
 /** The mock's forward: the same rules the core applies, delivered at once. */
 async function mockForwardOne(target: ForwardTarget, msg: Message, sendAt: string | null): Promise<ForwardResult> {
@@ -934,6 +138,7 @@ const CONNECTORS: ConnectorInfo[] = [
     id: 'telegram',
     name: 'Telegram',
     description: 'Log in with your phone number',
+    needs_api_keys: true,
     auth_type: 'phone',
     capabilities: ['text', 'media', 'read_receipts', 'groups', 'channels', 'calls:audio'],
     actions: NO_ACTIONS,
@@ -949,17 +154,33 @@ const CONNECTORS: ConnectorInfo[] = [
   {
     id: 'messenger',
     name: 'Messenger',
-    description: 'Log in with Facebook email and password',
-    auth_type: 'password',
+    description: 'Sign in with your Facebook account',
+    auth_type: 'web',
+    capabilities: ['text', 'media', 'read_receipts', 'groups'],
+    actions: NO_ACTIONS,
+  },
+  {
+    id: 'zalo',
+    name: 'Zalo',
+    description: 'Scan QR code with Zalo on your phone',
+    auth_type: 'qr',
+    capabilities: ['text', 'media', 'read_receipts', 'groups'],
+    actions: NO_ACTIONS,
+  },
+  {
+    id: 'workai',
+    name: 'WorkAI',
+    description: 'Sign in with your company account',
+    auth_type: 'web',
     capabilities: ['text', 'media', 'groups'],
     actions: NO_ACTIONS,
   },
   {
     id: 'instagram',
     name: 'Instagram',
-    description: 'Log in to Instagram DMs',
-    auth_type: 'password',
-    capabilities: ['text', 'media'],
+    description: 'Sign in on Instagram\'s own page',
+    auth_type: 'web',
+    capabilities: ['text', 'media', 'read_receipts', 'groups'],
     actions: NO_ACTIONS,
   },
   {
@@ -1013,7 +234,7 @@ let notes: ChatNote[] = [];
 let forwardRules: ForwardRule[] = [];
 let scheduledMessages: ScheduledMessage[] = [];
 let appConfig: AppConfig = {
-  appearance: { color_scheme: 'light', theme_id: 'cmlhfpjhw000004l4f4ax3m7z', datetime_format: '12h_full', font_scale: 1, tweakcn_css: null },
+  appearance: { color_scheme: 'dark', theme_id: 'shuttle', datetime_format: '24h_full', font_scale: 1, tweakcn_css: null },
   notifications: {
     enabled: true,
     quiet_hours_enabled: false,
@@ -1037,6 +258,8 @@ let appConfig: AppConfig = {
     telegram: { tag: '#2AABEE' },
     signal: { tag: '#3A76F0' },
     messenger: { tag: '#0084FF' },
+    zalo: { tag: '#0068FF' },
+    workai: { tag: '#7C3AED' },
     instagram: { tag: '#E1306C' },
     email: { tag: '#EA4335' },
   },
@@ -1050,6 +273,34 @@ const listeners = new Set<(event: ShuttleEvent) => void>();
 /** Deliver an event the way the core would, a moment after the action that caused it. */
 function emitLater(event: ShuttleEvent) {
   setTimeout(() => listeners.forEach((fn) => fn(event)), 120);
+}
+
+/** "Anna" stands for an encrypted Messenger chat whose older messages wait for PIN 123456. */
+const SECRET_CHAT = 'c2';
+let mockHistory = 'locked';
+
+export function syncConversation(accountId: string, conversationId: string) {
+  if (conversationId !== SECRET_CHAT) return;
+  const remote_id = conversations.find((c) => c.id === conversationId)?.remote_id;
+  emitLater({ kind: 'history.state', payload: { account_id: accountId, remote_id, state: mockHistory } });
+  const list = messages[conversationId] ?? [];
+  if (mockHistory === 'open' && list[0] && !list.some((m) => m.id === 'old-0')) {
+    const start = Date.parse(list[0].timestamp);
+    const older = Array.from({ length: 30 }, (_, i): Message => ({
+      ...list[0], id: `old-${i}`, remote_id: `old-${i}`, body: `Older message ${i + 1}`, metadata: {},
+      timestamp: new Date(start - (30 - i) * 3_600_000).toISOString(),
+    }));
+    messages[conversationId] = [...older, ...list];
+  }
+  emitLater({ kind: 'chat.synced', payload: { account_id: accountId, remote_id, has_more: false } });
+}
+
+export async function unlockHistory(accountId: string, secret: string): Promise<void> {
+  if (secret === '123456') mockHistory = 'open';
+  emitLater({
+    kind: 'history.state',
+    payload: { account_id: accountId, state: mockHistory, error: mockHistory === 'open' ? undefined : 'Wrong PIN. Attempts left: 4' },
+  });
 }
 
 function applyMockOp(conversationId: string, msg: Message, op: MessageOp): string | undefined {
@@ -1119,20 +370,21 @@ const MOCK_COMPONENTS: ComponentsOverview = {
       connector_id: 'messenger',
       connector_label: 'Messenger',
       components: [
-        { id: 'script:messenger', label: 'Messenger connector', installed: false, optional: false, version: null, size: 33_000, source: null },
-        { id: 'script:shuttle_ipc', label: 'Shuttle Ipc connector', installed: false, optional: false, version: null, size: 12_000, source: null },
-        { id: 'python-runtime', label: 'Python runtime', installed: true, optional: false, version: '3.13.2', size: 15_000_000, source: 'system' },
-        { id: 'python:deps:messenger', label: 'Messenger libraries', installed: false, optional: false, version: null, size: 4_200_000, source: null },
+        { id: 'program:messenger', label: 'Messenger connector', installed: true, optional: false, version: null, size: null, source: null },
+      ],
+    },
+    {
+      connector_id: 'zalo',
+      connector_label: 'Zalo',
+      components: [
+        { id: 'program:zalo', label: 'Zalo connector', installed: true, optional: false, version: null, size: null, source: null },
       ],
     },
     {
       connector_id: 'instagram',
       connector_label: 'Instagram',
       components: [
-        { id: 'script:instagram', label: 'Instagram connector', installed: false, optional: false, version: null, size: 29_000, source: null },
-        { id: 'script:shuttle_ipc', label: 'Shuttle Ipc connector', installed: false, optional: false, version: null, size: 12_000, source: null },
-        { id: 'python-runtime', label: 'Python runtime', installed: true, optional: false, version: '3.13.2', size: 15_000_000, source: 'system' },
-        { id: 'python:deps:instagram', label: 'Instagram libraries', installed: false, optional: false, version: null, size: 4_600_000, source: null },
+        { id: 'program:instagram', label: 'Instagram connector', installed: true, optional: false, version: null, size: null, source: null },
       ],
     },
     {
@@ -1263,7 +515,7 @@ export const mockApi = {
   diagnosticsReportText: async (logMinutes = 30): Promise<string> => {
     const report = await mockApi.diagnosticsReport();
     const lines = [
-      'Shuttle diagnostics report',
+      'Cove diagnostics report',
       `Generated: ${report.generated_at}`,
       '',
       '== Application ==',
@@ -1355,7 +607,7 @@ export const mockApi = {
         return {
           status: 'unsupported',
           message:
-            'Shuttle removes your saved login from this computer. Revoke access or rotate the app password at your mail provider to end remote access.',
+            'Cove removes your saved login from this computer. Revoke access or rotate the app password at your mail provider to end remote access.',
         };
     }
   },
@@ -1452,7 +704,23 @@ export const mockApi = {
     conversations = [conv, ...conversations];
   },
   updateConversation: async (id: string, patch: ConversationPatch) => {
-    conversations = conversations.map((c) => (c.id === id ? { ...c, ...patch } : c));
+    conversations = conversations.map((c) => {
+      if (c.id !== id) return c;
+      if (patch.nickname === undefined) return { ...c, ...patch };
+      const real = c.network_title ?? c.title;
+      const nickname = patch.nickname.trim() || null;
+      return { ...c, nickname, title: nickname ?? real, network_title: nickname ? real : null };
+    });
+    return conversations.find((c) => c.id === id)!;
+  },
+  setChatBackground: async (id: string, choice: { color: string; end: string; picture: string | null; keep_picture: boolean }) => {
+    conversations = conversations.map((c) => {
+      if (c.id !== id) return c;
+      const old = (c.metadata.background as { picture?: string } | undefined)?.picture ?? '';
+      const picture = choice.picture ? `data:image/jpeg;base64,${choice.picture}` : choice.keep_picture ? old : '';
+      const background = choice.color || picture ? { color: choice.color, end: choice.end, picture } : false;
+      return { ...c, metadata: { ...c.metadata, background } };
+    });
     return conversations.find((c) => c.id === id)!;
   },
   getMessagePage: async (
@@ -1563,12 +831,22 @@ export const mockApi = {
     return msg;
   },
   sendAttachment: async (accountId: string, conversationId: string, attachment: AttachmentPayload) => {
-    const body =
-      attachment.caption ||
-      attachment.question ||
-      attachment.filename ||
-      `[${attachment.kind}]`;
-    return mockApi.sendMessage(accountId, conversationId, body, attachment.reply_to_message_id ?? null);
+    await new Promise((resolve) => setTimeout(resolve, 150)); // roughly what an upload feels like
+    const body = attachment.caption || attachment.filename || `[${attachment.kind}]`;
+    const msg = await mockApi.sendMessage(accountId, conversationId, body, attachment.reply_to_message_id ?? null);
+    if (attachment.data_base64) {
+      msg.metadata = {
+        ...msg.metadata,
+        media_type: attachment.kind,
+        media_data: `data:${attachment.mime};base64,${attachment.data_base64}`,
+        mime: attachment.mime,
+        filename: attachment.filename,
+      };
+    }
+    if (attachment.kind === 'image' && !attachment.caption) {
+      conversations = conversations.map((c) => (c.id === conversationId ? { ...c, last_message_preview: '[image]' } : c));
+    }
+    return msg;
   },
   sendEmailMessage: async (_accountId: string, conversationId: string, payload: EmailSendPayload) =>
     mockApi.sendMessage(_accountId, conversationId, payload.text, payload.reply_to_message_id ?? null),

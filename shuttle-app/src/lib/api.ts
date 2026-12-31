@@ -1,6 +1,7 @@
+import type { ChatBackgroundChoice } from './chatBackground';
 import { Channel, invoke, convertFileSrc } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { isTauri, mockApi } from './mock';
+import { isTauri, mockApi, syncConversation as mockSync, unlockHistory as mockUnlock } from './mock';
 import type {
   Account,
   AccountPatch,
@@ -613,7 +614,24 @@ export async function fetchConversationAvatar(
 export async function syncConversation(accountId: string, conversationId: string): Promise<void> {
   if (isTauri()) {
     await invoke('sync_conversation', { accountId, conversationId });
+  } else {
+    mockSync(accountId, conversationId);
   }
+}
+
+/** Opens the backup of encrypted chats with its PIN. The answer arrives as `history.state`. */
+export async function unlockHistory(accountId: string, secret: string): Promise<void> {
+  return isTauri() ? invoke('unlock_history', { accountId, secret }) : mockUnlock(accountId, secret);
+}
+
+/** The picture or files on the system clipboard; empty when it holds text. */
+export async function readPastedFiles(): Promise<File[]> {
+  if (!isTauri()) return [];
+  const list = await invoke<{ name: string; mime: string; data_base64: string }[]>('read_pasted_files');
+  return list.map((f) => {
+    const bytes = Uint8Array.from(atob(f.data_base64), (c) => c.charCodeAt(0));
+    return new File([bytes], f.name, { type: f.mime });
+  });
 }
 
 export async function updateConversation(
@@ -623,6 +641,18 @@ export async function updateConversation(
   return isTauri()
     ? invoke('update_conversation', { conversationId, patch })
     : mockApi.updateConversation(conversationId, patch);
+}
+
+/** Give a chat a background of its own in this app. Nothing chosen brings the network's look back. */
+export async function setChatBackground(conversationId: string, choice: ChatBackgroundChoice): Promise<Conversation> {
+  return isTauri()
+    ? invoke('set_chat_background', { conversationId, color: choice.color, end: choice.end, picture: choice.picture, keepPicture: choice.keep_picture })
+    : mockApi.setChatBackground(conversationId, choice);
+}
+
+/** While held, the hidden window is not unloaded. */
+export async function holdWindow(hold: boolean): Promise<void> {
+  if (isTauri()) await invoke('hold_window', { hold });
 }
 
 /** The page a chat opens with, and the size every history and live-end page uses. */
@@ -834,7 +864,7 @@ export async function retryMessage(
   messageId: string,
   resendUncertain = false
 ): Promise<Message> {
-  if (!isTauri()) throw new Error('Retrying needs the Shuttle desktop app');
+  if (!isTauri()) throw new Error('Retrying needs the Cove desktop app');
   return invoke('retry_message', { accountId, conversationId, messageId, resendUncertain });
 }
 
@@ -1053,6 +1083,35 @@ export async function totalUnread(): Promise<number> {
 export async function updateTrayUnread(count: number): Promise<void> {
   if (!isTauri()) return;
   await invoke('update_tray_unread', { count });
+}
+
+/** The desktop shortcut that shows and hides the window, or an empty string. */
+export async function getAutostart(): Promise<boolean> {
+  return isTauri() ? invoke<boolean>('get_autostart') : false;
+}
+
+export async function setAutostart(on: boolean): Promise<void> {
+  if (isTauri()) await invoke('set_autostart', { on });
+}
+
+export async function getPanelHotkey(): Promise<string> {
+  return isTauri() ? invoke<string>('get_panel_hotkey') : '';
+}
+
+/** Spread the panel over the screen for the picture viewer, or give it its own width back. */
+export async function setViewerWide(wide: boolean): Promise<void> {
+  if (isTauri()) await invoke('set_viewer_wide', { wide });
+}
+
+export async function setPanelHotkey(binding: string): Promise<void> {
+  if (isTauri()) await invoke('set_panel_hotkey', { binding });
+}
+
+/** Closing only hides the window: the app keeps receiving messages in the tray. */
+export async function hidePanel(): Promise<void> {
+  if (!isTauri()) return;
+  const { getCurrentWindow } = await import('@tauri-apps/api/window');
+  await getCurrentWindow().close();
 }
 
 export async function getAppConfig(): Promise<AppConfig> {
@@ -1357,7 +1416,7 @@ export function formatTime(iso: string | null, format = '12h_full'): string {
         return `${c12.h}:${c12.mm} ${c12.ampm}`;
       }
       if (diff < 604800000) {
-        return d.toLocaleDateString([], { weekday: 'short' });
+        return d.toLocaleDateString('en-GB', { weekday: 'short' });
       }
       return `${dd} ${mmm}`;
     }
@@ -1375,8 +1434,8 @@ export function formatTime(iso: string | null, format = '12h_full'): string {
 
 export function getInitials(name: string): string {
   return name
-    .split(' ')
-    .map((w) => w[0])
+    .split(/[^\p{L}\p{N}\p{M}]+/u)
+    .map((w) => [...w][0] ?? '')
     .join('')
     .slice(0, 2)
     .toUpperCase();

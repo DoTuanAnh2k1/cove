@@ -1091,7 +1091,7 @@ fn merge_conversations(
         "UPDATE conversations SET pinned = ?1, archived = ?2, muted = ?3, notes = ?4,
             workspace_id = ?5, priority_group = ?6, notify_enabled = ?7, send_receipts = ?8,
             metadata = ?9, last_message_at = ?10, last_message_preview = ?11, read_through = ?12,
-            updated_at = ?13
+            updated_at = ?13, nickname = ?15
          WHERE id = ?14",
         params![
             (s.pinned || o.pinned) as i64,
@@ -1108,6 +1108,7 @@ fn merge_conversations(
             later(s_rt, o_rt).map(ts_string),
             ts_string(Utc::now()),
             survivor_id,
+            s.nickname.clone().or(o.nickname.clone()),
         ],
     )?;
     write_preview_source(conn, survivor_id, best_src.as_ref())?;
@@ -1525,6 +1526,51 @@ impl Database {
             ],
         )?;
         Ok(Some(get_conversation_locked(&conn, &conv.id)?))
+    }
+
+    /// A chat was muted or unmuted on its own network. Returns the updated row when it changed.
+    pub fn set_muted_by_remote(
+        &self,
+        account_id: &str,
+        remote: &str,
+        muted: bool,
+    ) -> Result<Option<Conversation>, DbError> {
+        let inbox = self.inbox(account_id)?;
+        let conn = inbox.conn.lock();
+        let Some(conv) = super::get_conversation_by_remote_locked(&conn, account_id, remote)? else {
+            return Ok(None);
+        };
+        if conv.muted == muted {
+            return Ok(None);
+        }
+        conn.execute(
+            "UPDATE conversations SET muted = ?1 WHERE id = ?2",
+            params![muted as i64, conv.id],
+        )?;
+        Ok(Some(get_conversation_locked(&conn, &conv.id)?))
+    }
+
+    /// Show a person's new name in one chat on the messages already stored too.
+    pub fn rename_sender(
+        &self,
+        account_id: &str,
+        remote: &str,
+        sender_id: &str,
+        name: &str,
+    ) -> Result<(), DbError> {
+        if sender_id.is_empty() || name.is_empty() {
+            return Ok(());
+        }
+        let inbox = self.inbox(account_id)?;
+        let conn = inbox.conn.lock();
+        if let Some(conv) = super::get_conversation_by_remote_locked(&conn, account_id, remote)? {
+            conn.execute(
+                "UPDATE messages SET sender_name = ?1
+                 WHERE conversation_id = ?2 AND sender_id = ?3 AND direction = 'inbound' AND sender_name IS NOT ?1",
+                params![name, conv.id, sender_id],
+            )?;
+        }
+        Ok(())
     }
 
     /// Set the chat title a connector owns (an email subject). Returns the updated row when it changed.
@@ -3103,7 +3149,7 @@ impl Database {
             );
             let sql = format!(
                 "{CONV_SELECT} WHERE {cond}
-                 ORDER BY c.pinned DESC, {LAST_KEY} DESC, c.title COLLATE NOCASE ASC, c.id ASC
+                 ORDER BY c.pinned DESC, {LAST_KEY} DESC, COALESCE(c.nickname, c.title) COLLATE NOCASE ASC, c.id ASC
                  LIMIT ? OFFSET ?"
             );
             // One inbox: page in SQL. Several: the first offset+limit rows of each are enough.

@@ -12,11 +12,10 @@ use install::{
     install_path_for_component, normalize_python_runtime, remove_path, sha256_file, swap_in_dir,
     verify_sha256,
 };
-use manifest::{manifest_cache_path, manifest_url, ManifestArtifact};
+use manifest::{manifest_cache_path, manifest_url, ManifestArtifact, COMPONENTS_VERSION};
 use parking_lot::Mutex;
 use python::{
-    detect_system_python, fbchat_pin_satisfied, fbchat_version_in, find_managed_python,
-    python_deps_dir, python_version,
+    detect_system_python, find_managed_python, python_deps_dir, python_version,
 };
 use registry::Registry as ComponentRegistry;
 use std::collections::HashMap;
@@ -86,21 +85,23 @@ const CONNECTORS: &[ConnectorComponents] = &[
         id: "messenger",
         label: "Messenger",
         components: &[
-            "script:messenger",
-            "script:shuttle_ipc",
-            "python-runtime",
-            "python:deps:messenger",
+            MESSENGER_PROGRAM,
         ],
+    },
+    ConnectorComponents {
+        id: "zalo",
+        label: "Zalo",
+        components: &[ZALO_PROGRAM],
     },
     ConnectorComponents {
         id: "instagram",
         label: "Instagram",
-        components: &[
-            "script:instagram",
-            "script:shuttle_ipc",
-            "python-runtime",
-            "python:deps:instagram",
-        ],
+        components: &[INSTAGRAM_PROGRAM],
+    },
+    ConnectorComponents {
+        id: "workai",
+        label: "WorkAI",
+        components: &["script:workai", "script:shuttle_ipc", "python-runtime"],
     },
     ConnectorComponents {
         id: "email",
@@ -108,6 +109,48 @@ const CONNECTORS: &[ConnectorComponents] = &[
         components: &["native:email"],
     },
 ];
+
+/// The connector scripts of this build, carried in the binary. Upstream publishes its own copies
+/// for download; those lack WorkAI and the changes made here, so they are never fetched.
+const BUNDLED_SCRIPTS: &[(&str, &str)] = &[
+    ("script:shuttle_ipc", include_str!("../../../../connectors/shuttle_ipc.py")),
+    ("script:whatsapp", include_str!("../../../../connectors/whatsapp-connector.py")),
+    ("script:telegram", include_str!("../../../../connectors/telegram-connector.py")),
+    ("script:signal", include_str!("../../../../connectors/signal-connector.py")),
+    ("script:workai", include_str!("../../../../connectors/workai-connector.py")),
+];
+
+/// The Messenger, Zalo and Instagram connectors are programs of their own (Go, in the folders of
+/// those names under `connectors`), shipped in the same folder as the app.
+const MESSENGER_PROGRAM: &str = "program:messenger";
+const ZALO_PROGRAM: &str = "program:zalo";
+const INSTAGRAM_PROGRAM: &str = "program:instagram";
+
+/// The file of a connector that is a program beside the app.
+fn program_file(connector_id: &str) -> Option<&'static str> {
+    match connector_id {
+        "messenger" if cfg!(windows) => Some("hop-thu-messenger.exe"),
+        "messenger" => Some("hop-thu-messenger"),
+        "zalo" if cfg!(windows) => Some("hop-thu-zalo.exe"),
+        "zalo" => Some("hop-thu-zalo"),
+        "instagram" if cfg!(windows) => Some("hop-thu-instagram.exe"),
+        "instagram" => Some("hop-thu-instagram"),
+        _ => None,
+    }
+}
+
+fn shipped_program(file: &str) -> Result<PathBuf, String> {
+    let app = std::env::current_exe().map_err(|e| e.to_string())?;
+    program_beside(&app, file)
+}
+
+fn program_beside(app: &Path, file: &str) -> Result<PathBuf, String> {
+    let program = app.with_file_name(file);
+    if program.is_file() {
+        return Ok(program);
+    }
+    Err(format!("The file {file} is missing. Put it in the same folder as the app."))
+}
 
 /// Components a network can run without. A platform with no build leaves them out of the
 /// manifest (ntgcalls has no wheel for macOS Intel or Windows arm64), and the connector installs
@@ -203,6 +246,26 @@ impl ComponentManager {
         }
     }
 
+    /// Write this build's connector scripts where the connectors run from. Called at every
+    /// start, so an app update brings its own scripts along.
+    pub fn install_bundled_scripts(&self) -> Result<(), String> {
+        for (id, source) in BUNDLED_SCRIPTS {
+            let path = install::install_path_for_component(&self.components_root, id);
+            if std::fs::read(&path).ok().as_deref() != Some(source.as_bytes()) {
+                std::fs::write(&path, source).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            self.registry.lock().mark(
+                id,
+                path,
+                None,
+                None,
+                "bundled",
+                Some(env!("CARGO_PKG_VERSION").to_string()),
+            );
+        }
+        self.registry.lock().save(&self.registry_path)
+    }
+
     pub fn root(&self) -> &Path {
         &self.components_root
     }
@@ -244,8 +307,9 @@ impl ComponentManager {
             "native:gowa" => "WhatsApp helper (GOWA)".into(),
             "native:tdlib" => "Telegram library (TDLib)".into(),
             "native:signal-cli" => "Signal CLI".into(),
-            "python:deps:messenger" => "Messenger libraries".into(),
-            "python:deps:instagram" => "Instagram libraries".into(),
+            MESSENGER_PROGRAM => "Messenger connector".into(),
+            ZALO_PROGRAM => "Zalo connector".into(),
+            INSTAGRAM_PROGRAM => "Instagram connector".into(),
             "python:deps:telegram-calls" => "Telegram call libraries".into(),
             id if id.starts_with("script:") => {
                 let name = id.strip_prefix("script:").unwrap_or(id);
@@ -259,7 +323,7 @@ impl ComponentManager {
     /// something fetches the new one.
     fn cached_manifest(&self) -> Option<Manifest> {
         let manifest = Manifest::load(&manifest_cache_path(&self.components_root)).ok()?;
-        (manifest.shuttle_version == env!("CARGO_PKG_VERSION")).then_some(manifest)
+        (manifest.shuttle_version == COMPONENTS_VERSION).then_some(manifest)
     }
 
     /// Connector start is where an update has to catch a native binary the connector needs
@@ -407,6 +471,13 @@ impl ComponentManager {
     }
 
     fn resolve_requirements(&self, connector_id: &str) -> Result<ConnectorRequirements, String> {
+        if let Some(file) = program_file(connector_id) {
+            return shipped_program(file).map(|_| ConnectorRequirements {
+                connector_id: connector_id.to_string(),
+                components: Vec::new(),
+                total_download_bytes: 0,
+            });
+        }
         if dev_has_connector(connector_id) {
             return Ok(ConnectorRequirements {
                 connector_id: connector_id.to_string(),
@@ -423,6 +494,18 @@ impl ComponentManager {
                 total_download_bytes: 0,
             });
         }
+        let ids = Self::connector_component_ids(connector_id);
+        let only_bundled = !ids.is_empty()
+            && ids
+                .iter()
+                .all(|id| *id == "python-runtime" || id.starts_with("script:"));
+        if only_bundled && self.nothing_to_install(connector_id) {
+            return Ok(ConnectorRequirements {
+                connector_id: connector_id.to_string(),
+                components: Vec::new(),
+                total_download_bytes: 0,
+            });
+        }
         let manifest = self.load_manifest_sync()?;
         let platform = platform_key();
         let mut components = Vec::new();
@@ -434,7 +517,7 @@ impl ComponentManager {
             } else if id.starts_with("native:") {
                 self.native_presence(id, Some(&manifest)) == ComponentPresence::Ready
             } else {
-                self.registry.lock().is_installed(id) && self.deps_pin_ok(id)
+                self.registry.lock().is_installed(id)
             };
             let (size, label) = if installed {
                 (0, Self::component_label(id))
@@ -507,7 +590,7 @@ impl ComponentManager {
                                 || self.native_presence(id, manifest.as_ref())
                                     == ComponentPresence::Ready
                         } else {
-                            (registry.is_installed(id) && self.deps_pin_ok(id))
+                            registry.is_installed(id)
                                 || dev_component_exists(id)
                         };
                         ComponentStatus {
@@ -531,7 +614,7 @@ impl ComponentManager {
             .collect();
         ComponentsOverview {
             platform: platform.to_string(),
-            expected_version: env!("CARGO_PKG_VERSION").to_string(),
+            expected_version: COMPONENTS_VERSION.to_string(),
             manifest_version: manifest.as_ref().map(|m| m.shuttle_version.clone()),
             manifest_available: manifest.is_some(),
             connectors,
@@ -563,31 +646,22 @@ impl ComponentManager {
             } else if Self::is_best_effort(id) {
                 // Offline with no cached manifest, a pack this platform may not publish must not
                 // hold the network back; with one, its absence means a download is waiting.
-                (self.registry.lock().is_installed(id) && self.deps_pin_ok(id))
+                self.registry.lock().is_installed(id)
                     || dev_component_exists(id)
                     || manifest
                         .as_ref()
                         .is_none_or(|m| m.artifact(platform_key(), id).is_none())
             } else {
-                (self.registry.lock().is_installed(id) && self.deps_pin_ok(id))
+                self.registry.lock().is_installed(id)
                     || dev_component_exists(id)
             }
         })
     }
 
-    /// A managed dependency pack counts as present only while it holds the version the connector
-    /// is written for. `python:deps:messenger` once shipped fbchat 2.x, which is installed but
-    /// has none of the 1.x API, so presence alone sent that account into a permanent import error.
-    /// Reads the pack on disk and never takes the registry lock.
-    fn deps_pin_ok(&self, id: &str) -> bool {
-        match id {
-            "python:deps:messenger" => python_deps_dir(&self.components_root, "messenger")
-                .is_some_and(|dir| fbchat_pin_satisfied(&dir)),
-            _ => true,
-        }
-    }
-
     pub fn ensure_connector_installed(&self, connector_id: &str) -> Result<(), String> {
+        if let Some(file) = program_file(connector_id) {
+            return shipped_program(file).map(drop);
+        }
         if dev_has_connector(connector_id) {
             return Ok(());
         }
@@ -626,6 +700,9 @@ impl ComponentManager {
     }
 
     pub async fn ensure_connector_installed_async(&self, connector_id: &str) -> Result<(), String> {
+        if let Some(file) = program_file(connector_id) {
+            return shipped_program(file).map(drop);
+        }
         if dev_has_connector(connector_id) {
             return Ok(());
         }
@@ -720,11 +797,11 @@ impl ComponentManager {
         if manifest.schema != 1 {
             return Err(format!("Unsupported manifest schema {}", manifest.schema));
         }
-        if manifest.shuttle_version != env!("CARGO_PKG_VERSION") {
+        if manifest.shuttle_version != COMPONENTS_VERSION {
             return Err(format!(
                 "Manifest version {} does not match app version {}",
                 manifest.shuttle_version,
-                env!("CARGO_PKG_VERSION")
+                COMPONENTS_VERSION
             ));
         }
         manifest.save(&manifest_cache_path(&self.components_root))?;
@@ -757,11 +834,11 @@ impl ComponentManager {
         if manifest.schema != 1 {
             return Err(format!("Unsupported manifest schema {}", manifest.schema));
         }
-        if manifest.shuttle_version != env!("CARGO_PKG_VERSION") {
+        if manifest.shuttle_version != COMPONENTS_VERSION {
             return Err(format!(
                 "Manifest version {} does not match app version {}",
                 manifest.shuttle_version,
-                env!("CARGO_PKG_VERSION")
+                COMPONENTS_VERSION
             ));
         }
         manifest.save(&manifest_cache_path(&self.components_root))?;
@@ -778,7 +855,6 @@ impl ComponentManager {
         }
         if !component_id.starts_with("native:")
             && self.registry.lock().is_installed(component_id)
-            && self.deps_pin_ok(component_id)
         {
             return Ok(());
         }
@@ -800,15 +876,6 @@ impl ComponentManager {
 
         self.install_artifact(component_id, &artifact, &manifest.shuttle_version)
             .await?;
-        if !self.deps_pin_ok(component_id) {
-            let found = python_deps_dir(&self.components_root, "messenger")
-                .and_then(|dir| fbchat_version_in(&dir))
-                .unwrap_or_else(|| "no fbchat".into());
-            return Err(format!(
-                "The downloaded {component_id} pack holds {found}, but Messenger needs fbchat \
-                 >=1.9.7,<2. Update Shuttle or try again later."
-            ));
-        }
         Ok(())
     }
 
@@ -1011,6 +1078,9 @@ impl ComponentManager {
             return find_installed_native(&self.components_root, "native:email")
                 .ok_or_else(|| "Install the native email connector first".into());
         }
+        if let Some(file) = program_file(connector_id) {
+            return shipped_program(file);
+        }
         let script_name = format!("{connector_id}-connector.py");
         // `tauri dev` runs the repo's connectors, even beside scripts an installed build downloaded.
         let dev = dev_path(&[&script_name]);
@@ -1167,6 +1237,9 @@ fn dev_email() -> PathBuf {
 }
 
 fn dev_component_exists(component_id: &str) -> bool {
+    if let Some(file) = component_id.strip_prefix("program:").and_then(program_file) {
+        return shipped_program(file).is_ok();
+    }
     if !cfg!(all(debug_assertions, not(test))) {
         return false;
     }
@@ -1180,7 +1253,7 @@ fn dev_component_exists(component_id: &str) -> bool {
             .iter()
             .any(|n| dev_path(&["tdlib", n]).exists()),
         "native:signal-cli" => dev_path(&["signal", "signal-cli"]).exists(),
-        "python:deps:messenger" | "python:deps:instagram" | "python:deps:telegram-calls" => {
+        "python:deps:telegram-calls" => {
             dev_path(&["python-runtime/current"]).exists()
         }
         id if id.starts_with("script:") => {
@@ -1291,7 +1364,7 @@ mod tests {
         platforms.insert(platform_key().to_string(), artifacts);
         Manifest {
             schema: 1,
-            shuttle_version: env!("CARGO_PKG_VERSION").to_string(),
+            shuttle_version: COMPONENTS_VERSION.to_string(),
             platforms,
         }
     }
@@ -1494,7 +1567,7 @@ mod tests {
         tauri::async_runtime::block_on(components.install_artifact(
             "native:email",
             &artifact,
-            env!("CARGO_PKG_VERSION"),
+            COMPONENTS_VERSION,
         ))
         .unwrap();
         let path = find_installed_native(&components.components_root, "native:email").unwrap();
@@ -1518,7 +1591,7 @@ mod tests {
         tauri::async_runtime::block_on(components.install_artifact(
             "native:gowa",
             &artifact,
-            env!("CARGO_PKG_VERSION"),
+            COMPONENTS_VERSION,
         ))
         .unwrap();
 
@@ -1572,7 +1645,7 @@ mod tests {
         let result = tauri::async_runtime::block_on(components.install_artifact(
             "native:gowa",
             &artifact,
-            env!("CARGO_PKG_VERSION"),
+            COMPONENTS_VERSION,
         ));
         assert!(result.is_err(), "the download had to fail");
         assert_eq!(std::fs::read(&file).unwrap(), b"installed");
@@ -1717,7 +1790,7 @@ mod tests {
         platforms.insert(platform_key().to_string(), artifacts);
         Manifest {
             schema: 1,
-            shuttle_version: env!("CARGO_PKG_VERSION").to_string(),
+            shuttle_version: COMPONENTS_VERSION.to_string(),
             platforms,
         }
     }
@@ -1794,7 +1867,9 @@ mod tests {
                 "telegram",
                 "signal",
                 "messenger",
+                "zalo",
                 "instagram",
+                "workai",
                 "email"
             ]
         );
@@ -1822,7 +1897,7 @@ mod tests {
         let overview = tauri::async_runtime::block_on(manager(dir.path()).components_overview());
         assert!(!overview.manifest_available);
         assert!(overview.manifest_version.is_none());
-        assert_eq!(overview.expected_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(overview.expected_version, COMPONENTS_VERSION);
         for connector in &overview.connectors {
             for component in &connector.components {
                 assert!(component.size.is_none(), "{} has a size", component.id);
@@ -1894,34 +1969,17 @@ mod tests {
     }
 
     #[test]
-    fn a_managed_fbchat_2x_pack_is_not_a_satisfied_messenger_install() {
+    fn the_shipped_programs_are_looked_for_beside_the_app() {
         let dir = tempfile::tempdir().unwrap();
-        for id in ComponentManager::connector_component_ids("messenger") {
-            write_installed(dir.path(), id, &format!("{}/marker", id.replace(':', "-")));
+        let app = dir.path().join("hop-thu");
+        for (id, component) in [("messenger", MESSENGER_PROGRAM), ("zalo", ZALO_PROGRAM), ("instagram", INSTAGRAM_PROGRAM)] {
+            let file = program_file(id).unwrap();
+            assert!(program_beside(&app, file).unwrap_err().contains(file));
+            std::fs::write(dir.path().join(file), b"x").unwrap();
+            assert_eq!(program_beside(&app, file).unwrap(), dir.path().join(file));
+            // Nothing of it is ever downloaded.
+            assert_eq!(ComponentManager::connector_component_ids(id), [component]);
         }
-        let deps = dir.path().join("components/python-deps/messenger");
-        let pack = |version: &str| {
-            std::fs::remove_dir_all(&deps).ok();
-            std::fs::create_dir_all(deps.join("fbchat")).unwrap();
-            std::fs::create_dir_all(deps.join(format!("fbchat-{version}.dist-info"))).unwrap();
-        };
-        let components = manager(dir.path());
-
-        pack("2.0.0a5");
-        assert!(
-            !components.nothing_to_install("messenger"),
-            "fbchat 2.x is present but unusable, so it must be reinstalled before launch"
-        );
-        let overview = tauri::async_runtime::block_on(components.components_overview());
-        let libs = row(&overview, "messenger")
-            .components
-            .iter()
-            .find(|c| c.id == "python:deps:messenger")
-            .unwrap();
-        assert!(!libs.installed);
-
-        pack("1.9.7");
-        assert!(components.nothing_to_install("messenger"));
     }
 
     #[test]
@@ -1954,6 +2012,10 @@ mod tests {
         for row in CONNECTORS {
             if row.id == "email" {
                 assert_eq!(row.components, &["native:email"]);
+                continue;
+            }
+            if program_file(row.id).is_some() {
+                assert_eq!(row.components, &[format!("program:{}", row.id).as_str()]);
                 continue;
             }
             assert!(

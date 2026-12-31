@@ -66,7 +66,7 @@
     <input type="checkbox" bind:checked={readOnly} />
     Read-only access
   </label>
-  <p>Leave this off to add new entries to this account's calendars from Shuttle.</p>
+  <p>Leave this off to add new entries to this account's calendars from Cove.</p>
 
   {#if error}
     <p class="error" role="alert">{error}</p>

@@ -1,3 +1,4 @@
+mod autostart;
 mod calendar;
 mod clipboard;
 mod commands;
@@ -9,6 +10,7 @@ mod db;
 mod diagnostics;
 mod email_auth;
 mod env;
+mod hotkey;
 mod link_preview;
 mod main_window;
 mod media_store;
@@ -21,6 +23,7 @@ mod telemetry;
 mod translate;
 mod tray;
 mod updates;
+mod web_login;
 mod whatsapp_call;
 
 use commands::{init_state, AppState, APP_HANDLE};
@@ -50,9 +53,48 @@ pub(crate) fn prepare_main_window<R: tauri::Runtime>(
     if commands::performance_config(win.app_handle()).low_memory_webview {
         apply_low_memory_webview(win);
     }
+    #[cfg(target_os = "linux")]
+    {
+        show_composed_text_inline(win);
+        draw_without_waiting(win);
+    }
     #[cfg(not(target_os = "macos"))]
     apply_window_icon(win)?;
     permissions::install(win)
+}
+
+/// Draw the word being composed inside the text field. wry turns this off, and then a Vietnamese
+/// input method such as Bamboo shows each word in a popup until it is finished.
+#[cfg(target_os = "linux")]
+pub(crate) fn show_composed_text_inline<R: tauri::Runtime>(win: &tauri::WebviewWindow<R>) {
+    use webkit2gtk::{InputMethodContextExt, WebViewExt};
+
+    let _ = win.with_webview(|platform| {
+        if let Some(context) = platform.inner().input_method_context() {
+            context.set_enable_preedit(true);
+        }
+    });
+}
+
+/// GTK draws no further frame until the compositor reports the last one as shown. GNOME can skip
+/// that report for a window that was covered or hidden at that moment, and the window then stays
+/// frozen for good while it still takes clicks. So GTK is told not to wait.
+#[cfg(target_os = "linux")]
+pub(crate) fn draw_without_waiting<R: tauri::Runtime>(win: &tauri::WebviewWindow<R>) {
+    use gtk::prelude::*;
+
+    fn apply(window: &gtk::ApplicationWindow) {
+        if let Some(surface) = window.window().and_then(|w| w.downcast::<gdkx11::X11Window>().ok()) {
+            surface.set_frame_sync_enabled(false);
+        }
+    }
+    let target = win.clone();
+    let _ = win.run_on_main_thread(move || {
+        if let Ok(window) = target.gtk_window() {
+            window.connect_realize(apply);
+            apply(&window);
+        }
+    });
 }
 
 /// Shrink WebKit's memory footprint for a local messaging UI: the smallest cache model, no
@@ -76,16 +118,16 @@ fn apply_low_memory_webview<R: tauri::Runtime>(win: &tauri::WebviewWindow<R>) {
 /// Shuttle cannot run without its chat store: say why and quit, leaving every file as it is.
 fn report_startup_failure(app: &tauri::AppHandle, err: &str) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-    tracing::error!("Shuttle could not open its data: {err}");
+    tracing::error!("Cove could not open its data: {err}");
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
     }
     let handle = app.clone();
     app.dialog()
         .message(format!(
-            "Shuttle could not open your data, so it will close without changing anything.\n\n{err}"
+            "Cove could not open your data, so it will close without changing anything.\n\n{err}"
         ))
-        .title("Shuttle cannot start")
+        .title("Cove cannot start")
         .kind(MessageDialogKind::Error)
         .show(move |_| handle.exit(1));
 }
@@ -120,8 +162,13 @@ pub fn run() {
     #[cfg(desktop)]
     {
         // Must be registered first so a second launch focuses the existing window.
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            main_window::show(app);
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // The desktop shortcut starts a second copy with this flag.
+            if args.iter().any(|arg| arg == "--toggle") {
+                main_window::toggle(app);
+            } else {
+                main_window::show(app);
+            }
         }));
     }
 
@@ -148,8 +195,18 @@ pub fn run() {
             );
             app.asset_protocol_scope().allow_directory(&cache, true)?;
             app.asset_protocol_scope()
+                .allow_directory(media_store::backgrounds_root(state.db.data_dir()), true)?;
+            app.asset_protocol_scope()
                 .allow_directory(media_store::shuttle_documents_root(), true)?;
             prepare_mail(state.db.clone());
+            #[cfg(target_os = "linux")]
+            {
+                let data_dir = state.db.data_dir().to_path_buf();
+                std::thread::spawn(move || {
+                    hotkey::prepare(&data_dir);
+                    autostart::prepare(&data_dir);
+                });
+            }
             app.manage(state);
             *APP_HANDLE.lock() = Some(app.handle().clone());
             // macOS uses the application bundle icon (.icns, up to 1024 px) for the Dock. On
@@ -159,6 +216,13 @@ pub fn run() {
             // which is the first `.ico` entry (256 px, see `bundle.icon` in tauri.conf.json).
             if let Some(win) = app.get_webview_window("main") {
                 prepare_main_window(&win)?;
+                main_window::remember(app.handle());
+                // `--hidden` is for starting with the desktop: ready, but out of the way.
+                if std::env::args().any(|arg| arg == "--hidden") {
+                    main_window::hide(app.handle());
+                } else {
+                    main_window::show(app.handle());
+                }
             }
             tray::setup_tray(app)?;
             Ok(())
@@ -197,6 +261,8 @@ pub fn run() {
             commands::reorder_accounts,
             commands::list_conversations,
             commands::count_conversations,
+            commands::set_chat_background,
+            commands::hold_window,
             commands::list_contacts,
             commands::start_conversation,
             commands::check_whatsapp_number,
@@ -207,6 +273,8 @@ pub fn run() {
             commands::read_message_media,
             commands::read_inline_message_media,
             commands::read_dropped_file,
+            commands::read_pasted_files,
+            commands::unlock_history,
             commands::save_media_file,
             commands::copy_media_to_clipboard,
             commands::reveal_in_file_manager,
@@ -262,6 +330,11 @@ pub fn run() {
             commands::connect_account,
             commands::get_email_shared_mailbox,
             commands::submit_auth,
+            main_window::set_viewer_wide,
+            autostart::get_autostart,
+            autostart::set_autostart,
+            hotkey::get_panel_hotkey,
+            hotkey::set_panel_hotkey,
             commands::get_app_config,
             commands::save_app_config,
             commands::set_api_key,

@@ -12,6 +12,7 @@
     prependOlder,
     reReadSpan,
     type MessageWindow,
+    keepUnchanged,
   } from '$lib/messageWindow';
   import { mergeHits } from '$lib/inboxSearch';
   import { setWindowTitleUnread } from '$lib/windowTitle';
@@ -43,7 +44,7 @@
     exportBackup,
     fetchConversationAvatar,
     fetchContactProfile,
-    getAppConfig,
+    getAppConfig, hidePanel,
     getMessagePage,
     MESSAGE_PAGE_ROWS,
     listAccounts,
@@ -88,6 +89,7 @@
     updateTrayUnread,
     wakeAccount,
     setActiveAccount,
+    setChatBackground,
     updateConversation,
     updateForwardRule,
     conversationAvatar,
@@ -110,6 +112,10 @@
   import SenderProfile from '$lib/components/SenderProfile.svelte';
   import ContextMenu from '$lib/components/ContextMenu.svelte';
   import DeleteMessagesDialog from '$lib/components/DeleteMessagesDialog.svelte';
+  import NicknameDialog from '$lib/components/NicknameDialog.svelte';
+  import ChatBackgroundDialog from '$lib/components/ChatBackgroundDialog.svelte';
+  import { chatLook, ownLook } from '$lib/chatBackground';
+  import { hold } from '$lib/hold';
   import EditMessageDialog from '$lib/components/EditMessageDialog.svelte';
   import EmojiPickerPop from '$lib/components/EmojiPickerPop.svelte';
   import ForwardModal from '$lib/components/ForwardModal.svelte';
@@ -122,6 +128,7 @@
     type SelectionAction,
     type TranslationView,
   } from '$lib/messageActions';
+  import { SvelteSet } from 'svelte/reactivity';
   import { toast } from '$lib/toast.svelte';
   import { phoneDigitsFromRemoteId } from '$lib/whatsappLinks';
   import ConversationList from '$lib/components/ConversationList.svelte';
@@ -129,8 +136,6 @@
   import QuickSwitch from '$lib/components/QuickSwitch.svelte';
   import SettingsPanel from '$lib/components/SettingsPanel.svelte';
   import Sidebar from '$lib/components/Sidebar.svelte';
-  import CalendarView from '$lib/components/calendar/CalendarView.svelte';
-  import { calendarConversation } from '$lib/calendar/api';
   import StatusViewer from '$lib/components/StatusViewer.svelte';
   import ThreadView from '$lib/components/ThreadView.svelte';
   import { isTauri } from '$lib/mock';
@@ -139,6 +144,7 @@
   import SignOutEverywhere from '$lib/components/SignOutEverywhere.svelte';
   import { RELOGIN_EVENT } from '$lib/relogin';
   import { isModKey, isTypingTarget } from '$lib/shortcuts';
+  import { dropRepeatedCommit } from '$lib/composition';
   import { normalizeRichText } from '$lib/richText';
   import {
     forwardEmailDraft,
@@ -163,10 +169,11 @@
   import type { PendingAttachment } from '$lib/attachments';
   import { createOutbox, type Outgoing } from '$lib/outbox';
   import { imagesAllowed, mailPrefs } from '$lib/mailPrefs.svelte';
-  import { pendingFor, setPending } from '$lib/pendingFiles.svelte';
+  import { pendingFiles, pendingFor, setPending } from '$lib/pendingFiles.svelte';
   import { providerSaver } from '$lib/providerSaver';
   import { captionText, isDownloadableMedia, resolveThumbUrl } from '$lib/messageMedia';
   import { inlineSrc, orderedPosts } from '$lib/statusPreview';
+  import { viewerIsWide } from '$lib/viewerWidth';
   import { copyMessageMediaToClipboard, effectiveAutoDownload, mediaNameOwner, saveMessageMediaFile } from '$lib/mediaSave';
   import { applyAppConfig } from '$lib/theme';
   import { initTelemetry, markAppReady } from '$lib/telemetry';
@@ -210,7 +217,7 @@
   let connectors = $state<ConnectorInfo[]>([]);
   const LIST_PAGE_SIZE = 30;
   const INBOX_RELOAD_DEBOUNCE_MS = 400;
-  let conversations = $state<Conversation[]>([]);
+  let conversations = $state.raw<Conversation[]>([]);
   let listOffset = $state(0);
   let listTotal = $state(0);
   let listHasMore = $state(false);
@@ -224,7 +231,7 @@
   // (nothing is downloaded just to draw a card).
   let statusThumbs = $state<Record<string, string>>({});
   const statusMediaWaiters = new Map<string, Array<(url: string | null) => void>>();
-  let messages = $state<Message[]>([]);
+  let messages = $state.raw<Message[]>([]);
   /**
    * The open chat holds one contiguous run of its messages, not the whole history: 50 rows on
    * open, another page each time the reader scrolls to either end, and a page around the message
@@ -238,6 +245,19 @@
   /** True while the open chat has nothing to show yet and its first read is in flight. */
   let messagesLoading = $state(false);
   let openingRequest = 0;
+  /** Chats whose network holds messages older than the ones stored here. */
+  const remoteOlder = new SvelteSet<string>();
+  /** The chat whose next older page was asked from its network by scrolling up. */
+  let awaitingOlder: { chat: string; timer: number } | null = null;
+  /** Per account, whether the backup of its encrypted chats is open. */
+  let histories = $state<Record<string, { state: string; error?: string }>>({});
+  const encryptedChats = new SvelteSet<string>();
+  const historyLock = $derived.by(() => {
+    const conv = selectedConversation;
+    if (!conv || !encryptedChats.has(`${conv.account_id}:${conv.remote_id}`)) return null;
+    const history = histories[conv.account_id];
+    return history?.state === 'locked' ? history : null;
+  });
   let unreadStart = $state.raw<{ messageId: string } | null>(null);
   const MESSAGE_CACHE_CHATS = 30;
   const MESSAGE_CACHE_ROWS = 100;
@@ -282,7 +302,7 @@
   let forwardRules = $state<ForwardRule[]>([]);
   let scheduledMessages = $state<ScheduledMessage[]>([]);
   let appConfig = $state<AppConfig>({
-    appearance: { color_scheme: 'light', theme_id: 'cmlhfpjhw000004l4f4ax3m7z', datetime_format: '12h_full', font_scale: 1, tweakcn_css: null },
+    appearance: { color_scheme: 'dark', theme_id: 'shuttle', datetime_format: '24h_full', font_scale: 1, tweakcn_css: null },
     notifications: {
       enabled: true,
       quiet_hours_enabled: false,
@@ -341,7 +361,7 @@
         ? accounts.filter((a) => selectedNetworks.includes(a.connector_id)).map((a) => a.id)
         : null
   );
-  const searchAccountIds = $derived(searchAll ? null : listAccountIds);
+  const searchAccountIds = $derived<string[] | null>(null); // search always covers every app;
   let searchNameHits = $state<SearchNameHit[]>([]);
   let searchGeneration = 0;
   /** Settles once the running search has a result to open, or has found nothing here. */
@@ -445,6 +465,7 @@
   let composeEpoch = $state(0);
   let outgoing = $state.raw<Record<string, Outgoing>>({});
   const outbox = createOutbox((items) => (outgoing = items));
+  $effect(() => hold('unsent', Object.keys(outgoing).length > 0 || Object.keys(pendingFiles.byChat).length > 0));
   /** The last discarded draft, for as long as it can be brought back. */
   let discarded = $state.raw<{
     id: string;
@@ -460,6 +481,8 @@
   let unreadTotal = $state(0);
   let unreadCounts = $state<Record<string, number>>({});
   let editingAccount = $state<Account | null>(null);
+  let namingChat = $state<Conversation | null>(null);
+  let paintingChat = $state<Conversation | null>(null);
   let editAccountName = $state('');
   let editAccountColor = $state('#888888');
   let showSetup = $state(false);
@@ -479,7 +502,7 @@
   /** Set while an existing account is being logged in again (not added). */
   let relogin = $state<{ accountId: string; connectorId: string; name: string; mailProvider?: string } | null>(null);
   let mobileView = $state<'list' | 'thread'>('list');
-  let mobileTab = $state<'inbox' | 'calendar' | 'settings'>('inbox');
+  let mobileTab = $state<'inbox' | 'settings'>('inbox');
   // Newer release found by the launch check or the 6-hourly check. The popover opens only for
   // the launch check; a later find while the app runs shows just the dot on the settings button.
   let availableUpdate = $state<UpdateCheck | null>(null);
@@ -552,16 +575,14 @@
   /** Message a new chat-panel note should quote (set by the message menu's "Add note"). */
   let noteDraftRef = $state<{ id: string; snippet: string } | null>(null);
   let threadView = $state<ReturnType<typeof ThreadView> | null>(null);
-  let calendarView = $state<ReturnType<typeof CalendarView> | null>(null);
   let quickSwitchOpen = $state(false);
   let focusSearchNonce = $state(0);
   let listFocusId = $state<string | null>(null);
 
   const setupOnly = $derived(page.url.searchParams.get('setup') === '1');
   const settingsOpen = $derived(mobileTab === 'settings');
-  const calendarOpen = $derived(mobileTab === 'calendar');
   /** Settings or the calendar takes the whole area beside the rail. */
-  const chatsHidden = $derived(settingsOpen || calendarOpen);
+  const chatsHidden = $derived(settingsOpen);
   const showWorkspaceFilter = $derived(workspaces.some((w) => !w.builtin));
   const showPriorityFilter = $derived(priorityGroups.length > 0);
   /**
@@ -1113,7 +1134,7 @@
 
   /** Replace the open run with a page the backend just read, flags included. */
   function applyWindow(next: MessageWindow) {
-    messages = next.messages;
+    messages = keepUnchanged(messages, next.messages);
     hasOlder = next.hasOlder;
     hasNewer = next.hasNewer;
   }
@@ -1125,15 +1146,22 @@
 
   /** Drop the run when no chat is open. */
   function clearMessages() {
+    stopAwaitingOlder();
     unreadStart = null;
     applyWindow(emptyWindow());
     loadingOlder = false;
     loadingNewer = false;
   }
 
+  /** An email chat opens on its first unread mail; every other chat opens on its newest message. */
+  function isEmailChat(convId: string): boolean {
+    const conv = conversations.find((c) => c.id === convId) ?? selectedConversation;
+    return !!conv && connectorForAccount(conv.account_id) === 'email';
+  }
+
   async function loadMessages(convId: string, request?: number) {
     const opening = request !== undefined;
-    const page = await getMessagePage(convId, { kind: opening ? 'open' : 'newest' });
+    const page = await getMessagePage(convId, { kind: opening && isEmailChat(convId) ? 'open' : 'newest' });
     if (opening && (request !== openingRequest || selectedConversationId !== convId)) return;
     if (!page.has_newer) messageCache.set(convId, page.messages);
     if (selectedConversationId === convId) {
@@ -1182,16 +1210,24 @@
   }
 
   /** The page of history above the run, read when the reader scrolls to the top. */
-  async function loadOlder() {
+  async function loadOlder(fromNetwork = false) {
     const convId = selectedConversationId;
     const oldest = messages[0];
-    if (!convId || !oldest || loadingOlder || !hasOlder) return;
+    if (!convId || loadingOlder) return;
+    if (!oldest || !hasOlder) {
+      if (!fromNetwork) askForOlder(convId);
+      return;
+    }
     const request = openingRequest;
     loadingOlder = true;
     try {
       const page = await getMessagePage(convId, { kind: 'before', message_id: oldest.id });
       if (selectedConversationId !== convId || request !== openingRequest) return;
       applyWindow(prependOlder(currentWindow(), page));
+      if (!page.messages.length && !fromNetwork) {
+        loadingOlder = false;
+        askForOlder(convId);
+      }
     } catch (e) {
       // The row the page keyed on is gone; start the run again instead of leaving it stuck.
       console.error('older page failed', e);
@@ -1199,8 +1235,24 @@
         await loadMessages(convId).catch(() => {});
       }
     } finally {
-      if (request === openingRequest) loadingOlder = false;
+      if (request === openingRequest && !awaitingOlder) loadingOlder = false;
     }
+  }
+
+  /** Nothing older is stored: have the network send its next page. `chat.synced` ends the wait. */
+  function askForOlder(convId: string) {
+    const conv = conversations.find((c) => c.id === convId) ?? selectedConversation;
+    if (!conv || conv.id !== convId || !remoteOlder.has(convId) || awaitingOlder) return;
+    loadingOlder = true;
+    awaitingOlder = { chat: convId, timer: window.setTimeout(stopAwaitingOlder, 60_000) };
+    syncConversation(conv.account_id, convId).catch(stopAwaitingOlder);
+  }
+
+  function stopAwaitingOlder() {
+    if (!awaitingOlder) return;
+    clearTimeout(awaitingOlder.timer);
+    awaitingOlder = null;
+    loadingOlder = false;
   }
 
   /** The page below a run the reader jumped into history from, read at the bottom. */
@@ -1320,6 +1372,7 @@
     }
     swapDraft(id);
     const request = ++openingRequest;
+    stopAwaitingOlder();
     unreadStart = null;
     selectedConversationId = id;
     listFocusId = id;
@@ -1340,6 +1393,15 @@
     });
     if (conv) await activateAccount(conv.account_id);
     await load;
+  }
+
+  /** Open a chat and put the cursor in its message box, so a number key leads straight to typing. */
+  async function openFromList(id: string) {
+    mobileTab = 'inbox';
+    showSetup = false;
+    void selectConversation(id);
+    await tick();
+    document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus();
   }
 
   async function openStartedChat(conv: Conversation) {
@@ -1366,20 +1428,12 @@
     await refresh();
   }
 
-  /** Ticks or unticks one network in the filter row; several can be on at once. */
-  async function toggleNetwork(connectorId: string) {
+  /** Shows one network's chats; picking the one already shown goes back to all of them. */
+  async function toggleNetwork(connectorId: string, keep = false) {
     closeSender();
     parkDraft();
-    const fromAccount = accounts.find((a) => a.id === selectedAccountId)?.connector_id;
-    const all = [...new Set(accounts.map((a) => a.connector_id))];
-    // No ticks means every network is on, so the first tap turns the others' view into "all but this one".
-    const current = selectedAccountId && fromAccount ? [fromAccount] : selectedNetworks.length ? selectedNetworks : all;
-    const next = current.includes(connectorId)
-      ? current.filter((c) => c !== connectorId)
-      : [...current, connectorId];
-    // Nothing ticked, or everything ticked, is the same as no filter.
     folderExplicit = false;
-    selectedNetworks = next.length === 0 || next.length >= all.length ? [] : next;
+    selectedNetworks = !keep && selectedNetworks.includes(connectorId) ? [] : [connectorId];
     selectedAccountId = null;
     searchAll = false;
     selectedFolderId = null;
@@ -1393,25 +1447,8 @@
     await refresh();
   }
 
-  /** From a reminder, scheduled message or todo in the calendar to its chat. */
-  async function openChatFromCalendar(conversationId: string, messageId: string | null) {
-    try {
-      const conv =
-        conversations.find((c) => c.id === conversationId) ??
-        (await calendarConversation(conversationId));
-      mobileTab = 'inbox';
-      await openStartedChat(conv);
-      if (messageId) {
-        await tick();
-        await jumpToMessage(messageId);
-      }
-    } catch (e) {
-      console.error('open chat from calendar failed', e);
-      toast.error('That chat could not be opened');
-    }
-  }
 
-  function selectMobileTab(tab: 'inbox' | 'calendar' | 'settings') {
+  function selectMobileTab(tab: 'inbox' | 'settings') {
     closeSender();
     parkDraft();
     mobileTab = tab;
@@ -1420,11 +1457,6 @@
     clearMessages();
   }
 
-  async function newCalendarEvent() {
-    selectMobileTab('calendar');
-    await tick();
-    calendarView?.openNewEvent();
-  }
 
   function clearSearch() {
     if (searchQuery) stopInboxSearch().catch(() => {});
@@ -2148,27 +2180,35 @@
     await loadMessages(selectedConversation.id);
   }
 
-  async function handleSendAttachment(attachment: AttachmentPayload) {
-    if (!selectedConversation) return;
+  /**
+   * Returns false when the file did not go out. `target` is the chat it was picked in: several
+   * pictures go one after another, and the person may open another chat meanwhile.
+   */
+  async function handleSendAttachment(attachment: AttachmentPayload, target?: Conversation): Promise<boolean> {
+    const conv = target ?? selectedConversation;
+    if (!conv) return false;
     sendError = null;
-    const replyTarget = replyingTo?.conversation_id === selectedConversation.id ? replyingTo : null;
+    const here = () => selectedConversationId === conv.id;
+    const replyTarget = replyingTo?.conversation_id === conv.id ? replyingTo : null;
     const wasReplyAll = replyingToAll;
-    replyingTo = null;
-    replyingToAll = false;
-    autoReplyQuote = '';
+    if (replyTarget) {
+      replyingTo = null;
+      replyingToAll = false;
+      autoReplyQuote = '';
+    }
+    let sent = true;
     try {
-      await sendAttachment(selectedConversation.account_id, selectedConversation.id, {
-        ...attachment,
-        reply_to_message_id: replyTarget?.id,
-      });
+      await sendAttachment(conv.account_id, conv.id, { ...attachment, reply_to_message_id: replyTarget?.id });
     } catch (e) {
+      sent = false;
       sendError = e instanceof Error ? e.message : String(e);
-      if (replyTarget && selectedConversationId === replyTarget.conversation_id) {
+      if (replyTarget && here()) {
         replyingTo = replyTarget;
         replyingToAll = wasReplyAll;
       }
     }
-    await loadMessages(selectedConversation.id);
+    if (here()) await loadMessages(conv.id);
+    return sent;
   }
 
   async function handleSendLater(sendAt: string) {
@@ -2260,8 +2300,7 @@
     authMessage = null;
     pendingAccountId = accountId;
     try {
-      const instagram = accounts.find((a) => a.id === accountId)?.connector_id === 'instagram';
-      await connectAccount(accountId, instagram ? { ...credentials, fresh_login: 'yes' } : credentials);
+      await connectAccount(accountId, credentials);
     } catch (e) {
       setupError = e instanceof Error ? e.message : String(e);
       connecting = false;
@@ -2314,32 +2353,32 @@
   }
 
   function convMenu(conv: Conversation, x: number, y: number) {
+    const account = accounts.find((a) => a.id === conv.account_id);
+    const shown = conv.send_receipts ?? account?.send_receipts ?? false;
     openMenu(
       x,
       y,
       [
         { id: 'open', label: 'Open' },
-        { id: 'pin', label: conv.pinned ? 'Unpin' : 'Pin' },
+        { id: 'pin', label: conv.pinned ? 'Unpin' : 'Pin to top' },
         { id: 'mute', label: conv.muted ? 'Unmute' : 'Mute' },
         { id: 'archive', label: conv.archived ? 'Unarchive' : 'Archive' },
-        { id: 'notes', label: 'Notes' },
-        { id: 'remind', label: 'Remind' },
-        { id: 'unread', label: 'Mark unread' },
-        { id: 'sep1', label: '', separator: true },
-        ...workspaces.map((w) => ({ id: `ws:${w.id}`, label: `Workspace: ${w.name}` })),
-        ...priorityGroups.map((g) => ({ id: `pg:${g.id}`, label: `Priority: ${g.name}` })),
-        { id: 'clear-pg', label: 'Clear priority' },
-        { id: 'sep2', label: '', separator: true },
-        { id: 'notify-on', label: 'Notify for this chat' },
-        { id: 'notify-off', label: 'Silence this chat' },
-        { id: 'notify-inherit', label: 'Notifications: inherit' },
-        { id: 'receipts-on', label: 'Send read receipts' },
-        { id: 'receipts-off', label: 'Don’t send read receipts' },
-        { id: 'receipts-inherit', label: 'Receipts: inherit' },
-        { id: 'sep3', label: '', separator: true },
-        ...autoDownloadMenuItems(conv),
+        { id: 'unread', label: 'Mark as unread' },
+        ...(account?.connector_id === 'email' ? [] : [
+          { id: 'nickname', label: conv.nickname ? 'Change nickname…' : 'Set nickname…' },
+          { id: 'background', label: 'Chat background…' },
+          { id: shown ? 'receipts-off' : 'receipts-on', label: shown ? 'Stop showing when I read' : 'Show when I read' },
+        ]),
       ],
       async (id) => {
+        if (id === 'nickname') {
+          namingChat = conv;
+          return;
+        }
+        if (id === 'background') {
+          paintingChat = conv;
+          return;
+        }
         if (id === 'open') {
           if (searchQuery) await openSearchName({ conversation: conv });
           else await selectConversation(conv.id);
@@ -2378,6 +2417,18 @@
     );
   }
 
+  const mutedNetworks = $derived([...new Set(accounts.map((a) => a.connector_id))].filter((id) => accounts.every((a) => a.connector_id !== id || a.muted)));
+
+  /** Right-click on an app: silence everything from it, whichever accounts it has. */
+  function networkMenu(connectorId: string, x: number, y: number) {
+    const name = connectors.find((c) => c.id === connectorId)?.name ?? connectorId;
+    const muted = !mutedNetworks.includes(connectorId);
+    openMenu(x, y, [{ id: 'mute', label: `${muted ? 'Mute' : 'Unmute'} ${name}` }], async () => {
+      for (const account of accounts.filter((a) => a.connector_id === connectorId && a.muted !== muted)) await updateAccount(account.id, { muted });
+      await refresh();
+    });
+  }
+
   function accountMenu(account: Account, x: number, y: number) {
     // The menu closes on select, so the account row that opened it is captured here for the
     // "sign out everywhere" popover, which must appear beside that row rather than centred.
@@ -2388,8 +2439,7 @@
       y,
       [
         { id: 'edit', label: 'Edit account' },
-        // Instagram can ask for a new login while the account still shows as connected.
-        ...(!account.disabled && (account.connector_id === 'instagram' || ['awaiting_auth', 'disconnected', 'error'].includes(account.status))
+        ...(!account.disabled && ['awaiting_auth', 'disconnected', 'error'].includes(account.status)
           ? [{ id: 'relogin', label: 'Log in again' }]
           : []),
         { id: 'mute', label: account.muted ? 'Unmute account' : 'Mute account' },
@@ -3021,6 +3071,24 @@
         panelOpen = false;
         return;
       }
+      if (e.defaultPrevented || showSetup || menuOpen) return;
+      if (settingsOpen) selectMobileTab('inbox');
+      else if (searchQuery) {
+        clearSearch();
+        void reloadConversationList();
+      } else if (mobileView === 'thread') {
+        closeSender();
+        mobileView = 'list';
+        (document.activeElement as HTMLElement | null)?.blur();
+      } else void hidePanel();
+      return;
+    }
+
+    if (isModKey(e) && key === 'f') {
+      e.preventDefault();
+      if (settingsOpen) selectMobileTab('inbox');
+      mobileView = 'list';
+      focusSearchNonce += 1;
       return;
     }
 
@@ -3134,16 +3202,20 @@
     const startedAt = performance.now();
     void initTelemetry();
     const measureExtras = () => {
+      if (viewerIsWide()) return;
       const screenW = window.screen?.width || window.innerWidth;
       narrowWidth = window.innerWidth < Math.min(900, screenW * 0.6);
     };
     measureExtras();
     const phoneQuery = window.matchMedia('(max-width: 639px)');
-    const syncPhone = () => (isPhone = phoneQuery.matches);
+    const syncPhone = () => {
+      if (!viewerIsWide()) isPhone = phoneQuery.matches;
+    };
     syncPhone();
     phoneQuery.addEventListener('change', syncPhone);
     window.addEventListener('resize', measureExtras);
     window.addEventListener('keydown', handleGlobalKeydown);
+    const stopRepeatedCommits = dropRepeatedCommit(window);
     mailPrefs.onallowsender = () => {
       const next = {
         ...appConfig,
@@ -3470,13 +3542,43 @@
       }
       if (event.kind === 'chat.synced') {
         const remote = event.payload.remote_id;
+        const accountId = event.payload.account_id;
+        const from = conversations.find((c) => c.account_id === accountId && c.remote_id === remote);
+        if (from) {
+          if (event.payload.has_more === true) remoteOlder.add(from.id);
+          else remoteOlder.delete(from.id);
+        }
         const conv = conversations.find((c) => c.id === selectedConversationId);
         if (
           selectedConversationId &&
           conv &&
+          (typeof accountId !== 'string' || conv.account_id === accountId) &&
           (typeof remote !== 'string' || !remote || conv.remote_id === remote)
         ) {
-          await refreshWindow(selectedConversationId);
+          const asked = awaitingOlder?.chat === conv.id;
+          if (asked) stopAwaitingOlder();
+          await refreshWindow(conv.id);
+          // What arrived may lie above the rows on screen, which the refresh does not reach.
+          if (selectedConversationId === conv.id && messages.length) {
+            hasOlder = true;
+            if (asked) await loadOlder(true);
+          }
+        }
+      }
+      if (event.kind === 'history.state') {
+        const { account_id: accountId, remote_id: remote, state, error } = event.payload as Record<string, unknown>;
+        if (typeof accountId === 'string') {
+          if (typeof remote === 'string') encryptedChats.add(`${accountId}:${remote}`);
+          const before = histories[accountId]?.state;
+          const next = typeof state === 'string' ? state : '';
+          if (before !== next || typeof error === 'string') {
+            histories[accountId] = { state: next, error: typeof error === 'string' ? error : undefined };
+          }
+          const conv = selectedConversation;
+          if (before === 'locked' && next === 'open' && conv?.account_id === accountId) {
+            toast.info('Older messages unlocked');
+            syncConversation(accountId, conv.id).catch(() => {});
+          }
         }
       }
       if (
@@ -3520,6 +3622,7 @@
       phoneQuery.removeEventListener('change', syncPhone);
       window.removeEventListener('resize', measureExtras);
       window.removeEventListener('keydown', handleGlobalKeydown);
+      stopRepeatedCommits();
       clearInterval(updateTimer);
       window.clearTimeout(inboxReloadTimer);
       window.clearTimeout(unreadCountsTimer);
@@ -3653,9 +3756,15 @@
         {conversations}
         drafts={listDrafts}
         {accounts}
+        {unreadCounts}
         selectedAccountId={selectedAccountId}
         {selectedNetworks}
         ontogglenetwork={toggleNetwork}
+        onpicknetwork={(id) => void toggleNetwork(id, true)}
+        onnetworkmenu={networkMenu}
+        {mutedNetworks}
+        notificationsOn={appConfig.notifications.enabled}
+        onnotifications={(enabled) => void persistConfig({ ...appConfig, notifications: { ...appConfig.notifications, enabled } })}
         selectedId={selectedConversationId}
         {searchQuery}
         searchFiltered={!!listAccountIds}
@@ -3672,7 +3781,9 @@
         onsearch={handleSearch}
         onsearchall={toggleSearchAll}
         onsearchhit={jumpToSearchHit}
-        onselect={selectConversation}
+        onselect={(id) => void openFromList(id)}
+        onsettings={() => selectMobileTab('settings')}
+        onaddaccount={() => (showSetup = true)}
         onstartchat={openStartedChat}
         onaccountselect={selectAccount}
         showArchived={showArchived}
@@ -3680,7 +3791,6 @@
         onrefresh={refresh}
         oncompose={() => {}}
         oncomposeemail={(accountId) => void newEmail(accountId)}
-        onnewevent={() => void newCalendarEvent()}
         oncontext={convMenu}
         {channelColor}
         datetimeFormat={appConfig.appearance.datetime_format || '12h_full'}
@@ -3694,6 +3804,12 @@
       />
     </div>
 
+    {#if settingsOpen}
+      <button class="settings-back" type="button" onclick={() => selectMobileTab('inbox')}>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+        Messages
+      </button>
+    {/if}
     <div class="settings-pane" class:visible={settingsOpen} class:hidden-mobile={!settingsOpen || mobileView === 'thread'}>
       <SettingsPanel
         {accounts}
@@ -3781,11 +3897,6 @@
       />
     </div>
 
-    {#if calendarOpen}
-      <div class="calendar-pane">
-        <CalendarView bind:this={calendarView} onopenchat={openChatFromCalendar} />
-      </div>
-    {/if}
 
     <div class="thread-pane" class:hidden-mobile={mobileView === 'list' || chatsHidden} class:hidden={chatsHidden} class:extras-top={extrasTop}>
       {#if !selectedConversation && !isPhone && hasUpdates}
@@ -3797,10 +3908,11 @@
         {messages}
         {unreadStart}
         loading={messagesLoading}
-        hasolder={hasOlder}
+        hasolder={hasOlder || (!!selectedConversationId && remoteOlder.has(selectedConversationId))}
+        historylock={historyLock}
         hasnewer={hasNewer}
         loadingolder={loadingOlder}
-        onloadolder={loadOlder}
+        onloadolder={() => void loadOlder()}
         onloadnewer={loadNewer}
         {accounts}
         {draft}
@@ -4019,6 +4131,38 @@
   }}
 />
 
+{#if paintingChat}
+  {@const chat = paintingChat}
+  {@const network = accounts.find((a) => a.id === chat.account_id)?.connector_id ?? ''}
+  <ChatBackgroundDialog
+    current={ownLook(chat.metadata)}
+    fallback={chatLook({ theme: chat.metadata?.theme })}
+    netColor={CONNECTOR_COLORS[network] ?? '#5b7bb0'}
+    app={connectors.find((k) => k.id === network)?.name ?? 'the app'}
+    resolve={async (path) => (path.startsWith('data:') ? path : resolveThumbUrl(path))}
+    oncancel={() => (paintingChat = null)}
+    onsave={async (choice) => {
+      await setChatBackground(chat.id, choice);
+      paintingChat = null;
+      await refresh();
+    }}
+  />
+{/if}
+{#if namingChat}
+  {@const chat = namingChat}
+  <NicknameDialog
+    original={chat.network_title ?? chat.title}
+    nickname={chat.nickname ?? ''}
+    app={connectors.find((k) => k.id === accounts.find((a) => a.id === chat.account_id)?.connector_id)?.name ?? 'the app'}
+    oncancel={() => (namingChat = null)}
+    onsave={async (nickname) => {
+      const id = chat.id;
+      namingChat = null;
+      await updateConversation(id, { nickname });
+      await refresh();
+    }}
+  />
+{/if}
 {#if editingAccount}
   <div class="account-edit-backdrop" role="presentation">
     <form class="account-edit" onsubmit={async (e) => { e.preventDefault(); if (!editingAccount || !editAccountName.trim()) return; await updateAccount(editingAccount.id, { name: editAccountName.trim(), accent_color: editAccountColor }); editingAccount = null; await refresh(); }}>
@@ -4345,5 +4489,12 @@
     .settings-pane { max-width: none; border-right: none; }
     .hidden-mobile { display: none !important; }
     .sidebar-wrap.hidden-mobile { display: none; }
+  }
+
+  .settings-back { display: flex; align-items: center; gap: 6px; flex: none; padding: 12px 14px; border: 0; position: relative; z-index: 3; align-self: flex-start; margin-bottom: -44px; height: 44px; background: none; color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
+  .settings-back:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  @media (max-width: 639px) {
+    .sidebar-wrap { display: none; }
+    .main { flex-direction: column; }
   }
 </style>

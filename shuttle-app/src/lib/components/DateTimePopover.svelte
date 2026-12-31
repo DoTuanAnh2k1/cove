@@ -51,7 +51,7 @@
   const candidateValue = $derived(toLocalDateTime(candidate));
   const tooEarly = $derived(!!minDate && candidate.getTime() < minDate.getTime());
 
-  const monthLabel = $derived(new Date(year, month, 1).toLocaleDateString(undefined, { month: 'long', year: 'numeric' }));
+  const monthLabel = $derived(new Date(year, month, 1).toLocaleDateString('en-GB', { month: 'long', year: 'numeric' }));
   const cells = $derived.by(() => {
     const first = new Date(year, month, 1);
     const lead = (first.getDay() + 6) % 7; // Monday first
@@ -260,7 +260,7 @@
         class:today={key === todayKey}
         class:selected={c.y === selYear && c.m === selMonth && c.d === day}
         disabled={dayDisabled(c)}
-        aria-label={new Date(c.y, c.m, c.d).toLocaleDateString(undefined, { dateStyle: 'full' })}
+        aria-label={new Date(c.y, c.m, c.d).toLocaleDateString('en-GB', { dateStyle: 'full' })}
         aria-pressed={c.y === selYear && c.m === selMonth && c.d === day}
         onclick={() => pickDay(c)}
       >{c.d}</button>

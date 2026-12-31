@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -39,6 +40,7 @@ from shuttle_ipc import (
     now_iso,
     read_line,
     req_account_id,
+    secure_mkdir,
     send,
     to_rfc3339,
 )
@@ -70,6 +72,7 @@ FOLDER_BATCH = 50
 # Pictures fetched without being asked. The app asks for the others as their rows are shown.
 EAGER_AVATARS = 200
 # Seconds between saves of how far each chat has been read.
+OUTBOX_KEEP_SECONDS = 24 * 3600
 MARKS_SAVE_EVERY = 30.0
 
 
@@ -95,6 +98,18 @@ def chat_in_list(chat: dict[str, Any]) -> bool:
     return False
 
 
+def fill_colors(fill: Any) -> list[int]:
+    """The colours of a `BackgroundFill`, first to last."""
+    fill = fill if isinstance(fill, dict) else {}
+    if isinstance(fill.get("colors"), list):  # backgroundFillFreeformGradient
+        found = fill["colors"]
+    elif "color" in fill:
+        found = [fill["color"]]
+    else:
+        found = [fill.get("top_color"), fill.get("bottom_color")]
+    return [int(c) & 0xFFFFFF for c in found if isinstance(c, int)]
+
+
 def folder_list(folder_id: int) -> dict[str, Any]:
     return {"@type": "chatListFolder", "chat_folder_id": folder_id}
 
@@ -116,9 +131,25 @@ def data_url(raw: bytes) -> str:
     return f"data:{mime};base64,{base64.b64encode(raw).decode()}"
 
 
+VIEW_ONCE_TEXT = "View once photo, video or voice message. Open it on your phone."
+
+
+def content_of(message: dict[str, Any]) -> dict[str, Any]:
+    """What a message carries. One that disappears after it is opened stays in Telegram: neither
+    its picture nor its tiny preview is taken, only a note that it is there."""
+    content = message.get("content") or {}
+    if content.get("is_secret") or (
+        message.get("self_destruct_type") and content.get("@type") != "messageText"
+    ):
+        return {"@type": "viewOnce"}
+    return content
+
+
 def content_text(content: dict[str, Any]) -> str:
     """Text for a message: the words when there are any, else a short label for what it carries."""
     kind = content.get("@type") or ""
+    if kind == "viewOnce" or content.get("is_secret"):
+        return VIEW_ONCE_TEXT
     if kind == "messageText":
         return ((content.get("text") or {}).get("text")) or ""
     caption = ((content.get("caption") or {}).get("text")) or ""
@@ -160,7 +191,7 @@ def last_message_facts(message: dict[str, Any]) -> dict[str, Any]:
     if not message or not message.get("date"):
         return {}
     return {
-        "preview": content_text(message.get("content") or {}) or None,
+        "preview": content_text(content_of(message)) or None,
         "last_message_at": to_rfc3339(message["date"]),
     }
 
@@ -191,6 +222,8 @@ def message_media(content: dict[str, Any]) -> Optional[dict[str, Any]]:
     None for anything else, including animated (Lottie / WebM) stickers, which keep their label.
     """
     kind = content.get("@type") or ""
+    if content.get("is_secret"):
+        return None
     if kind == "messagePhoto":
         holder = content.get("photo") or {}
         sizes = [s for s in holder.get("sizes") or [] if isinstance(s, dict) and s.get("photo")]
@@ -1139,7 +1172,20 @@ class TelegramSession:
         self._history_done: set[int] = set()
         # TDLib file id -> what is waiting for that picture ("account" or "chat:<id>").
         self._avatar_wait: dict[int, list[str]] = {}
+        self._user_photo: dict[int, dict[str, Any]] = {}
+        self._sender_asked: set[int] = set()
+        # Files handed to TDLib for upload, by the temporary id of their message.
+        self._uploads: dict[int, Path] = {}
+        self._sending: dict[int, dict[str, Any]] = {}
+        self._sent_early: dict[int, dict[str, Any]] = {}
         self._chat_photo: dict[int, dict[str, Any]] = {}
+        # The background and theme set for each chat, the settings of the themes Telegram names by
+        # an emoji, and what the app was last told, kept between runs so nothing is told twice.
+        self._backgrounds: dict[int, Any] = {}
+        self._themes: dict[int, Any] = {}
+        self._emoji_themes: dict[str, dict[str, Any]] = {}
+        self._looks_path = self.dir / "looks.json"
+        self._looks: dict[str, Any] = self._load_looks()
         self._calls = CallRegistry(self)
 
     def start(self) -> None:
@@ -1148,8 +1194,18 @@ class TelegramSession:
             raise FileNotFoundError(
                 "TDLib (tdjson) not found. Run ./connectors/tdlib/fetch.sh or set SHUTTLE_TDLIB."
             )
+        self._clean_outbox()
         self.td = TdJson(lib)
         threading.Thread(target=self._loop, daemon=True).start()
+
+    def _clean_outbox(self) -> None:
+        """Drop upload copies a crash left behind. TDLib resumes recent uploads, so those stay."""
+        try:
+            for folder in (self.dir / "outbox").iterdir():
+                if time.time() - folder.stat().st_mtime > OUTBOX_KEEP_SECONDS:
+                    shutil.rmtree(folder, ignore_errors=True)
+        except OSError:
+            pass
 
     def _loop(self) -> None:
         assert self.td
@@ -1256,6 +1312,9 @@ class TelegramSession:
         if isinstance(tag, dict) and "media" in tag:
             self._on_media_reply(event, tag)
             return
+        if isinstance(tag, dict) and "send" in tag:
+            self._on_send_reply(event, tag)
+            return
         if extra == "updateAuthorizationState":
             self._on_auth(event.get("authorization_state") or {})
         elif extra == "updateCall":
@@ -1263,7 +1322,12 @@ class TelegramSession:
         elif extra == "updateNewCallSignalingData":
             self._calls.on_signaling(event.get("call_id"), event.get("data"))
         elif extra == "updateNewMessage":
-            self._on_message(event.get("message") or {})
+            message = event.get("message") or {}
+            # Our own message is announced under a temporary id first; the final one follows.
+            if not message.get("sending_state"):
+                self._on_message(message)
+        elif extra in {"updateMessageSendSucceeded", "updateMessageSendFailed"}:
+            self._on_send_done(event)
         elif extra == "updateChatReadOutbox":
             # The other side read our messages up to this id: look its date up, since the
             # app matches by time and Telegram has no separate "delivered" tick.
@@ -1300,6 +1364,12 @@ class TelegramSession:
             photo = event.get("photo")
             if chat_id is not None and isinstance(photo, dict):
                 self._on_chat_photo(int(chat_id), photo)
+        elif extra == "updateChatBackground":
+            self._on_look(event.get("chat_id"), self._backgrounds, event.get("background"))
+        elif extra == "updateChatTheme":
+            self._on_look(event.get("chat_id"), self._themes, event.get("theme"))
+        elif extra == "updateEmojiChatThemes":
+            self._on_emoji_themes(event.get("chat_themes") or [])
         elif extra == "updateChatFolders":
             self._on_folders(event)
         elif extra == "updateChatPosition":
@@ -1340,7 +1410,7 @@ class TelegramSession:
             "api_id": int(api_id),
             "api_hash": str(api_hash),
             "system_language_code": "en",
-            "device_model": "Shuttle",
+            "device_model": "Cove",
             "system_version": "desktop",
             "application_version": VERSION,
             "@extra": {"tdlib_parameters": True},
@@ -1767,6 +1837,9 @@ class TelegramSession:
         cid = int(chat_id)
         if isinstance(chat.get("photo"), dict):
             self._on_chat_photo(cid, chat["photo"])
+        self._backgrounds[cid] = chat.get("background")
+        self._themes[cid] = chat.get("theme")
+        self._tell_look(cid)
         self._queue_history(cid, last)
 
     def _queue_history(self, chat_id: int, last: dict[str, Any]) -> None:
@@ -1993,6 +2066,92 @@ class TelegramSession:
             self._eager_avatars.add(chat_id)
             self._want_chat_avatar(chat_id, photo)
 
+    def _load_looks(self) -> dict[str, Any]:
+        try:
+            looks = json.loads(self._looks_path.read_text("utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return looks if isinstance(looks, dict) else {}
+
+    def _on_look(self, chat_id: Any, looks: dict[int, Any], look: Any) -> None:
+        if chat_id is None:
+            return
+        looks[int(chat_id)] = look
+        self._tell_look(int(chat_id))
+
+    def _on_emoji_themes(self, themes: list[Any]) -> None:
+        self._emoji_themes = {str(t.get("name")): t for t in themes if isinstance(t, dict)}
+        for chat_id in {*self._themes, *self._backgrounds}:
+            self._tell_look(chat_id)
+
+    def _theme_settings(self, chat_id: int) -> Optional[dict[str, Any]]:
+        """The dark settings of the chat's theme. None while Telegram has not described it yet."""
+        theme = self._themes.get(chat_id)
+        background = ((self._backgrounds.get(chat_id) or {}).get("background") or {}).get("type") or {}
+        if isinstance(theme, dict) and isinstance(theme.get("gift_theme"), dict):
+            found = theme["gift_theme"]
+        else:
+            name = (theme or {}).get("name") or background.get("theme_name")
+            if not name:
+                return {}
+            found = self._emoji_themes.get(str(name))
+            if found is None:
+                return None
+        return found.get("dark_settings") or found.get("light_settings") or {}
+
+    def _tell_look(self, chat_id: int) -> None:
+        """Tell the app the colours and picture of a chat whenever they change."""
+        if chat_id not in self._chats_emitted:
+            return
+        settings = self._theme_settings(chat_id)
+        if settings is None:
+            return
+        background = (self._backgrounds.get(chat_id) or {}).get("background") or {}
+        kind = background.get("type") or {}
+        colors = fill_colors(settings.get("outgoing_message_fill")) or fill_colors(kind.get("fill"))
+        picture = ""
+        if kind.get("@type") == "backgroundTypeWallpaper" and background.get("id") is not None:
+            # A pattern is a drawing in Telegram's own format; its colours stand in for it.
+            target = account_media_dir(self.account_id, "backgrounds") / f"{int(background['id'])}.jpg"
+            if target.is_file():
+                picture = str(target)
+            else:
+                file = (background.get("document") or {}).get("document")
+                self._want_avatar(f"background:{chat_id}:{target.name}", file)
+        look = None
+        if colors or picture:
+            color = lambda c: f"#{c:06x}"
+            look = {
+                "color": color(colors[0]) if colors else "",
+                "end": color(colors[-1]) if colors else "",
+                "picture": picture,
+            }
+        if look == self._looks.get(str(chat_id)):
+            return
+        if look:
+            self._looks[str(chat_id)] = look
+        else:
+            self._looks.pop(str(chat_id), None)
+        emit_event(self.account_id, "chat.theme", {"remote_id": str(chat_id), "theme": look})
+        try:
+            part = self._looks_path.with_suffix(".part")
+            part.write_text(json.dumps(self._looks), "utf-8")
+            part.replace(self._looks_path)
+        except OSError as e:
+            log(CONNECTOR_ID, f"chat looks: {e}")
+
+    def _keep_background(self, key: str, raw: bytes) -> None:
+        _, chat_id, name = key.split(":")
+        target = account_media_dir(self.account_id, "backgrounds") / name
+        try:
+            part = target.with_name(target.name + ".part")
+            part.write_bytes(raw)
+            part.replace(target)
+        except OSError as e:
+            log(CONNECTOR_ID, f"chat background: {e}")
+            return
+        self._tell_look(int(chat_id))
+
     def _on_user(self, user: dict[str, Any]) -> None:
         name = full_name(user)
         if user.get("id") is not None:
@@ -2002,6 +2161,9 @@ class TelegramSession:
             phone = user.get("phone_number")
             if isinstance(phone, str) and phone.strip():
                 self._user_phones[uid] = phone.strip()
+            photo = (user.get("profile_photo") or {}).get("small")
+            if isinstance(photo, dict):
+                self._user_photo[uid] = photo
 
     def _sender_name(self, chat_id: int, sender: dict[str, Any]) -> Optional[str]:
         """Who wrote a message: a person, or a chat posting as itself in another one."""
@@ -2057,15 +2219,41 @@ class TelegramSession:
             return
         if not raw:
             return
+        if key.startswith("background:"):
+            self._keep_background(key, raw)
+            return
         data = data_url(raw)
         if key == "account":
             emit_event(self.account_id, "account.avatar", {"avatar_data": data})
+        elif key.startswith("sender:"):
+            target = self._sender_avatar_path(int(key[len("sender:") :]))
+            try:
+                part = target.with_name(target.name + ".part")
+                part.write_bytes(raw)
+                part.replace(target)
+            except OSError as e:
+                log(CONNECTOR_ID, f"sender picture: {e}")
         elif key.startswith("chat:"):
             emit_event(
                 self.account_id,
                 "avatar.updated",
                 {"remote_id": key[len("chat:") :], "avatar_data": data},
             )
+
+    def _sender_avatar_path(self, user_id: int) -> Path:
+        return account_media_dir(self.account_id, "avatars") / f"{user_id}.jpg"
+
+    def _sender_avatar(self, chat_id: int, sender: dict[str, Any]) -> Optional[str]:
+        """Where a group member's picture is, or will be once Telegram sends it."""
+        uid = int(sender.get("user_id") or 0)
+        photo = self._user_photo.get(uid)
+        if not photo or self._chat_facts.get(chat_id, {}).get("conversation_type") != "group":
+            return None
+        path = self._sender_avatar_path(uid)
+        if uid not in self._sender_asked:
+            self._sender_asked.add(uid)
+            self._want_avatar(f"sender:{uid}", photo)
+        return str(path)
 
     def emit_avatar(self, remote_id: str) -> None:
         """Answer a request for one chat's picture."""
@@ -2094,7 +2282,7 @@ class TelegramSession:
         chat_id = msg.get("chat_id")
         if chat_id is None:
             return
-        content = msg.get("content") or {}
+        content = content_of(msg)
         media = message_media(content)
         facts: dict[str, Any] = {}
         if media:
@@ -2116,6 +2304,10 @@ class TelegramSession:
         sender_name = None if outgoing else self._sender_name(int(chat_id), msg.get("sender_id") or {})
         if sender_name:
             facts["sender_name"] = sender_name
+        if not outgoing:
+            picture = self._sender_avatar(int(chat_id), msg.get("sender_id") or {})
+            if picture:
+                facts["sender_avatar_path"] = picture
         emit_event(
             self.account_id,
             "message.sent" if outgoing else "message.received",
@@ -2176,7 +2368,7 @@ class TelegramSession:
         chat_id, mid = tag["media"]
         kind = event.get("@type")
         if kind == "message":
-            media = message_media(event.get("content") or {})
+            media = message_media(content_of(event))
             if not media:
                 self._media_done(chat_id, mid, {"error": "This message has no downloadable file"})
                 return
@@ -2229,26 +2421,135 @@ class TelegramSession:
             {"conversation_id": str(chat_id), "message_id": str(message_id), **result},
         )
 
-    def send_text(self, remote_id: str, text: str) -> None:
-        if not self.td:
-            emit_error("not connected")
-            return
+    def _reply_error(self, request_id: Optional[str], message: str) -> None:
+        msg: dict[str, Any] = {"type": "error", "message": message, "account_id": self.account_id}
+        if request_id:
+            msg["request_id"] = request_id
+        send(msg)
+
+    def _send_content(
+        self,
+        req: dict[str, Any],
+        content: dict[str, Any],
+        upload: Optional[Path] = None,
+        otherwise: Optional[dict[str, Any]] = None,
+    ) -> None:
+        remote_id, request_id = str(req.get("conversation_id") or ""), req.get("request_id")
         try:
             chat_id = int(remote_id)
         except ValueError:
-            emit_error(f"invalid telegram chat id: {remote_id}")
+            chat_id = 0
+        if not self.td or not self.ready or not chat_id:
+            self._drop_upload(upload)
+            self._reply_error(request_id, "Telegram is not connected" if chat_id else "invalid Telegram chat")
             return
-        self.td.send(
-            {
-                "@type": "sendMessage",
-                "chat_id": chat_id,
-                "input_message_content": {
-                    "@type": "inputMessageText",
-                    "text": {"@type": "formattedText", "text": text},
-                },
-            }
-        )
-        send({"type": "ok", "request_id": None})
+        request: dict[str, Any] = {
+            "@type": "sendMessage",
+            "chat_id": chat_id,
+            "input_message_content": content,
+            "@extra": {"send": request_id, "chat": remote_id, "upload": str(upload) if upload else None},
+        }
+        reply = str(req.get("reply_to_id") or "")
+        if reply.isdigit():
+            request["reply_to"] = {"@type": "inputMessageReplyToMessage", "message_id": int(reply)}
+        if otherwise:
+            retry = {**request, "input_message_content": otherwise, "@extra": dict(request["@extra"])}
+            request["@extra"]["retry"] = retry
+        self.td.send(request)
+
+    def send_text(self, req: dict[str, Any]) -> None:
+        text = {"@type": "formattedText", "text": str(req.get("text") or "")}
+        self._send_content(req, {"@type": "inputMessageText", "text": text})
+
+    def send_attachment(self, req: dict[str, Any]) -> None:
+        """Send one picture, video, sound or file. TDLib uploads from disk, so it is staged there."""
+        request_id = req.get("request_id")
+        data, source = req.get("data_base64"), req.get("path")
+        kind = str(req.get("kind") or "document").lower()
+        if not data and not source:
+            self._reply_error(request_id, "Telegram can send pictures and files from here, not this")
+            return
+        name = Path(str(req.get("filename") or source or "file")).name or "file"
+        folder: Optional[Path] = None
+        try:
+            root = self.dir / "outbox"
+            secure_mkdir(root)
+            folder = Path(tempfile.mkdtemp(dir=root))
+            staged = folder / name[-120:]
+            if data:
+                staged.write_bytes(base64.b64decode(data))
+            else:
+                shutil.copyfile(str(source), staged)
+        except (OSError, ValueError) as e:
+            self._drop_upload(folder / "x" if folder else None)
+            self._reply_error(request_id, f"Could not prepare the file: {e}")
+            return
+        file = {"@type": "inputFileLocal", "path": str(staged)}
+        caption = {"@type": "formattedText", "text": str(req.get("caption") or "")}
+        # Telegram takes photos up to 10 MB; animated and larger ones go as files, uncompressed.
+        photo = kind == "image" and staged.stat().st_size <= 10_000_000 and staged.suffix.lower() != ".gif"
+        if photo:
+            shape, field = "Photo", "photo"
+        elif kind == "video":
+            shape, field = "Video", "video"
+        elif kind == "gif" or staged.suffix.lower() == ".gif":
+            shape, field = "Animation", "animation"
+        elif kind == "audio":
+            shape, field = "Audio", "audio"
+        elif kind == "ptt":
+            shape, field = "VoiceNote", "voice_note"
+        else:
+            shape, field = "Document", "document"
+        flat = {"@type": f"inputMessage{shape}", field: file, "caption": caption}
+        # Newer TDLib builds wrap the file in its own object and refuse the flat form, older
+        # ones the other way round. The refused try sends nothing, so the second one is safe.
+        self._send_content(req, {**flat, field: {"@type": f"input{shape}", field: file}}, staged, flat)
+
+    @staticmethod
+    def _drop_upload(staged: Optional[Path]) -> None:
+        if staged:
+            shutil.rmtree(staged.parent, ignore_errors=True)
+
+    def _on_send_reply(self, event: dict[str, Any], tag: dict[str, Any]) -> None:
+        """TDLib took the message (it still has a temporary id) or refused it."""
+        staged = Path(tag["upload"]) if tag.get("upload") else None
+        if event.get("@type") != "message":
+            if tag.get("retry") and event.get("code") == 400 and self.td:
+                self.td.send(tag["retry"])
+                return
+            self._drop_upload(staged)
+            self._reply_error(tag.get("send"), str(event.get("message") or "Telegram refused the message"))
+            return
+        temporary = int(event.get("id") or 0)
+        self._sending[temporary] = {"send": tag.get("send"), "chat": tag["chat"]}
+        if staged:
+            self._uploads[temporary] = staged
+        done = self._sent_early.pop(temporary, None)
+        if done:
+            self._on_send_done(done)
+
+    def _on_send_done(self, event: dict[str, Any]) -> None:
+        """The server's verdict on a message sent from here, matched by its temporary id."""
+        old, message = int(event.get("old_message_id") or 0), event.get("message") or {}
+        tag = self._sending.pop(old, None)
+        if tag is None:
+            if len(self._sent_early) < 200:
+                self._sent_early[old] = event
+            return
+        self._drop_upload(self._uploads.pop(old, None))
+        if event.get("@type") == "updateMessageSendSucceeded":
+            send(
+                {
+                    "type": "ok",
+                    "account_id": self.account_id,
+                    "request_id": tag.get("send"),
+                    "conversation_id": tag["chat"],
+                    "message_id": str(message.get("id")),
+                }
+            )
+            return
+        reason = (event.get("error") or {}).get("message") or event.get("error_message")
+        self._reply_error(tag.get("send"), str(reason or "Telegram could not send the message"))
 
     def fetch_contact_profile(self, remote_id: str) -> None:
         phone = None
@@ -2373,7 +2674,12 @@ def main() -> None:
             if not session:
                 emit_error("not connected", account_id)
                 continue
-            session.send_text(req.get("conversation_id") or "", req.get("text") or "")
+            session.send_text(req)
+        elif rtype == "send_attachment":
+            if not session:
+                emit_error("not connected", account_id)
+                continue
+            session.send_attachment(req)
         elif rtype == "download_media":
             if session:
                 session.download_media(req.get("conversation_id") or "", req.get("message_id") or "")

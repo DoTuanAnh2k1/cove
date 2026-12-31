@@ -598,8 +598,24 @@ class MediaTests(unittest.TestCase):
         }
         [payload] = self.events(lambda: session._handle(done))
         self.assertEqual(Path(payload["media_path"]).read_bytes(), b"jpeg")
-        self.assertIn("media_cache", payload["media_path"])
+        self.assertEqual(Path(payload["media_path"]).parts[-3:-1], ("acc-1", "media"))
         self.assertEqual(payload["message_id"], "7")
+
+    def test_a_view_once_photo_stays_in_telegram(self):
+        immediately = {"self_destruct_type": {"@type": "messageSelfDestructTypeImmediately"}}
+        for n, (extra, secret) in enumerate(((immediately, False), ({}, True))):
+            session, td = make_session({})
+            session.ready = True
+            msg = {"id": 70 + n, "chat_id": 5, "date": 1700000000, "content": {**PHOTO, "is_secret": secret}, **extra}
+            [payload] = self.events(lambda: session._on_message(msg, history=True))
+            message = payload["message"]
+            self.assertIn("View once", message["text"])
+            self.assertNotIn("Beach", message["text"])
+            self.assertFalse(message.get("media_type") or message.get("thumbnail_path"))
+            sent = len(td.sent)
+            [payload] = self.events(lambda: session._handle({"@type": "message", **msg, "@extra": {"media": [5, 70 + n]}}))
+            self.assertIn("error", payload)
+            self.assertEqual(len(td.sent), sent)
 
     def test_a_failed_download_reports_an_error(self):
         session, _ = make_session({})
@@ -820,6 +836,75 @@ class PinnedTests(unittest.TestCase):
         self.assertEqual([r["@type"] for r in self.td.sent], ["getChat"])
         self.feed({**orphan, "positions": [join["position"]]})
         self.assertEqual(len(self.pinned_flags()), 1)
+
+
+class LookTests(unittest.TestCase):
+    """The wallpaper and theme a chat has on Telegram."""
+
+    def setUp(self):
+        self.out: list[dict] = []
+        patcher = mock.patch.object(shuttle_ipc, "send", side_effect=self.out.append)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.session, self.td = make_session({})
+        self.session._looks_path.unlink(missing_ok=True)
+        self.session._looks = {}
+        self.addCleanup(self.session._looks_path.unlink, missing_ok=True)
+
+    def feed(self, event: dict) -> None:
+        self.session._handle(event)
+
+    def chat(self, **facts) -> None:
+        position = {"list": {"@type": "chatListMain"}, "order": "5"}
+        self.feed({"@type": "updateNewChat", "chat": {"id": 7, "title": "A", "type": {"@type": "chatTypePrivate"}, "positions": [position], **facts}})
+
+    def looks(self) -> list:
+        return [m["payload"]["theme"] for m in self.out if m.get("kind", m.get("event")) == "chat.theme"]
+
+    THEMES = {
+        "@type": "updateEmojiChatThemes",
+        "chat_themes": [{"name": "X", "dark_settings": {"outgoing_message_fill": {"@type": "backgroundFillFreeformGradient", "colors": [0x112233, 5, 0x445566]}}}],
+    }
+
+    def test_a_theme_is_told_once_its_colours_are_known(self):
+        self.chat(theme={"@type": "chatThemeEmoji", "name": "X"})
+        self.assertEqual(self.looks(), [])
+        self.feed(self.THEMES)
+        self.feed(self.THEMES)
+        self.assertEqual(self.looks(), [{"color": "#112233", "end": "#445566", "picture": ""}])
+        self.feed({"@type": "updateChatTheme", "chat_id": 7, "theme": None})
+        self.assertEqual(self.looks()[-1], None)
+        self.assertEqual(len(self.looks()), 2)
+
+    def test_a_chat_without_a_look_says_nothing(self):
+        self.chat()
+        self.feed(self.THEMES)
+        self.assertEqual(self.looks(), [])
+
+    def test_a_wallpaper_is_downloaded_and_then_shown(self):
+        wallpaper = {
+            "background": {
+                "id": "991",
+                "type": {"@type": "backgroundTypeWallpaper"},
+                "document": {"document": {"id": 55, "local": {}}},
+            }
+        }
+        self.chat(background=wallpaper)
+        self.assertIn(55, [r.get("file_id") for r in self.td.sent if r["@type"] == "downloadFile"])
+        source = Path(_TEST_DATA) / "wall.jpg"
+        source.write_bytes(b"jpeg")
+        self.feed({"@type": "updateFile", "file": {"id": 55, "local": {"is_downloading_completed": True, "path": str(source)}}})
+        look = self.looks()[-1]
+        self.assertEqual(look["color"], "")
+        self.assertEqual(Path(look["picture"]).read_bytes(), b"jpeg")
+        # The next run knows what was told.
+        again, _ = make_session({})
+        self.assertEqual(again._looks["7"], look)
+
+    def test_colours_stand_in_for_a_pattern(self):
+        fill = {"@type": "backgroundFillGradient", "top_color": 0x010203, "bottom_color": 0x040506}
+        self.chat(background={"background": {"id": "1", "type": {"@type": "backgroundTypePattern", "fill": fill}}})
+        self.assertEqual(self.looks(), [{"color": "#010203", "end": "#040506", "picture": ""}])
 
 
 class OwnPhotoTests(unittest.TestCase):
@@ -1395,6 +1480,116 @@ class CallTests(unittest.TestCase):
             self.assertEqual(self.sent("discardCall")[0]["call_id"], 9)
             self.assertEqual(self.last("call.error")["call_id"], "9")
             self.assertEqual(self.events("call.ringing"), [])
+
+
+class SendTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.session, self.td = make_session({})
+        self.session.ready = True
+        self.out: list[dict] = []
+        for patch in (
+            mock.patch.object(shuttle_ipc, "send", side_effect=self.out.append),
+            mock.patch.object(tg, "send", side_effect=self.out.append),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(shutil.rmtree, self.session.dir / "outbox", True)
+
+    def picture(self, **more) -> dict:
+        data = base64.b64encode(b"pixels").decode()
+        return {"conversation_id": "7", "kind": "image", "filename": "a.png", "data_base64": data, "request_id": "r1", **more}
+
+    def answer(self, reply: dict, at: int = -1) -> None:
+        """What TDLib says to the request it was sent."""
+        self.session._handle({**reply, "@extra": self.td.sent[at]["@extra"]})
+
+    def finish(self, old: int, new: int) -> None:
+        event = {"@type": "updateMessageSendSucceeded", "old_message_id": old, "message": {"id": new, "chat_id": 7}}
+        self.session._handle(event)
+
+    def staged(self) -> list[Path]:
+        return [p for p in (self.session.dir / "outbox").rglob("*") if p.is_file()]
+
+    def test_text_is_confirmed_only_with_its_final_id(self):
+        self.session.send_text({"conversation_id": "7", "text": "hello", "request_id": "r1", "reply_to_id": "55"})
+        self.assertEqual(self.td.sent[0]["reply_to"]["message_id"], 55)
+        self.answer({"@type": "message", "id": 100})
+        self.assertEqual(self.out, [])
+        self.finish(100, 101)
+        self.assertEqual((self.out[0]["type"], self.out[0]["request_id"], self.out[0]["message_id"]), ("ok", "r1", "101"))
+
+    def test_the_verdict_may_come_before_the_reply(self):
+        self.session.send_text({"conversation_id": "7", "text": "a", "request_id": "r1"})
+        self.finish(100, 101)
+        self.answer({"@type": "message", "id": 100})
+        self.assertEqual([m["message_id"] for m in self.out], ["101"])
+
+    def test_a_picture_is_uploaded_from_a_copy_that_goes_away_afterwards(self):
+        self.session.send_attachment(self.picture(caption="xem"))
+        content = self.td.sent[0]["input_message_content"]
+        self.assertEqual((content["@type"], content["caption"]["text"]), ("inputMessagePhoto", "xem"))
+        self.assertEqual(self.staged()[0].read_bytes(), b"pixels")
+        self.answer({"@type": "message", "id": 100})
+        self.assertEqual(len(self.staged()), 1)
+        self.finish(100, 101)
+        self.assertEqual(self.staged(), [])
+
+    def test_the_other_tdlib_spelling_is_tried_once(self):
+        self.session.send_attachment(self.picture())
+        self.answer({"@type": "error", "code": 400, "message": "bad"})
+        self.assertEqual(self.out, [])
+        self.assertEqual(self.td.sent[1]["input_message_content"]["photo"]["@type"], "inputFileLocal")
+        self.answer({"@type": "error", "code": 400, "message": "bad"})
+        self.assertEqual(len(self.td.sent), 2)
+        self.assertEqual([(m["type"], m["request_id"], m["message"]) for m in self.out], [("error", "r1", "bad")])
+        self.assertEqual(self.staged(), [])
+
+    def test_several_pictures_each_get_their_own_answer(self):
+        for n in range(3):
+            self.session.send_attachment(self.picture(request_id=f"r{n}"))
+            self.answer({"@type": "message", "id": 100 + n})
+        for n in (2, 0, 1):
+            self.finish(100 + n, 200 + n)
+        self.assertEqual([(m["request_id"], m["message_id"]) for m in self.out], [("r2", "202"), ("r0", "200"), ("r1", "201")])
+
+    def test_a_file_name_stays_inside_the_outbox(self):
+        self.session.send_attachment(self.picture(filename="../../evil.png"))
+        self.assertEqual(self.staged()[0].name, "evil.png")
+
+    def test_a_failed_send_gives_the_reason(self):
+        self.session.send_text({"conversation_id": "7", "text": "a", "request_id": "r1"})
+        self.answer({"@type": "message", "id": 100})
+        self.session._handle(
+            {"@type": "updateMessageSendFailed", "old_message_id": 100, "message": {"id": 1}, "error": {"message": "CHAT_WRITE_FORBIDDEN"}}
+        )
+        self.assertEqual((self.out[0]["type"], self.out[0]["message"]), ("error", "CHAT_WRITE_FORBIDDEN"))
+
+    def test_nothing_is_sent_or_kept_while_logged_out(self):
+        self.session.ready = False
+        self.session.send_attachment(self.picture())
+        self.assertEqual((self.td.sent, self.staged()), ([], []))
+        self.assertEqual(self.out[0]["request_id"], "r1")
+
+    def test_only_old_leftovers_are_removed_at_start(self):
+        root = self.session.dir / "outbox"
+        for name, age in (("old", 2 * tg.OUTBOX_KEEP_SECONDS), ("new", 0)):
+            (root / name).mkdir(parents=True)
+            os.utime(root / name, (time.time() - age,) * 2)
+        self.session._clean_outbox()
+        self.assertEqual([p.name for p in root.iterdir()], ["new"])
+
+
+class GroupSenderPictureTests(unittest.TestCase):
+    def test_a_group_members_picture_is_asked_for_once(self):
+        session, _ = make_session({})
+        session._user_photo[5] = {"id": 9}
+        session._chat_facts = {7: {"conversation_type": "group"}, 5: {"conversation_type": "direct"}}
+        with mock.patch.object(session, "_want_avatar") as want:
+            paths = {session._sender_avatar(7, {"user_id": 5}) for _ in range(3)}
+            self.assertEqual(paths, {str(session._sender_avatar_path(5))})
+            want.assert_called_once_with("sender:5", {"id": 9})
+            self.assertIsNone(session._sender_avatar(5, {"user_id": 5}))
+            self.assertIsNone(session._sender_avatar(7, {"user_id": 6}))
 
 
 if __name__ == "__main__":

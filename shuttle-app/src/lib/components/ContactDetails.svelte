@@ -303,6 +303,7 @@
       </div>
       <div class="hero-text">
         <div class="name">{conversation.title}</div>
+        {#if conversation.network_title}<div class="sub">{conversation.network_title}</div>{/if}
         {#if profile.username && profile.username !== conversation.title}
           <div class="sub">@{profile.username}</div>
         {/if}
@@ -411,7 +412,7 @@
           {#each tabItems as item (item.id)}
             <div class="tab-item">
               <span class="tab-preview">{item.body || ''}</span>
-              <span class="tab-time">{new Date(item.timestamp).toLocaleDateString()}</span>
+              <span class="tab-time">{new Date(item.timestamp).toLocaleDateString('en-GB')}</span>
             </div>
           {/each}
         {/if}

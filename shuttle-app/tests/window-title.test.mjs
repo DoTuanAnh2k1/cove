@@ -13,9 +13,9 @@ const result = await build({
 const { windowTitle } = await import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
 
 test('title is the app name and version with no unread count', () => {
-  assert.equal(windowTitle('0.6.1', 0), 'Shuttle 0.6.1');
+  assert.equal(windowTitle('0.6.1', 0), 'Cove 0.6.1');
 });
 
 test('title leads with the unread count', () => {
-  assert.equal(windowTitle('0.6.1', 3), '(3) Shuttle 0.6.1');
+  assert.equal(windowTitle('0.6.1', 3), '(3) Cove 0.6.1');
 });

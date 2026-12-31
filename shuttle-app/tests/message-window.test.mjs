@@ -12,6 +12,7 @@ const {
   reReadSpan,
   replaceRow,
   removeRow,
+  keepUnchanged,
 } = await import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
 
 const rows = (...ids) => ids.map((id) => ({ id, body: id }));
@@ -94,4 +95,13 @@ test('a removed row leaves the window and the flags alone', () => {
   const window = removeRow(emptyWindow(), 'nope');
   assert.deepEqual(ids(window), []);
   assert.deepEqual(ids(removeRow(openWindow(page(['a', 'b'], true, true)), 'a')), ['b']);
+});
+
+test('rows read again keep their object unless something in them changed', () => {
+  const held = rows('a', 'b', 'c');
+  assert.equal(keepUnchanged(held, rows('a', 'b', 'c')), held);
+  const next = keepUnchanged(held, [{ id: 'b', body: 'edited' }, { id: 'c', body: 'c' }, { id: 'd', body: 'd' }]);
+  assert.deepEqual(next.map((m) => m.body), ['edited', 'c', 'd']);
+  assert.equal(next[1], held[2]);
+  assert.notEqual(next[0], held[1]);
 });

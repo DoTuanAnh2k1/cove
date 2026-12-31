@@ -5,6 +5,7 @@ export type ChatKind = 'direct' | 'group' | 'channel';
 /** What a chat knows about its own name. `Conversation` satisfies this. */
 export interface NameFacts {
   title?: string | null;
+  nickname?: string | null;
   remote_id?: string | null;
   conversation_type?: string | null;
   metadata?: Record<string, unknown> | null;
@@ -66,12 +67,13 @@ function fallbackLabel(source: NameFacts, kind: ChatKind): string {
 }
 
 /**
- * The name to draw for a chat. A real name wins over every placeholder, in this order: the
+ * The name to draw for a chat. The user's nickname always wins. Then a real name wins over every placeholder, in this order: the
  * stored title, the names the connector reported, then `alternatives` (for example the same
  * remote id seen through another account). With no real name left the label stays neutral
  * instead of repeating a placeholder.
  */
 export function displayName(source: NameFacts, alternatives: Array<string | null | undefined> = []): string {
+  if (source.nickname) return source.nickname;
   const kind = chatKind(source);
   const names = reportedNames(source.metadata);
   const candidates =

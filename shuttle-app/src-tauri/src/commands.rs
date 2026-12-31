@@ -36,7 +36,7 @@ pub struct AppState {
     pub inbox_search: Arc<std::sync::atomic::AtomicU64>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_accounts(state: State<'_, AppState>) -> Result<Vec<Account>, String> {
     let mut accounts = state.db.list_accounts().map_err(|e| e.to_string())?;
     for account in &mut accounts {
@@ -161,6 +161,7 @@ pub fn create_account(
 /// has logged in before is never touched. Returns whether anything was removed.
 #[tauri::command]
 pub fn discard_pending_account(
+    app: AppHandle,
     state: State<'_, AppState>,
     account_id: String,
 ) -> Result<bool, String> {
@@ -175,6 +176,7 @@ pub fn discard_pending_account(
     {
         return Ok(false);
     }
+    crate::web_login::close(&app, &account_id);
     state
         .connectors
         .wipe_account(&account_id, &account.connector_id);
@@ -186,7 +188,12 @@ pub fn discard_pending_account(
 }
 
 #[tauri::command]
-pub fn delete_account(state: State<'_, AppState>, account_id: String) -> Result<(), String> {
+pub fn delete_account(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<(), String> {
+    crate::web_login::close(&app, &account_id);
     let connector_id = state
         .db
         .get_account(&account_id)
@@ -197,6 +204,7 @@ pub fn delete_account(state: State<'_, AppState>, account_id: String) -> Result<
         .db
         .delete_account(&account_id)
         .map_err(|e| e.to_string())?;
+    crate::media_store::drop_account_backgrounds(state.db.data_dir(), &account_id);
     let mut props = serde_json::Map::new();
     props.insert("connector_type".into(), serde_json::json!(connector_id));
     state.telemetry.track("account_removed", props);
@@ -274,7 +282,7 @@ pub async fn revoke_account_session(
     Ok(outcome)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_active_account(
     state: State<'_, AppState>,
     account_id: Option<String>,
@@ -283,7 +291,7 @@ pub fn set_active_account(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_conversations(
     state: State<'_, AppState>,
     account_id: Option<String>,
@@ -337,7 +345,7 @@ pub fn count_conversations(
 }
 
 /// One page of a chat's messages, oldest first, with whether the chat has more on each side.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_messages(
     state: State<'_, AppState>,
     conversation_id: String,
@@ -801,7 +809,7 @@ pub async fn send_attachment(
         .await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn mark_read(
     state: State<'_, AppState>,
     conversation_id: String,
@@ -841,7 +849,7 @@ pub fn mark_unread(state: State<'_, AppState>, conversation_id: String) -> Resul
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_conversation(
     state: State<'_, AppState>,
     conversation_id: String,
@@ -853,7 +861,67 @@ pub fn update_conversation(
         .map_err(|e| e.to_string())
 }
 
+/// Give a chat a background of its own in this app: two colours, a picture, or both. `picture` is
+/// a new one (base64), `keep_picture` leaves the current one. No colour and no picture brings the
+/// network's own look back.
+#[tauri::command(async)]
+pub fn set_chat_background(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    color: String,
+    end: String,
+    picture: Option<String>,
+    keep_picture: bool,
+) -> Result<Conversation, String> {
+    let is_color = |c: &str| c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit());
+    if ![&color, &end].iter().all(|c| c.is_empty() || is_color(c)) {
+        return Err("That is not a colour".into());
+    }
+    let data_dir = state.db.data_dir();
+    let conv = state.db.get_conversation(&conversation_id).map_err(|e| e.to_string())?;
+    let old = conv.metadata["background"]["picture"].as_str().unwrap_or_default().to_string();
+    let path = match picture {
+        Some(data) => {
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .map_err(|e| e.to_string())?;
+            crate::media_store::store_background(data_dir, &conv.account_id, &bytes)?
+                .to_string_lossy()
+                .into_owned()
+        }
+        None if keep_picture => old.clone(),
+        None => String::new(),
+    };
+    // A merge ignores null, so false is what takes a background off.
+    let background = if color.is_empty() && path.is_empty() {
+        serde_json::Value::Bool(false)
+    } else {
+        serde_json::json!({ "color": color, "end": end, "picture": path })
+    };
+    let saved = state
+        .db
+        .merge_conversation_metadata(
+            &conv.account_id,
+            &conv.remote_id,
+            &serde_json::json!({ "background": background }),
+        )
+        .map_err(|e| e.to_string())?
+        .ok_or("This chat is gone")?;
+    if !old.is_empty() && old != path {
+        crate::media_store::drop_background(data_dir, &old);
+    }
+    Ok(saved)
+}
+
+/// The page holds something a rebuild would lose (a login, a recording, files not sent yet), so
+/// the hidden window stays loaded for now.
 #[tauri::command]
+pub fn hold_window(hold: bool) {
+    crate::main_window::hold(hold);
+}
+
+#[tauri::command(async)]
 pub fn list_contacts(
     state: State<'_, AppState>,
     account_id: String,
@@ -905,7 +973,7 @@ pub fn create_group(
 /// Download one message's media into the app cache. `auto` marks a download nobody asked for
 /// (a thread rendering); it is skipped unless the chat/account auto-download setting allows
 /// the kind. Returns whether a download was requested.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn download_message_media(
     state: State<'_, AppState>,
     account_id: String,
@@ -1002,8 +1070,14 @@ pub async fn read_dropped_file(path: String) -> Result<String, String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
-/// Validate a media/preview path (cache or legacy Documents folder) and mark it as used.
+/// The picture or files on the clipboard, for a paste. Empty when it holds text.
 #[tauri::command]
+pub async fn read_pasted_files(app: AppHandle) -> Result<Vec<crate::clipboard::PastedFile>, String> {
+    crate::clipboard::pasted_files(app).await
+}
+
+/// Validate a media/preview path (cache or legacy Documents folder) and mark it as used.
+#[tauri::command(async)]
 pub fn read_message_media(state: State<'_, AppState>, path: String) -> Result<String, String> {
     let data_dir = state.db.data_dir();
     let file = crate::media_store::validated_media_path(
@@ -1276,7 +1350,7 @@ fn spawn_media_cleanup_loop(app: AppHandle, db: Arc<Database>, config: Arc<Confi
     });
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn fetch_conversation_avatar(
     state: State<'_, AppState>,
     account_id: String,
@@ -1287,7 +1361,7 @@ pub fn fetch_conversation_avatar(
         .fetch_conversation_avatar(&account_id, &conversation_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn sync_conversation(
     state: State<'_, AppState>,
     account_id: String,
@@ -1298,7 +1372,7 @@ pub fn sync_conversation(
         .sync_conversation(&account_id, &conversation_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn search_conversations(
     state: State<'_, AppState>,
     query: String,
@@ -1428,7 +1502,7 @@ pub fn pin_message(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn fetch_contact_profile(
     state: State<'_, AppState>,
     account_id: String,
@@ -1554,14 +1628,14 @@ pub fn set_call_screen_share(
     state.connectors.set_call_screen_share(&account_id, &call_id, active)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn unread_by_account(
     state: State<'_, AppState>,
 ) -> Result<std::collections::HashMap<String, i64>, String> {
     state.db.unread_by_account().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn total_unread(state: State<'_, AppState>) -> Result<i64, String> {
     state.db.total_unread().map_err(|e| e.to_string())
 }
@@ -1687,6 +1761,18 @@ pub fn submit_auth(
 ) -> Result<(), String> {
     crate::secrets::save(state.connectors.data_dir(), &account_id, &credentials)?;
     state.connectors.submit_auth(&account_id, credentials)
+}
+
+/// Passes the PIN of an encrypted backup to the connector. Unlike a login it is never stored.
+#[tauri::command]
+pub fn unlock_history(
+    state: State<'_, AppState>,
+    account_id: String,
+    secret: String,
+) -> Result<(), String> {
+    state
+        .connectors
+        .submit_auth(&account_id, serde_json::json!({ "history_secret": secret }))
 }
 
 #[tauri::command]
@@ -2057,7 +2143,7 @@ pub fn delete_forward_rule(state: State<'_, AppState>, id: String) -> Result<(),
     state.db.delete_forward_rule(&id).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_scheduled_messages(
     state: State<'_, AppState>,
     include_sent: Option<bool>,
@@ -2180,6 +2266,7 @@ pub fn spawn_event_forwarder(app: AppHandle, connectors: Arc<ConnectorManager>) 
             match rx.recv().await {
                 Ok(event) => {
                     crate::main_window::note_event(&app, &event);
+                    crate::web_login::note_event(&app, &event);
                     let _ = app.emit("shuttle-event", &event);
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -2289,7 +2376,7 @@ pub fn init_state(app: &AppHandle) -> Result<AppState, String> {
         Ok(false) => {}
         Err(e) => {
             return Err(format!(
-                "Shuttle could not finish restoring a backup ({e}). Nothing was lost: the \
+                "Cove could not finish restoring a backup ({e}). Nothing was lost: the \
                  restored files wait in {} and the restore continues on the next start",
                 data_dir.join(RESTORE_STAGED).display()
             ))
@@ -2309,6 +2396,9 @@ pub fn init_state(app: &AppHandle) -> Result<AppState, String> {
 
     let (event_tx, _) = broadcast::channel(4096);
     let components = Arc::new(ComponentManager::new(&data_dir, event_tx.clone()));
+    if let Err(e) = components.install_bundled_scripts() {
+        tracing::error!("could not write the connector scripts: {e}");
+    }
     let connectors = Arc::new(ConnectorManager::new(
         db.clone(),
         config.clone(),
@@ -2858,7 +2948,7 @@ fn fold_staged_databases(staged: &Path, key: &[u8; 32]) -> Result<(), String> {
 /// and the email send journal beside it.
 fn sealed_session_files(data_dir: &Path) -> Vec<(std::path::PathBuf, String)> {
     let mut out = Vec::new();
-    for connector_id in ["instagram", "messenger", "email"] {
+    for connector_id in ["instagram", "messenger", "zalo", "email", "workai"] {
         let Ok(entries) = fs::read_dir(data_dir.join("connectors").join(connector_id)) else {
             continue;
         };

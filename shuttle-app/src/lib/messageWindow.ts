@@ -11,6 +11,20 @@ export interface MessageWindow {
   hasNewer: boolean;
 }
 
+/**
+ * `next` with every row that did not change taken from `held`. A row that is the same object costs
+ * nothing to draw again, and opening a chat reads the same rows several times.
+ */
+export function keepUnchanged<T extends { id: string }>(held: T[], next: T[]): T[] {
+  if (!held.length || held === next) return next;
+  const known = new Map(held.map((m) => [m.id, m]));
+  const rows = next.map((m) => {
+    const old = known.get(m.id);
+    return old && (old === m || JSON.stringify(old) === JSON.stringify(m)) ? old : m;
+  });
+  return rows.length === held.length && rows.every((m, i) => m === held[i]) ? held : rows;
+}
+
 export function emptyWindow(): MessageWindow {
   return { messages: [], hasOlder: false, hasNewer: false };
 }

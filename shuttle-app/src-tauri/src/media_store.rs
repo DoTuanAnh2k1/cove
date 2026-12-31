@@ -50,7 +50,40 @@ pub fn ensure_account_dirs(root: &Path) -> io::Result<()> {
 
 /// Folders media files may be *read* from: the cache, then the legacy Documents root.
 pub fn media_read_roots(data_dir: &Path) -> Vec<PathBuf> {
-    vec![media_cache_root(data_dir), shuttle_documents_root()]
+    vec![media_cache_root(data_dir), shuttle_documents_root(), backgrounds_root(data_dir)]
+}
+
+/// Pictures the person chose as chat backgrounds. Outside the cache, which is cleaned by age.
+pub fn backgrounds_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("backgrounds")
+}
+
+/// Keep a chosen background picture under a name no other picture has.
+pub fn store_background(data_dir: &Path, account_id: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+    if bytes.len() > MAX_BYTES {
+        return Err("That picture is too large".into());
+    }
+    let ext = detect_extension(bytes)
+        .filter(|ext| matches!(*ext, "jpg" | "png" | "webp"))
+        .ok_or("That file is not a picture")?;
+    let dir = backgrounds_root(data_dir).join(safe_dir_name(account_id));
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{}.{ext}", uuid::Uuid::new_v4()));
+    fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// The backgrounds go with the account's chats.
+pub fn drop_account_backgrounds(data_dir: &Path, account_id: &str) {
+    let _ = fs::remove_dir_all(backgrounds_root(data_dir).join(safe_dir_name(account_id)));
+}
+
+/// Remove a background picture that is no longer used. Anything outside the folder stays.
+pub fn drop_background(data_dir: &Path, path: &str) {
+    if let Ok(file) = validated_media_path(Path::new(path), &[backgrounds_root(data_dir)]) {
+        let _ = fs::remove_file(file);
+    }
 }
 
 /// Canonicalize before checking the scope so a symlink cannot escape the media roots.
@@ -66,7 +99,7 @@ pub fn validated_media_path(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, S
             }
         }
     }
-    Err("Media file is outside Shuttle's media folders".into())
+    Err("Media file is outside Cove's media folders".into())
 }
 
 /// True when `file` (canonical) is inside the download cache, not the legacy folder.
@@ -210,7 +243,7 @@ pub fn mark_from_internet(path: &Path) {
             .map_or(0, |d| d.as_secs());
         let status = std::process::Command::new("/usr/bin/xattr")
             .args(["-w", "com.apple.quarantine"])
-            .arg(format!("0081;{now:x};Shuttle;"))
+            .arg(format!("0081;{now:x};Cove;"))
             .arg(path)
             .status();
         if !status.is_ok_and(|s| s.success()) {
@@ -615,7 +648,7 @@ pub fn media_file_name(
     let when = message_time(timestamp, now);
     let base = format!(
         "{}-{}-{}",
-        name_part(account, "Shuttle"),
+        name_part(account, "Cove"),
         name_part(chat, "Chat"),
         when.format("%y%m%d-%H%M")
     );
@@ -760,6 +793,19 @@ mod tests {
     }
 
     #[test]
+    fn only_a_background_picture_can_be_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kept = store_background(tmp.path(), "acc", b"\xff\xd8\xff\xe0\0\x10JFIF").unwrap();
+        assert!(validated_media_path(&kept, &media_read_roots(tmp.path())).is_ok());
+        assert!(store_background(tmp.path(), "acc", b"<svg onload=x>").is_err());
+        let other = tmp.path().join("other.jpg");
+        fs::write(&other, b"x").unwrap();
+        drop_background(tmp.path(), other.to_str().unwrap());
+        drop_background(tmp.path(), kept.to_str().unwrap());
+        assert!(other.exists() && !kept.exists());
+    }
+
+    #[test]
     fn magic_bytes_identify_common_media() {
         assert_eq!(detect_extension(b"\xff\xd8\xff\xe0\0\x10JFIF"), Some("jpg"));
         assert_eq!(detect_extension(b"\x89PNG\r\n\x1a\n\0\0"), Some("png"));
@@ -808,10 +854,10 @@ mod tests {
         };
         let name = display_name(&hint("image", Some("AC798AA7D07D4EE0B6BAA3F981297348")), &bare);
         let local = local_stamp("2026-11-12T13:25:04+00:00");
-        assert_eq!(name, format!("Shuttle-Chat-{local}.jpg"));
+        assert_eq!(name, format!("Cove-Chat-{local}.jpg"));
         assert!(!name.contains(':'));
         assert!(display_name(&hint("video", None), &tmp.path().join("v.mp4"))
-            .starts_with("Shuttle-Chat-"));
+            .starts_with("Cove-Chat-"));
         assert!(display_name(&hint("video", None), &tmp.path().join("v.mp4")).ends_with(".mp4"));
         // Documents keep their name; a missing extension is added from the file.
         let pdf = tmp.path().join("DOC1");
@@ -819,11 +865,11 @@ mod tests {
         assert_eq!(display_name(&hint("document", Some("Invoice 7.pdf")), &pdf), "Invoice 7.pdf");
         assert_eq!(display_name(&hint("document", Some("Invoice 7")), &pdf), "Invoice 7.pdf");
         assert_eq!(display_name(&hint("document", Some("a/b:c.pdf")), &pdf), "b_c.pdf");
-        assert!(display_name(&hint("document", None), &pdf).starts_with("Shuttle-Chat-"));
+        assert!(display_name(&hint("document", None), &pdf).starts_with("Cove-Chat-"));
         // No timestamp falls back to now, still well formed.
         let now = display_name(&MediaNameHint { kind: Some("image".into()), ..Default::default() }, &bare);
         let year = Local::now().format("%y").to_string();
-        assert!(now.starts_with(&format!("Shuttle-Chat-{year}")) && now.ends_with(".jpg"));
+        assert!(now.starts_with(&format!("Cove-Chat-{year}")) && now.ends_with(".jpg"));
     }
 
     fn local_stamp(rfc3339: &str) -> String {
@@ -880,25 +926,25 @@ mod tests {
     #[test]
     fn media_file_name_parts_fall_back_when_empty() {
         let now = at(2026, 6, 7, 8, 9);
-        assert_eq!(media_file_name(None, None, None, Some("jpg"), now), "Shuttle-Chat-260607-0809.jpg");
-        assert_eq!(media_file_name(Some(""), Some("   "), None, None, now), "Shuttle-Chat-260607-0809");
+        assert_eq!(media_file_name(None, None, None, Some("jpg"), now), "Cove-Chat-260607-0809.jpg");
+        assert_eq!(media_file_name(Some(""), Some("   "), None, None, now), "Cove-Chat-260607-0809");
     }
 
     #[test]
     fn missing_or_unreadable_timestamps_fall_back_to_now() {
         let now = at(2026, 6, 7, 8, 9);
-        assert_eq!(media_file_name(None, None, None, None, now), "Shuttle-Chat-260607-0809");
-        assert_eq!(media_file_name(None, None, Some("yesterday"), None, now), "Shuttle-Chat-260607-0809");
+        assert_eq!(media_file_name(None, None, None, None, now), "Cove-Chat-260607-0809");
+        assert_eq!(media_file_name(None, None, Some("yesterday"), None, now), "Cove-Chat-260607-0809");
     }
 
     #[test]
     fn media_file_name_pads_and_rolls_over_at_midnight() {
         let late = media_file_name(None, None, None, Some("jpg"), at(2026, 6, 30, 23, 59));
-        assert_eq!(late, "Shuttle-Chat-260630-2359.jpg");
+        assert_eq!(late, "Cove-Chat-260630-2359.jpg");
         let midnight = media_file_name(None, None, None, None, at(2026, 7, 1, 0, 0));
-        assert_eq!(midnight, "Shuttle-Chat-260701-0000");
+        assert_eq!(midnight, "Cove-Chat-260701-0000");
         let padded = media_file_name(None, None, None, None, at(2026, 1, 2, 3, 4));
-        assert_eq!(padded, "Shuttle-Chat-260102-0304");
+        assert_eq!(padded, "Cove-Chat-260102-0304");
     }
 
     #[test]
@@ -920,7 +966,7 @@ mod tests {
         assert_eq!(media_file_name(Some("Work"), Some("Team"), None, Some(".mp4"), now), "Work-Team-260607-0809.mp4");
         assert_eq!(media_file_name(Some("Work"), Some("Team"), None, Some(""), now), "Work-Team-260607-0809");
         // An extension is not user text: anything but letters and digits is dropped.
-        assert_eq!(media_file_name(None, None, None, Some("j p"), now), "Shuttle-Chat-260607-0809");
+        assert_eq!(media_file_name(None, None, None, Some("j p"), now), "Cove-Chat-260607-0809");
     }
 
     #[test]

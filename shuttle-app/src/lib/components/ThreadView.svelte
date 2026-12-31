@@ -1,5 +1,12 @@
+<script lang="ts" module>
+  /** Address and shape of pictures shown before, by file. */
+  const seenPictures = new Map<string, { url: string; ratio: number }>();
+</script>
+
 <script lang="ts">
   import { isTauri } from '$lib/mock';
+  import { toast } from '$lib/toast.svelte';
+  import HistoryUnlock from './HistoryUnlock.svelte';
   import { tick, untrack } from 'svelte';
   import { getCurrentWebview } from '@tauri-apps/api/webview';
   import { invoke } from '@tauri-apps/api/core';
@@ -8,7 +15,7 @@
   import { nextMinute, toLocalDateTime } from '$lib/localDateTime';
   import { datePrefs } from '$lib/dateFormatPref.svelte';
   import { formatContactTime, localeFromPhoneNumber, phoneForConversation } from '$lib/contactLocale';
-  import { avatarColor, conversationAvatar, downloadMessageMedia, downloadMessageMediaAndWait, fetchContactProfile, getInitials, listContacts, openExternal, openWhatsAppCall, searchMessages, startConversation } from '$lib/api';
+  import { conversationAvatar, readPastedFiles, downloadMessageMedia, downloadMessageMediaAndWait, fetchContactProfile, getInitials, listContacts, openExternal, openWhatsAppCall, searchMessages, startConversation } from '$lib/api';
   import { mediaNameOwner, saveMessageMediaFile, shouldAutoDownload } from '$lib/mediaSave';
   import NetworkIcon from '$lib/components/NetworkIcon.svelte';
   import EmojiPickerPop from '$lib/components/EmojiPickerPop.svelte';
@@ -21,6 +28,8 @@
   import EmailMessage from '$lib/components/EmailMessage.svelte';
   import AnchoredPopover from '$lib/components/AnchoredPopover.svelte';
   import { pendingFiles, pendingFor, setPending } from '$lib/pendingFiles.svelte';
+  import { chatLook, lookStyle } from '$lib/chatBackground';
+  import { hold } from '$lib/hold';
   import type { ComponentProps } from 'svelte';
   import LocationCard from '$lib/components/LocationCard.svelte';
   import LinkPreviewCard from '$lib/components/LinkPreviewCard.svelte';
@@ -113,7 +122,7 @@
     onsend: (text?: string) => void;
     /** Rich email send (HTML, plain fallback, subject, reply target and attachments). */
     onsendemail?: (payload: EmailSendPayload) => void | Promise<void>;
-    onsendattachment?: (payload: AttachmentPayload) => void | Promise<void>;
+    onsendattachment?: (payload: AttachmentPayload, target?: Conversation) => void | boolean | Promise<void | boolean>;
     /** Send a failed outgoing message again. */
     onretry?: (message: Message) => void | Promise<void>;
     onsendlater?: (sendAt: string) => void;
@@ -139,6 +148,8 @@
     /** The chat holds newer messages below the ones shown (the run stops short of the live end). */
     hasnewer?: boolean;
     loadingolder?: boolean;
+    /** Set while the older messages of this encrypted chat wait for a PIN. */
+    historylock?: { error?: string } | null;
     onloadolder?: () => void;
     onloadnewer?: () => void;
     onback?: () => void;
@@ -189,6 +200,7 @@
     hasolder = false,
     hasnewer = false,
     loadingolder = false,
+    historylock = null,
     onloadolder,
     onloadnewer,
     onback,
@@ -553,6 +565,8 @@
     void openWhatsAppCall(accountId, digits, mode).catch((e) => console.error(e));
   }
   function handleKeydown(e: KeyboardEvent) {
+    // Keys that belong to a half-typed word are the input method's, not ours.
+    if (e.isComposing || e.keyCode === 229) return;
     if (mentionOpen) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
@@ -603,6 +617,40 @@
     }).finally(() => readsInFlight.delete(key));
   }
 
+  /** The background chosen for this chat here, or the theme it has on its own network. */
+  const theme = $derived(chatLook(conversation?.metadata));
+  const themePicture = $derived(theme?.picture?.startsWith('data:') ? theme.picture : theme?.picture ? quoteThumbs[theme.picture] : undefined);
+  $effect(() => {
+    const path = theme?.picture;
+    untrack(() => loadQuoteThumb(path));
+  });
+  const chatColors = $derived.by(() => {
+    const net = theme?.color ? theme.color : account ? channelColor || CONNECTOR_COLORS[account.connector_id] || '#5b7bb0' : '#5b7bb0';
+    return `--net: ${net};` + lookStyle(theme) + (themePicture ? `--picture: url("${themePicture}");` : '');
+  });
+
+  const inGroup = $derived(conversation?.conversation_type === 'group' && !isEmail);
+
+  const senderPicturePath = (msg: Message): string | null => {
+    const path = msg.metadata?.sender_avatar_path;
+    return typeof path === 'string' && path ? path : null;
+  };
+
+  /** The sender's own picture, or null while there is none: the row then shows initials. */
+  function senderPicture(msg: Message): string | null {
+    const path = senderPicturePath(msg);
+    if (path) return quoteThumbs[path] ?? null;
+    const data = msg.metadata?.sender_avatar;
+    return typeof data === 'string' && data.startsWith('data:image/') ? data : null;
+  }
+
+  // One read per person, not per message: every message of theirs names the same file.
+  $effect(() => {
+    if (!inGroup) return;
+    const paths = new Set(messages.filter((m) => m.direction === 'inbound').map(senderPicturePath));
+    untrack(() => paths.forEach(loadQuoteThumb));
+  });
+
   export function focusComposer() {
     if (isEmail) emailComposerEl?.focus();
     else composerEl?.focus();
@@ -642,7 +690,7 @@
 
   function formatMsgTime(iso: string): string {
     const d = new Date(iso);
-    return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    return d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
   }
 
   function dateKey(iso: string): string {
@@ -658,7 +706,7 @@
     const diff = Math.round((today - that) / 86400000);
     if (diff === 0) return 'Today';
     if (diff === 1) return 'Yesterday';
-    return d.toLocaleDateString([], {
+    return d.toLocaleDateString('en-GB', {
       weekday: 'short',
       month: 'short',
       day: 'numeric',
@@ -668,9 +716,39 @@
 
   const requestedMedia = new Set<string>();
   const inView = new SvelteSet<string>();
+
+  function mediaIsPicture(msg: Message): boolean {
+    const kind = mediaKindFromMessage(msg);
+    return kind === 'image' || kind === 'sticker';
+  }
+
+  /** Learns a picture's shape before it is shown, so its row takes its final height at once. */
+  function measurePicture(msg: Message, path: string | null, url: string | null): Promise<void> {
+    if (!url || !mediaIsPicture(msg)) return Promise.resolve();
+    return new Promise((resolve) => {
+      const probe = new Image();
+      probe.onload = () => {
+        if (path && probe.naturalHeight) {
+          seenPictures.delete(path);
+          seenPictures.set(path, { url, ratio: probe.naturalWidth / probe.naturalHeight });
+          if (seenPictures.size > 400) seenPictures.delete(seenPictures.keys().next().value as string);
+        }
+        resolve();
+      };
+      probe.onerror = () => resolve();
+      probe.src = url;
+    });
+  }
+
+  /** A picture seen before shows right away, at its known height. */
+  function seenPicture(msg: Message) {
+    const path = mediaPathFromMessage(msg);
+    return path && mediaIsPicture(msg) ? seenPictures.get(path) : undefined;
+  }
   const observedRows = new Map<Element, string>();
   const visitedRows = new SvelteSet<string>();
   let mediaObserver: IntersectionObserver | undefined;
+  let rowSizes: ResizeObserver | undefined;
 
   function observeMedia(row: HTMLElement, id: string) {
     mediaObserver ??= new IntersectionObserver((entries) => {
@@ -685,10 +763,14 @@
     }, { root: row.closest('.messages') });
     observedRows.set(row, id);
     mediaObserver.observe(row);
+    // A row that grows is followed before the screen is drawn, so the newest message stays put.
+    rowSizes ??= new ResizeObserver(() => onContentLoaded());
+    rowSizes.observe(row);
     return {
       destroy() {
         observedRows.delete(row);
         mediaObserver?.unobserve(row);
+        rowSizes?.unobserve(row);
         if (!observedRows.size) {
           mediaObserver?.disconnect();
           mediaObserver = undefined;
@@ -771,7 +853,7 @@
     const resolved = mediaUrls[msg.id];
     return resolved && hasLocalMedia(msg) && resolved.path === mediaPathFromMessage(msg)
       ? resolved.url
-      : null;
+      : (seenPicture(msg)?.url ?? null);
   }
 
   function resizeComposer() {
@@ -810,6 +892,8 @@
   let prevLastId: string | null = null;
   let anchorHeight = 0;
   let anchorTop = 0;
+  /** Where the view stood when it was last put at the newest message. */
+  let pinnedTop = 0;
   let placedUnreadStart: Props['unreadStart'] = null;
   /** Pixels of context kept above the first unread message. */
   const UNREAD_CONTEXT = 120;
@@ -840,6 +924,7 @@
     const el = messagesEl;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
+    pinnedTop = el.scrollTop;
   }
 
   function snapToLatest() {
@@ -862,6 +947,11 @@
     const el = messagesEl;
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (atBottom && !leftBottom && !hasnewer && distance > AT_END && el.scrollTop >= pinnedTop - 1) {
+      // Nobody scrolled up: something above grew and pushed the newest message out of view.
+      scrollMessagesToLatest();
+      return;
+    }
     if (!hasnewer && distance <= AT_END) {
       atBottom = true;
       leftBottom = false;
@@ -888,6 +978,8 @@
       pendingSnapToLatest = false;
     }
     const el = messagesEl;
+    // A run shorter than the window never scrolls, so the wheel itself asks for more.
+    if (e.deltaY < 0 && el && el.scrollHeight <= el.clientHeight) requestPages(el, 0);
     if (e.deltaY > 0 && el && hasnewer && el.scrollHeight - el.scrollTop - el.clientHeight <= AT_END) {
       onloadnewer?.();
     }
@@ -1104,10 +1196,12 @@
         if (!readsInFlight.has(key)) {
           readsInFlight.add(key);
           void resolveMediaUrl(msg)
-            .then((url) => {
+            .then(async (url) => {
+              await measurePicture(msg, path, url);
               const current = messages.find((m) => m.id === msg.id);
               if (current && !isRevoked(current) && hasLocalMedia(current) && mediaPathFromMessage(current) === path) {
                 mediaUrls[msg.id] = { path, url };
+                void tick().then(onContentLoaded);
               }
             })
             .finally(() => readsInFlight.delete(key));
@@ -1428,9 +1522,12 @@
         size: file.size,
         data_base64,
         preview: kind === 'image' ? `data:${mime};base64,${data_base64}` : null,
+        clip: kind === 'video' ? URL.createObjectURL(file) : undefined,
       });
     }
     setPending(chat, [...pendingFor(chat), ...staged]);
+    // Back to the message box, so Enter sends what was just picked.
+    if (conversation?.id === chat && !isEmail) composerEl?.focus();
   }
 
   function removePending(id: string) {
@@ -1443,21 +1540,6 @@
     input.value = '';
     if (!files.length) return;
     picker = null;
-    const [first] = files;
-    if (kind === 'image' && files.length === 1 && first.type.startsWith('image/') && first.type !== 'image/gif') {
-      editorOriginal = {
-        kind: 'image',
-        filename: first.name,
-        mime: first.type || 'image/jpeg',
-        data_base64: await fileToBase64(first),
-      };
-      editorSrc = await fileToDataUrl(first);
-      editorFilename = first.name;
-      editorMime = first.type || 'image/jpeg';
-      editorSourceFile = first;
-      editorOpen = true;
-      return;
-    }
     await stageFiles(files, kind);
   }
 
@@ -1555,17 +1637,68 @@
   /** Pasted image, video or audio files wait here while the person picks media or document. */
   let pasteChoice = $state<File[] | null>(null);
 
-  function onComposerPaste(event: ClipboardEvent) {
-    const files = Array.from(event.clipboardData?.files ?? []);
-    if (!files.length || recControls.inputDisabled) return;
-    event.preventDefault();
-    const mediaFiles = files.every((f) => classifyFile(f.name, f.type).kind !== 'document');
-    if (mediaFiles) {
-      picker = null;
-      pasteChoice = files;
-    } else {
-      void stageFiles(files);
+  /** The desktop app's own reading of the clipboard, shared by the key press and the paste event. */
+  let nativePaste: Promise<boolean> | null = null;
+
+  function pasteFromSystem(): Promise<boolean> {
+    if (nativePaste) return nativePaste;
+    const chat = conversation?.id;
+    const reading = readPastedFiles()
+      .then(async (files) => {
+        if (!files.length || conversation?.id !== chat) return files.length > 0;
+        picker = null;
+        await stageFiles(files);
+        return true;
+      })
+      .catch((e) => {
+        toast.error(String(e));
+        return false;
+      });
+    nativePaste = reading;
+    // The paste event follows its key press at once; anything later is another paste.
+    setTimeout(() => {
+      if (nativePaste === reading) nativePaste = null;
+    }, 150);
+    return reading;
+  }
+
+  /** Ctrl+V works anywhere in an open chat, not only in the message box. */
+  function pasteKey(event: KeyboardEvent) {
+    if (!isTauri() || isEmail || !composerEl || recControls.inputDisabled) return;
+    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.repeat || event.key.toLowerCase() !== 'v') return;
+    const active = document.activeElement;
+    if (active !== composerEl) {
+      if (active instanceof HTMLElement && (active.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName))) return;
+      if (document.querySelector('[role="dialog"], [aria-modal="true"]')) return;
+      composerEl.focus();
     }
+    void pasteFromSystem();
+  }
+
+  function onComposerPaste(event: ClipboardEvent) {
+    if (recControls.inputDisabled) return;
+    const files = Array.from(event.clipboardData?.files ?? []);
+    if (!isTauri() || isEmail) {
+      if (!files.length) return;
+      event.preventDefault();
+      picker = null;
+      void stageFiles(files);
+      return;
+    }
+    // Copied files also come as text holding their paths; that text is not what was meant.
+    const text = event.clipboardData?.getData('text/plain') ?? '';
+    const paths = !!text.trim() && text.trim().split(/\r?\n/).every((line) => /^(file:\/\/)?\//.test(line));
+    if (text && !paths && !files.length) return;
+    event.preventDefault();
+    const box = event.currentTarget as HTMLElement;
+    void pasteFromSystem().then((taken) => {
+      if (taken) return;
+      if (files.length) void stageFiles(files);
+      else if (text) {
+        box.focus();
+        document.execCommand('insertText', false, text);
+      }
+    });
   }
 
   function resolvePaste(as: 'media' | 'file' | null) {
@@ -1589,17 +1722,25 @@
     }
     const caption = draft.trim();
     if (pending.length && onsendattachment) {
-      const items = pending;
-      if (conversation) setPending(conversation.id, []);
+      const items = [...pending];
+      const target = conversation;
+      if (!target) return;
+      setPending(target.id, []);
       ondraft('');
       for (const [at, item] of items.entries()) {
-        await onsendattachment({
+        const sent = await onsendattachment({
           kind: item.kind,
           filename: item.filename,
           mime: item.mime,
           data_base64: item.data_base64,
           caption: at === 0 && caption ? caption : undefined,
-        });
+        }, target);
+        if (sent === false) {
+          // Keep what did not go out, so nothing has to be picked again.
+          setPending(target.id, [...items.slice(at), ...pendingFor(target.id)]);
+          if (at === 0 && caption && conversation?.id === target.id) ondraft(caption);
+          break;
+        }
       }
       return;
     }
@@ -1696,6 +1837,10 @@
   // ---- Voice notes --------------------------------------------------------------------------
 
   const recControls = $derived(recorderControls(rec.state));
+  $effect(() => {
+    hold('recording', ['recording', 'paused', 'recorded'].includes(rec.state));
+    return () => hold('recording', false);
+  });
 
   /** Every state change goes through the table, so no path can reach an impossible state. */
   function recSet(action: RecorderAction): boolean {
@@ -1792,7 +1937,7 @@
     if (!recSet('start')) return;
     const devices = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
     if (!devices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      failRecording('This window cannot reach a microphone. Voice notes need the Shuttle desktop app.');
+      failRecording('This window cannot reach a microphone. Voice notes need the Cove desktop app.');
       return;
     }
     let stream: MediaStream;
@@ -1969,6 +2114,7 @@
   }
 
   function composerEscape(event: KeyboardEvent) {
+    pasteKey(event);
     typeIntoComposer(event);
     if (event.key !== 'Escape') return;
     if (reactionPopover) {
@@ -2023,6 +2169,11 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
   class="thread"
+  class:themed={!!theme?.color}
+  class:pictured={!!themePicture}
+  class:backed={!!theme?.backdrop.length}
+  class:met={!!theme?.incoming.length}
+  style={chatColors}
   ondragenter={onThreadDragEnter}
   ondragover={onThreadDragOver}
   ondragleave={onThreadDragLeave}
@@ -2039,7 +2190,7 @@
       {/if}
 
       <div class="header-avatar-wrap">
-        <div class="header-avatar" style="background: {avatarColor(isEmail ? emailHeaderAvatarLabel : conversation.title)}">
+        <div class="header-avatar" class:group={inGroup} style="--h: {senderHue(isEmail ? emailHeaderAvatarLabel : conversation.title)}">
           {#if conversationAvatar(conversation)}
             <img class="avatar-img" src={conversationAvatar(conversation) ?? ''} alt="" />
           {:else}
@@ -2095,7 +2246,7 @@
             <p>{callFallback.message}</p>
             <div class="call-pop-actions">
               <button type="button" class="call-pop-primary" onclick={callInShuttle} disabled={!callFallback.url}>
-                Call in Shuttle
+                Call in Cove
               </button>
               {#if callFallback.url}
                 <button type="button" onclick={openCallInWhatsApp}>Open in WhatsApp</button>
@@ -2163,6 +2314,12 @@
       {/if}
     {/if}
 
+    {#if conversation && historylock}
+      {#key conversation.account_id}
+        <HistoryUnlock accountId={conversation.account_id} answer={historylock} />
+      {/key}
+    {/if}
+
     <!-- The time and ticks row. A poll card draws it inside its own frame, above "View votes". -->
     {#snippet msgFooter(m: Message)}
       <span class="msg-time">
@@ -2215,22 +2372,25 @@
         <div class="thread-loading" role="status" aria-label="Loading messages"><span class="thread-spinner"></span></div>
       {:else if visibleMessages.length === 0 && !isEmail}
         <div class="thread-empty-msgs">
-          <p>No messages synced for this chat yet.</p>
-          <p class="hint">
-            The chat list comes from WhatsApp immediately. Message bodies only appear after WhatsApp
-            sends a history dump to this linked device, or after a live message. Opening a chat
-            cannot pull older threads the way WhatsApp Web does.
-          </p>
+          <p>No messages here yet.</p>
+          {#if historylock}
+            <p class="hint">Older messages in this encrypted chat appear once you enter your PIN above.</p>
+          {:else if account?.connector_id === 'whatsapp'}
+            <p class="hint">
+              WhatsApp sends older messages to a linked device in its own time. New messages appear
+              right away.
+            </p>
+          {/if}
         </div>
       {/if}
       {#if loadingolder}
         <div class="thread-loading older" role="status" aria-label="Loading older messages"><span class="thread-spinner"></span></div>
       {/if}
-      {#if listAheadOfBodies && !loading}
+      {#if listAheadOfBodies && !loading && account?.connector_id === 'whatsapp'}
         <div class="thread-empty-msgs history-gap">
           <p class="hint">
             WhatsApp lists this chat as newer than the messages stored on this linked device.
-            Shuttle cannot download the missing bodies until WhatsApp sends them.
+            Cove cannot download the missing bodies until WhatsApp sends them.
           </p>
         </div>
       {/if}
@@ -2290,6 +2450,14 @@
         >
           {#if selected}
             <input type="checkbox" class="select-box" checked={selected.has(msg.id)} aria-label="Select message" />
+          {/if}
+          {#if inGroup && msg.direction === 'inbound'}
+            {@const picture = senderPicture(msg)}
+            <span class="sender-avatar" style="--sender-h: {senderHue(senderKey(msg))}" aria-hidden="true">
+              {#if pos === 'single' || pos === 'first'}
+                {#if picture}<img src={picture} alt="" />{:else}{getInitials(senderLabel(msg))}{/if}
+              {/if}
+            </span>
           {/if}
           {#if isEmail && conversation}
             <div class="email-msg-body">
@@ -2365,7 +2533,7 @@
             {#if kind === 'image' || kind === 'sticker' || kind === 'video'}
               {#if media && kind !== 'video'}
                 <button type="button" class="media-open" onclick={() => openLightboxForMessage(msg)} aria-label="View {mediaIconLabel(kind)}">
-                  <img class="msg-media" class:sticker={kind === 'sticker'} src={media} alt={caption || mediaIconLabel(kind)} decoding="async" />
+                  <img class="msg-media" class:sticker={kind === 'sticker'} src={media} alt={caption || mediaIconLabel(kind)} style:aspect-ratio={seenPicture(msg)?.ratio} loading="lazy" decoding="async" />
                 </button>
               {:else if kind === 'video' && hasLocalMedia(msg) && visitedRows.has(msg.id)}
                 <VideoMessage
@@ -2471,7 +2639,7 @@
                 {#if caption}
                   <p>{caption}</p>
                 {:else if isUnsupportedKind(kind)}
-                  <p class="hint">Shuttle can't show this kind of message yet. Open it on your phone.</p>
+                  <p class="hint">Cove can't show this kind of message yet. Open it on your phone.</p>
                 {/if}
               </div>
             {/if}
@@ -2553,7 +2721,7 @@
 
     {#if !isEmail || emailComposeOpen}
     <footer class="composer" class:locked={composerLocked} class:email-composer-footer={isEmail}>
-      <input bind:this={fileImageEl} class="hidden-file" type="file" accept="image/*" onchange={(e) => onPickFile('image', e)} />
+      <input bind:this={fileImageEl} class="hidden-file" type="file" accept="image/*,video/*" multiple onchange={(e) => onPickFile('document', e)} />
       <input bind:this={fileVideoEl} class="hidden-file" type="file" accept="video/*" onchange={(e) => onPickFile('video', e)} />
       <input bind:this={fileAudioEl} class="hidden-file" type="file" accept="audio/*" onchange={(e) => onPickFile('audio', e)} />
       <input bind:this={fileDocEl} class="hidden-file" type="file" multiple onchange={(e) => onPickFile('document', e)} />
@@ -2594,131 +2762,6 @@
         />
         {/key}
       {:else}
-      <div class="composer-toolbar" inert={recControls.inputDisabled}>
-        <div class="format-bar">
-          <button type="button" class="format-btn" onclick={() => applyMark('bold')} aria-label="Bold">B</button>
-          <button type="button" class="format-btn" onclick={() => applyMark('italic')} aria-label="Italic"><em>I</em></button>
-          <button type="button" class="format-btn" onclick={() => applyMark('strike')} aria-label="Strikethrough">S</button>
-          <button type="button" class="format-btn code" onclick={() => applyMark('code')} aria-label="Code">{'</>'}</button>
-          <span class="fmt-sep" aria-hidden="true"></span>
-          <div class="picker-wrap">
-            <button type="button" class="format-btn" class:active={picker === 'emoji'} onclick={() => togglePicker('emoji')} aria-label="Emoji">😀</button>
-            {#if picker === 'emoji'}
-              <div class="picker-pop emoji-pop" role="dialog" aria-label="Emoji">
-                <EmojiPickerPop onpick={insertEmoji} />
-              </div>
-            {/if}
-          </div>
-          <div class="picker-wrap">
-            <button type="button" class="format-btn" class:active={picker === 'sticker'} onclick={() => togglePicker('sticker')} aria-label="Stickers">🎭</button>
-            {#if picker === 'sticker'}
-              <div class="picker-pop giphy-pop" role="dialog" aria-label="Stickers">
-                <GiphyPicker mode="sticker" onpick={(item) => void sendGiphyItem(item, 'sticker')} />
-              </div>
-            {/if}
-          </div>
-          <div class="picker-wrap">
-            <button type="button" class="format-btn" class:active={picker === 'gif'} onclick={() => togglePicker('gif')} aria-label="GIFs">GIF</button>
-            {#if picker === 'gif'}
-              <div class="picker-pop giphy-pop" role="dialog" aria-label="GIFs">
-                <GiphyPicker mode="gif" onpick={(item) => void sendGiphyItem(item, 'gif')} />
-              </div>
-            {/if}
-          </div>
-        </div>
-        <div class="toolbar-right">
-          <div class="picker-wrap">
-            <button type="button" class="format-btn attach-btn" class:active={picker === 'attach'} onclick={() => togglePicker('attach')} aria-label="Attach">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
-              </svg>
-            </button>
-            {#if picker === 'attach'}
-              <div class="picker-pop attach-pop" role="menu" aria-label="Attach">
-                <button type="button" role="menuitem" onclick={() => fileImageEl?.click()}>
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.5"/><path d="m21 15-5-5-4 4-2-2-5 5"/></svg>
-                  Photo
-                </button>
-                <button type="button" role="menuitem" onclick={() => fileVideoEl?.click()}>
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="m10 9 6 3-6 3V9z"/></svg>
-                  Video
-                </button>
-                <button type="button" role="menuitem" onclick={() => fileAudioEl?.click()}>
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
-                  Audio
-                </button>
-                <button type="button" role="menuitem" onclick={() => fileDocEl?.click()}>
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/></svg>
-                  Document
-                </button>
-                <button type="button" role="menuitem" onclick={() => { picker = 'location'; void useMyLocation(); }}>
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 21s7-4.5 7-11a7 7 0 1 0-14 0c0 6.5 7 11 7 11z"/><circle cx="12" cy="10" r="2.5"/></svg>
-                  Location
-                </button>
-                <button type="button" role="menuitem" onclick={() => (picker = 'poll')}>
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 19h16M6 16V9M12 16V5M18 16v-4"/></svg>
-                  Poll
-                </button>
-              </div>
-            {/if}
-            {#if picker === 'location'}
-              <div class="picker-pop form-pop" role="dialog" aria-label="Send location">
-                <p class="picker-label">Location pin</p>
-                <label>Latitude <input type="text" bind:value={locLat} /></label>
-                <label>Longitude <input type="text" bind:value={locLng} /></label>
-                <div class="form-actions">
-                  <button type="button" class="picker-action ghost" onclick={() => void useMyLocation()} disabled={locBusy}>
-                    {locBusy ? 'Locating…' : 'Use my location'}
-                  </button>
-                  <button type="button" class="picker-action" onclick={sendLocation}>Send pin</button>
-                </div>
-              </div>
-            {/if}
-            {#if picker === 'poll'}
-              <div class="picker-pop form-pop" role="dialog" aria-label="Create poll">
-                <p class="picker-label">Poll</p>
-                <label>Question <input type="text" bind:value={pollQuestion} placeholder="Ask something" /></label>
-                {#each pollOptions as _opt, i (i)}
-                  <label>Option {i + 1} <input type="text" bind:value={pollOptions[i]} /></label>
-                {/each}
-                {#if pollOptions.length < 12}
-                  <button type="button" class="picker-action ghost" onclick={() => (pollOptions = [...pollOptions, ''])}>Add option</button>
-                {/if}
-                <button type="button" class="picker-action" onclick={sendPoll}>Send poll</button>
-              </div>
-            {/if}
-          </div>
-          {#if onsendlater}
-            <div class="picker-wrap">
-              <button
-                class="later-btn"
-                bind:this={laterBtn}
-                class:active={picker === 'later'}
-                type="button"
-                onclick={() => togglePicker('later')}
-                disabled={!draft.trim() || !!replyingTo}
-                title={replyingTo ? 'A reply cannot be scheduled yet: cancel the reply to send later' : undefined}
-                aria-label="Send later"
-              >
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <circle cx="12" cy="12" r="9"/>
-                  <path d="M12 7v5l3 2"/>
-                </svg>
-              </button>
-              {#if picker === 'later'}
-                <DateTimePopover
-                  anchor={laterBtn}
-                  min={toLocalDateTime(nextMinute())}
-                  title="Send later"
-                  confirmLabel="Schedule"
-                  onconfirm={submitSendLater}
-                  oncancel={() => (picker = null)}
-                />
-              {/if}
-            </div>
-          {/if}
-        </div>
-      </div>
       {#if replyingTo}
         <div class="reply-bar">
           <MessageQuote
@@ -2771,6 +2814,22 @@
               {/each}
             </ul>
           {/if}
+          {#if !recControls.inputDisabled}
+            <button type="button" class="tool" onclick={() => fileImageEl?.click()} aria-label="Send photos or videos" title="Send photos or videos">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="3"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="m4 17 5-4.5 3.5 3 3-2.5 5 4"/></svg>
+            </button>
+            <button type="button" class="tool" onclick={() => fileDocEl?.click()} aria-label="Send a file" title="Send a file">
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m20 11.5-8.4 8.4a5.3 5.3 0 0 1-7.5-7.5l8.5-8.5a3.5 3.5 0 0 1 5 5l-8.5 8.5a1.8 1.8 0 0 1-2.5-2.5l7.8-7.8"/></svg>
+            </button>
+            <button type="button" class="tool" class:active={picker === 'emoji'} onclick={() => togglePicker('emoji')} aria-label="Emoji" title="Emoji">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M8.5 14.2a4.2 4.2 0 0 0 7 0M9 9.6v.1M15 9.6v.1"/></svg>
+            </button>
+            {#if picker === 'emoji'}
+              <div class="picker-pop emoji-pop" role="dialog" aria-label="Emoji">
+                <EmojiPickerPop onpick={insertEmoji} />
+              </div>
+            {/if}
+          {/if}
           {#if recControls.strip}
             <div class="rec-strip" class:paused={rec.state === 'paused'}>
               <span class="rec-dot" class:held={rec.state === 'paused'} aria-hidden="true"></span>
@@ -2798,7 +2857,7 @@
           {:else}
             <textarea
               bind:this={composerEl}
-              placeholder="Type a message…"
+              placeholder="Message"
               rows="1"
               value={draft}
               oninput={(e) => {
@@ -2813,7 +2872,7 @@
               onclick={updateMention}
               onblur={() => (mention = null)}
               onpaste={onComposerPaste}
-              aria-label="Message input"
+              aria-label="Message"
             ></textarea>
           {/if}
           <button class="send-btn" onclick={() => void submitComposer()} disabled={!canSend()} aria-label="Send">
@@ -4952,4 +5011,75 @@
     }
   }
 
+
+  .composer { padding: 10px 12px 12px; border-top: 0; }
+  .composer-inner { gap: 2px; padding: 4px; align-items: flex-end; border-radius: 14px; border-color: transparent; }
+  .composer-inner:focus-within { border-color: var(--border); box-shadow: none; }
+  .composer-inner textarea { padding-left: 6px; }
+  .tool { flex: none; display: grid; place-items: center; width: 36px; height: 36px; border: 0; border-radius: 10px; background: transparent; color: var(--text-secondary); cursor: pointer; }
+  .tool:hover, .tool.active { background: var(--bg-hover); color: var(--text); }
+  .tool:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .composer-inner .send-btn { width: 36px; height: 36px; min-width: 36px; min-height: 36px; border-radius: 10px; }
+  .composer-inner .mic-btn { border: 0; background: transparent; color: var(--text-secondary); }
+  .thread-header { border-bottom-color: transparent; }
+  .date-sep span { text-transform: none; letter-spacing: 0; font-weight: 500; background: none; border: 0; box-shadow: none; }
+  .composer-inner textarea { border: 0 !important; background: transparent !important; box-shadow: none !important; outline: none !important; }
+  .composer-inner .send-btn:disabled { background: transparent; color: var(--text-muted); }
+  .msg-time { font-size: 11px; }
+  .outbound .msg-time { color: var(--text-secondary); }
+  .sender-avatar { flex: 0 0 30px; width: 30px; margin-right: 8px; font-size: 11px; font-weight: 600; line-height: 30px; text-align: center; color: oklch(0.9 0.05 var(--sender-h, 290)); }
+  .msg-row.group-single .sender-avatar, .msg-row.group-first .sender-avatar { height: 30px; border-radius: 50%; overflow: hidden; background: oklch(0.42 0.08 var(--sender-h, 290)); }
+
+  /* ---- The chat takes on the colour of the app it lives in, so it is always plain where a
+     reply will go. Mixed into the panel's own ink, white text keeps 4.5:1 on every network. ---- */
+  .thread { --tint: color-mix(in oklab, var(--net) 46%, #18203a); background: radial-gradient(120% 300px at 30% -90px, color-mix(in oklab, var(--net) 40%, var(--bg-panel)) 0%, transparent 100%) var(--bg-panel); }
+  .thread-header, .messages, .composer { background: none; }
+  .thread-header { padding-top: 14px; padding-bottom: 12px; }
+  .header-avatar { width: 42px; height: 42px; font-size: 14px; font-weight: 600; color: #fff; background: linear-gradient(150deg, oklch(0.62 0.115 var(--h, 260)), oklch(0.44 0.105 calc(var(--h, 260) + 28))); }
+  .header-avatar.group { border-radius: 14px; }
+  .thread-header h2 { font-size: 16px; font-weight: 600; }
+  .bubble { box-shadow: none; border-radius: 18px; padding: 8px 13px 7px; max-width: min(520px, 80%); }
+  .msg-row.group-first:not(.group-single) .bubble, .msg-row.group-middle .bubble { padding: 8px 13px 7px; }
+  .outbound .bubble { box-shadow: none; color: #fff; background: var(--tint); }
+  .msg-row:not(.outbound):is(.group-middle, .group-last) .bubble { border-top-left-radius: 6px; }
+  .msg-row:not(.outbound):is(.group-first, .group-middle) .bubble { border-bottom-left-radius: 6px; }
+  .msg-row.outbound:is(.group-middle, .group-last) .bubble { border-top-right-radius: 6px; }
+  .msg-row.outbound:is(.group-first, .group-middle) .bubble { border-bottom-right-radius: 6px; }
+  .bubble p { font-size: 14.5px; line-height: 1.45; }
+  .sender { font-size: 12.5px; }
+  .msg-time { font-size: 11px; margin-top: 3px; opacity: 1; }
+  .outbound .msg-time, .outbound .msg-time .status:not(.failed, .read) { color: #ffffffc4; }
+  /* Pictures fill their bubble edge to edge; the time sits on the picture when there is no text. */
+  .messages .bubble.image-bubble:not(.sticker-bubble) { padding: 3px; max-width: min(270px, 80%); overflow: hidden; }
+  .image-bubble .msg-media:not(.sticker) { width: 100%; max-width: 264px; max-height: 320px; border-radius: 15px; }
+  .image-bubble > p, .image-bubble > .bubble-top { padding: 4px 10px 0; }
+  .image-bubble > .msg-time { padding: 0 9px 5px; }
+  .composer-inner { padding: 5px; border-radius: 20px; background: var(--bg-input); box-shadow: inset 0 0 0 1px var(--border-subtle); transition: box-shadow .15s; }
+  .composer-inner:focus-within { border-color: transparent; box-shadow: inset 0 0 0 1.5px color-mix(in oklab, var(--net) 60%, #a9b8d8); }
+  .tool { border-radius: 14px; transition: background .15s, color .15s; }
+  .composer-inner .send-btn { border-radius: 15px; background: color-mix(in oklab, var(--net) 72%, #18203a); color: #fff; transition: background .15s; }
+  .composer-inner .send-btn:not(:disabled):hover { background: color-mix(in oklab, var(--net) 85%, #18203a); }
+  .composer-inner .send-btn:disabled { background: transparent; color: var(--text-muted); }
+  .sender-avatar img { display: block; width: 100%; height: 100%; object-fit: cover; }
+  /* ---- Depth: a quiet wallpaper in the app's colour, bubbles lit from above ---- */
+  .thread { background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='168' height='168' fill='none' stroke='%23fff' stroke-opacity='.055' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 26a8 8 0 0 1 8-8h22a8 8 0 0 1 8 8v10a8 8 0 0 1-8 8H32l-10 8v-9a8 8 0 0 1-4-7z'/%3E%3Cpath d='m104 24 40-10-12 38-10-16z'/%3E%3Cpath d='m122 36 22-22'/%3E%3Crect x='96' y='88' width='30' height='30' rx='8'/%3E%3Cpath d='M98 112q13 5 26 0'/%3E%3Cpath d='M38 102c-6-10-20-4-16 7 3 8 16 16 16 16s13-8 16-16c4-11-10-17-16-7z'/%3E%3Ccircle cx='146' cy='146' r='10'/%3E%3Cpath d='M141 148q5 5 10 0M142 143h.1M150 143h.1'/%3E%3Cpath d='M66 74h12M72 68v12M74 146h14'/%3E%3C/svg%3E") 0 74px / 168px, radial-gradient(120% 340px at 30% -90px, color-mix(in oklab, var(--net) 46%, var(--ink)) 0%, transparent 100%), linear-gradient(color-mix(in oklab, var(--net) 7%, var(--deep-top)), color-mix(in oklab, var(--net) 10%, var(--deep-bottom))); }
+  .thread-header { background: linear-gradient(color-mix(in oklab, var(--net) 26%, var(--ink)), color-mix(in oklab, var(--net) 14%, var(--ink))); border-bottom: 0; box-shadow: 0 1px 0 #ffffff12, 0 10px 24px -14px #000a; z-index: 2; }
+  .thread-header .subtitle { color: color-mix(in oklab, var(--net) 34%, #e4eaf8); }
+  .date-sep span { padding: 4px 12px; border-radius: 999px; background: #0d111c8c; color: var(--text-secondary); font-size: 12px; }
+  .bubble { background: linear-gradient(#2b3550, #263049); box-shadow: var(--edge, none), 0 1px 2px #0005; }
+  .outbound .bubble { background: linear-gradient(var(--tint), color-mix(in oklab, var(--net) 38%, #18203a)); box-shadow: inset 0 1px 0 #ffffff1f, 0 1px 2px #0005; }
+  .composer-inner { background: var(--float); box-shadow: inset 0 0 0 1px #ffffff14, 0 10px 26px -10px #000b; }
+  .composer-inner:focus-within { box-shadow: inset 0 0 0 1.5px color-mix(in oklab, var(--net) 60%, #a9b8d8), 0 10px 26px -10px #000b; }
+  .composer-inner .send-btn:not(:disabled) { background: linear-gradient(color-mix(in oklab, var(--net) 84%, #18203a), color-mix(in oklab, var(--net) 66%, #18203a)); box-shadow: inset 0 1px 0 #ffffff2e; }
+  /* ---- A theme from the network or a background chosen here, in its own colours ---- */
+  .thread.themed { --a: oklch(from var(--theme) min(l, .61) c h); --b: oklch(from var(--theme-end) min(l, .61) c h); background: radial-gradient(130% 460px at 30% -90px, color-mix(in oklab, var(--a) 58%, var(--ink)) 0%, transparent 100%), linear-gradient(color-mix(in oklab, var(--a) 24%, var(--deep-top)), color-mix(in oklab, var(--b) 30%, var(--deep-bottom))); }
+  .themed .thread-header { background: linear-gradient(color-mix(in oklab, var(--a) 40%, var(--ink)), color-mix(in oklab, var(--a) 24%, var(--ink))); }
+  .themed .outbound .bubble { --text-on-accent: var(--on-theme); background: linear-gradient(var(--theme), var(--theme-end)); color: var(--on-theme); }
+  .themed .outbound .msg-time, .themed .outbound .msg-time .status:not(.failed) { color: color-mix(in oklab, var(--on-theme) 78%, transparent); }
+  .themed .composer-inner .send-btn:not(:disabled) { background: linear-gradient(var(--theme), var(--theme-end)); color: var(--on-theme); }
+  .met .msg-row:not(.outbound) .bubble { background: var(--incoming); color: var(--on-incoming); }
+  .met .msg-row:not(.outbound) .msg-time { color: color-mix(in oklab, var(--on-incoming) 68%, transparent); }
+  .thread.backed { background: var(--backdrop); }
+  .backed .thread-header { background: oklch(from var(--back-top) min(l, .5) c h); }
+  .thread.pictured { background: var(--picture) center / cover, var(--backdrop, linear-gradient(var(--deep-top), var(--deep-bottom))); }
 </style>

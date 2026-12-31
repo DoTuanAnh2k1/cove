@@ -29,6 +29,7 @@
 
 <script lang="ts">
   import { openExternal } from '$lib/api';
+  import { spreadViewer } from '$lib/viewerWidth';
   import { playableUrl } from '$lib/playableMedia';
   import AudioMessage from '$lib/components/AudioMessage.svelte';
   import { copyCachedMediaToClipboard } from '$lib/mediaSave';
@@ -54,6 +55,8 @@
 
   const item = $derived(items[index] ?? null);
   const hasNav = $derived(items.length > 1);
+  /** Thumbnails are the full pictures, so only those around the open one are drawn. */
+  const NEAR = 8;
   const ready = $derived(!!item && (item.status ?? 'ready') === 'ready' && !!item.url);
   const isPdf = $derived(
     !!item &&
@@ -71,6 +74,13 @@
 
   $effect(() => {
     if (open) pdfFailed = false;
+  });
+
+  // The panel is too narrow to look at a picture, so the viewer borrows the whole screen.
+  $effect(() => {
+    if (!open) return;
+    spreadViewer(true);
+    return () => spreadViewer(false);
   });
 
   function step(delta: number) {
@@ -197,7 +207,7 @@
         {#if item && ready && item.kind === 'image' && onedit}
           <button type="button" class="btn" onclick={() => onedit?.(item)}>Edit</button>
         {/if}
-        <button type="button" class="btn" onclick={copyCurrent} disabled={!canCopy} title="Copy to clipboard (Ctrl/Cmd+C)">Copy</button>
+        <button type="button" class="btn" onclick={copyCurrent} disabled={!canCopy} title="Copy (Ctrl+C)">Copy</button>
         <button type="button" class="btn" onclick={saveCurrent} disabled={!canSave}>Save</button>
         <button type="button" class="btn close" onclick={onclose} aria-label="Close">×</button>
       </div>
@@ -226,7 +236,7 @@
                 <span class="spin" aria-hidden="true"></span>
                 <span>Downloading…</span>
               {:else if item.status === 'unavailable'}
-                <span>This media could not be downloaded.</span>
+                <span>This file could not be downloaded.</span>
                 {#if ondownload}
                   <button type="button" class="btn primary" onclick={() => item && ondownload?.(item)}>Retry</button>
                 {/if}
@@ -264,7 +274,7 @@
           ></iframe>
         {:else if isPdf && pdfFailed}
           <div class="doc-fallback" data-keep>
-            <p>Could not preview this PDF in Shuttle.</p>
+            <p>Could not preview this PDF in Cove.</p>
             {#if canOpenExternal}
               <button type="button" class="btn primary" onclick={openWithSystem}>Open with system</button>
             {:else}
@@ -288,6 +298,7 @@
     {#if hasNav}
       <div class="strip" data-keep bind:this={stripEl} use:wheelScroll role="listbox" aria-label="Chat media" aria-orientation="horizontal">
         {#each items as it, i (it.id)}
+          {#if Math.abs(i - index) <= NEAR}
           {@const src = thumbSrc(it)}
           {@const dur = it.kind === 'video' ? formatDuration(it.duration) : ''}
           <button
@@ -321,6 +332,7 @@
               </span>
             {/if}
           </button>
+          {/if}
         {/each}
       </div>
     {/if}
@@ -336,7 +348,7 @@
     flex-direction: column;
     gap: 8px;
     padding: 12px;
-    background: rgba(0, 0, 0, 0.82);
+    background: #06080d;
     outline: none;
     touch-action: manipulation;
   }

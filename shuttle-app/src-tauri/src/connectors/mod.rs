@@ -497,19 +497,52 @@ impl ConnectorManager {
             ConnectorInfo {
                 id: "messenger".into(),
                 name: "Messenger".into(),
-                description: "Log in with Facebook email and password".into(),
-                auth_type: "password".into(),
-                capabilities: vec!["text".into(), "groups".into()],
+                description: "Sign in with your Facebook account".into(),
+                auth_type: "web".into(),
+                capabilities: vec![
+                    "text".into(),
+                    "media".into(),
+                    "read_receipts".into(),
+                    "groups".into(),
+                ],
                 actions: message_actions("messenger"),
+                needs_api_keys: false,
+            },
+            ConnectorInfo {
+                id: "zalo".into(),
+                name: "Zalo".into(),
+                description: "Scan QR code with Zalo on your phone".into(),
+                auth_type: "qr".into(),
+                capabilities: vec![
+                    "text".into(),
+                    "media".into(),
+                    "read_receipts".into(),
+                    "groups".into(),
+                ],
+                actions: message_actions("zalo"),
                 needs_api_keys: false,
             },
             ConnectorInfo {
                 id: "instagram".into(),
                 name: "Instagram".into(),
-                description: "Log in to Instagram DMs".into(),
-                auth_type: "password".into(),
-                capabilities: vec!["text".into()],
+                description: "Sign in on Instagram's own page".into(),
+                auth_type: "web".into(),
+                capabilities: vec!["text".into(), "media".into(), "read_receipts".into(), "groups".into()],
                 actions: message_actions("instagram"),
+                needs_api_keys: false,
+            },
+            ConnectorInfo {
+                id: "workai".into(),
+                name: "WorkAI".into(),
+                description: "Sign in with your company account".into(),
+                auth_type: "web".into(),
+                capabilities: vec![
+                    "text".into(),
+                    "media".into(),
+                    "read_receipts".into(),
+                    "groups".into(),
+                ],
+                actions: message_actions("workai"),
                 needs_api_keys: false,
             },
             ConnectorInfo {
@@ -3221,7 +3254,7 @@ impl ConnectorManager {
                 }
                 SessionRevokeStatus::Failed => "The network did not end the session.".into(),
                 SessionRevokeStatus::Unsupported => {
-                    "This network has no session Shuttle can end.".into()
+                    "This network has no session Cove can end.".into()
                 }
             }),
         };
@@ -3262,7 +3295,7 @@ impl ConnectorManager {
         let outcome = if !connector_can_revoke(&account.connector_id) {
             SessionRevokeOutcome {
                 status: SessionRevokeStatus::Unsupported,
-                message: "This network has no session Shuttle can end from here. Its local \
+                message: "This network has no session Cove can end from here. Its local \
                           login was removed from this computer."
                     .into(),
             }
@@ -3854,7 +3887,7 @@ impl ConnectorManager {
                     serde_json::json!({
                         "account_id": account_id,
                         "message": format!(
-                            "The {connector_id} connector keeps stopping right after it starts, so Shuttle gave up. Wait a minute and reconnect the account, or restart Shuttle."
+                            "The {connector_id} connector keeps stopping right after it starts, so Cove gave up. Wait a minute and reconnect the account, or restart Cove."
                         ),
                     }),
                 );
@@ -3910,7 +3943,7 @@ impl ConnectorManager {
 /// connectors hand their session to Shuttle; the others keep their own store.
 fn session_purpose(connector_id: &str, account_id: &str) -> Option<String> {
     match connector_id {
-        "instagram" | "messenger" | "email" => Some(format!("session:{connector_id}:{account_id}")),
+        "instagram" | "messenger" | "zalo" | "email" | "workai" => Some(format!("session:{connector_id}:{account_id}")),
         _ => None,
     }
 }
@@ -3925,7 +3958,7 @@ fn connector_account_dir(data_dir: &Path, connector_id: &str, account_id: &str) 
 fn connector_can_revoke(connector_id: &str) -> bool {
     matches!(
         connector_id,
-        "whatsapp" | "telegram" | "instagram" | "messenger" | "email"
+        "whatsapp" | "telegram" | "instagram" | "messenger" | "zalo" | "email" | "workai"
     )
 }
 
@@ -3970,7 +4003,7 @@ fn wipe_account_files(data_dir: &Path, account_id: &str, connector_id: &str) -> 
     }
     // The account's TDLib database went with its folder. GOWA's store is shared by every
     // WhatsApp account, so one account leaving does not settle it.
-    if failures.is_empty() && connector_id == "telegram" {
+    if failures.is_empty() && matches!(connector_id, "telegram" | "messenger" | "zalo" | "instagram") {
         if let Some((_, purpose)) = database_key_purpose(connector_id, account_id) {
             if let Err(e) = restore_key::settle(data_dir, &purpose) {
                 failures.push(format!("the restored backup's key could not be settled: {e}"));
@@ -4455,7 +4488,7 @@ fn handle_message_event(
                 }
             }
             if !from_me {
-                if outcome.notify_eligible {
+                if outcome.notify_eligible && !crate::main_window::on_screen() {
                     let cfg = config.get();
                     if notifications::should_notify_ids(db, &cfg, account_id, &conv.id) {
                         if let Ok(account) = db.get_account(account_id) {
@@ -4853,6 +4886,68 @@ async fn handle_connector_event(
                 payload: serde_json::json!({
                     "account_id": account_id,
                     "remote_id": payload.get("remote_id"),
+                    "has_more": payload.get("has_more"),
+                }),
+            });
+        }
+        "chat.muted" => {
+            let remote = value_to_string(payload.get("remote_id")).unwrap_or_default();
+            if let Some(muted) = payload.get("muted").and_then(|v| v.as_bool()) {
+                match db.set_muted_by_remote(account_id, &remote, muted) {
+                    Ok(Some(conv)) => {
+                        let _ = event_tx.send(AppEvent {
+                            kind: "conversation.updated".into(),
+                            payload: serde_json::json!({
+                                "account_id": account_id,
+                                "conversation": conv,
+                                "unread_total": db.total_unread().unwrap_or(0),
+                            }),
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!("chat.muted: {e}"),
+                }
+            }
+        }
+        "chat.theme" => {
+            let remote = value_to_string(payload.get("remote_id")).unwrap_or_default();
+            // A merge ignores null, so false is what takes a theme off.
+            let theme = payload
+                .get("theme")
+                .filter(|theme| theme.is_object())
+                .cloned()
+                .unwrap_or(serde_json::Value::Bool(false));
+            match db.merge_conversation_metadata(
+                account_id,
+                &remote,
+                &serde_json::json!({ "theme": theme }),
+            ) {
+                Ok(Some(conv)) => {
+                    let _ = event_tx.send(AppEvent {
+                        kind: "conversation.updated".into(),
+                        payload: serde_json::json!({ "account_id": account_id, "conversation": conv }),
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!("chat.theme: {e}"),
+            }
+        }
+        "sender.renamed" => {
+            let text = |name: &str| value_to_string(payload.get(name)).unwrap_or_default();
+            if let Err(e) =
+                db.rename_sender(account_id, &text("remote_id"), &text("sender_id"), &text("name"))
+            {
+                tracing::warn!("sender.renamed: {e}");
+            }
+        }
+        "history.state" => {
+            let _ = event_tx.send(AppEvent {
+                kind: "history.state".into(),
+                payload: serde_json::json!({
+                    "account_id": account_id,
+                    "remote_id": payload.get("remote_id"),
+                    "state": payload.get("state"),
+                    "error": payload.get("error"),
                 }),
             });
         }
@@ -5435,6 +5530,9 @@ mod remote_id_tests {
 fn database_key_purpose(connector_id: &str, account_id: &str) -> Option<(&'static str, String)> {
     match connector_id {
         "telegram" => Some(("database_encryption_key", format!("telegram-db:{account_id}"))),
+        "messenger" => Some(("database_encryption_key", format!("messenger-db:{account_id}"))),
+        "zalo" => Some(("database_encryption_key", format!("zalo-db:{account_id}"))),
+        "instagram" => Some(("database_encryption_key", format!("instagram-db:{account_id}"))),
         "whatsapp" => Some(("gowa_db_key", "gowa-db".to_string())),
         _ => None,
     }
@@ -5558,6 +5656,13 @@ mod session_tests {
             tg["database_encryption_key_previous"],
             crate::crypto::encode_base64(&expected[..])
         );
+
+        // The Messenger store holds the keys of the encrypted chats.
+        let mut ms = serde_json::json!({});
+        add_database_key(data_dir.path(), "messenger", "acc-2", &mut ms).unwrap();
+        let expected = crate::crypto::subkey("messenger-db:acc-2").unwrap();
+        assert_eq!(ms["database_encryption_key"], crate::crypto::encode_base64(&expected[..]));
+        assert!(ms.get("database_encryption_key_previous").is_none());
 
         restore_key::settle(data_dir.path(), "gowa-db").unwrap();
         let mut wa = serde_json::json!({});
@@ -5835,6 +5940,16 @@ mod revoke_tests {
         );
         assert!(outcome.message.contains("could not be removed"), "{}", outcome.message);
         assert!(connector_account_dir(dir.path(), "instagram", &account).exists());
+    }
+
+    #[test]
+    fn every_network_offered_can_hold_an_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let connectors = manager(dir.path());
+        for info in connectors.list_connectors() {
+            let made = connectors.db.create_account(&info.id, &info.name);
+            assert!(made.is_ok(), "{}: {:?}", info.id, made.err());
+        }
     }
 
     #[test]

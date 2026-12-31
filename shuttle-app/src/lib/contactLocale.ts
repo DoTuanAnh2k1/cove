@@ -244,7 +244,7 @@ export function phoneForConversation(
 /** The contact's clock as `HH:mm` / `h:mm AM` in their zone, following the app's 12/24h setting. */
 export function formatContactTime(date: Date, timeZone: string, hour12: boolean): string {
   try {
-    return date.toLocaleTimeString(undefined, {
+    return date.toLocaleTimeString('en-GB', {
       timeZone,
       hour: hour12 ? 'numeric' : '2-digit',
       minute: '2-digit',

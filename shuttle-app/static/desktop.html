@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Cove demo</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; overflow: hidden; background: #1e2228; color: #c9d1d9; font: 15px/1.6 system-ui, sans-serif; }
+  .desk { height: 100%; display: grid; place-content: center; justify-items: start; gap: 14px; padding: 0 24px 0 460px; }
+  h1 { margin: 0; font-size: 24px; color: #fff; }
+  p { margin: 0; max-width: 52ch; }
+  kbd { padding: 2px 8px; border: 1px solid #4b5563; border-radius: 6px; background: #2b313a; color: #fff; font: 13px ui-monospace, monospace; }
+  button { padding: 8px 14px; border: 0; border-radius: 8px; background: #3b82f6; color: #fff; font: inherit; cursor: pointer; }
+  button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+  textarea { width: 100%; max-width: 480px; height: 110px; padding: 10px; border: 1px solid #4b5563; border-radius: 8px; background: #15181d; color: inherit; font: 14px ui-monospace, monospace; }
+  iframe { position: fixed; left: 12px; top: 12px; width: 420px; height: calc(100vh - 24px); border: 0; border-radius: 14px; background: #1b2333; box-shadow: 0 18px 50px #000a; transition: transform .16s ease-out, visibility .16s; }
+  iframe.off { transform: translateX(-450px); visibility: hidden; }
+  @media (prefers-reduced-motion: reduce) { iframe { transition: none; } }
+</style>
+</head>
+<body>
+<div class="desk">
+  <h1>A pretend desktop</h1>
+  <p><kbd>Ctrl</kbd> <kbd>Space</kbd> shows or hides the inbox</p>
+  <p><kbd>1</kbd> to <kbd>9</kbd> opens the chat with that number</p>
+  <p><kbd>Esc</kbd> goes back to the list</p>
+  <p><kbd>/</kbd> or <kbd>Ctrl</kbd> <kbd>F</kbd> searches every app</p>
+  <p>Right-click a chat to pin it. Drop, paste or pick several pictures at once to send them.</p>
+  <textarea id="work" aria-label="Pretend work area">fn main() {
+    // work in progress
+}</textarea>
+  <button id="toggle" type="button">Show or hide the inbox</button>
+  <p>Every name and message is made up. No account is connected.</p>
+</div>
+<iframe id="panel" class="off" src="/" title="Inbox"></iframe>
+<script>
+  const panel = document.getElementById('panel');
+  let before = null;
+  function toggle() {
+    const opening = panel.classList.contains('off');
+    if (opening) before = document.activeElement;
+    panel.classList.toggle('off', !opening);
+    if (opening) {
+      // With a chat open, type at once; on the list, keep the number keys free.
+      panel.contentWindow.focus();
+      const box = panel.contentDocument.querySelector('.composer textarea');
+      if (box?.offsetParent) box.focus();
+    } else {
+      (before && before !== panel && before !== document.body ? before : document.getElementById('work')).focus();
+    }
+  }
+  function onKey(e) {
+    if (e.ctrlKey && !e.altKey && !e.shiftKey && (e.code === 'Space' || e.code === 'Backquote')) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat) toggle();
+    }
+  }
+  addEventListener('keydown', onKey, true);
+  const wire = () => panel.contentWindow.addEventListener('keydown', onKey, true);
+  if (panel.contentDocument?.readyState === 'complete' && panel.contentWindow.location.href !== 'about:blank') wire();
+  panel.addEventListener('load', wire);
+  document.getElementById('toggle').onclick = toggle;
+</script>
+</body>
+</html>

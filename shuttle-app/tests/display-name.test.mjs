@@ -11,7 +11,7 @@ const channel = (title, names = {}) => ({ title, remote_id: '120363041234567890@
 const group = (title, names = {}) => ({ title, remote_id: '120363041234567890@g.us', conversation_type: 'group', metadata: { names } });
 
 test('a real name the connector reported wins over a placeholder title', () => {
-  assert.equal(displayName(channel('Newsletter 120363041234567890', { subject: 'Shuttle News' })), 'Shuttle News');
+  assert.equal(displayName(channel('Newsletter 120363041234567890', { subject: 'Cove News' })), 'Cove News');
   assert.equal(displayName(group('Group', { subject: 'Rent Appartment Riyadh' })), 'Rent Appartment Riyadh');
   assert.equal(displayName(channel('Channel', { subject: 'Product updates' })), 'Product updates');
 });
@@ -25,8 +25,8 @@ test('a real title is kept, and a placeholder is never shown when nothing better
 
 test('another account row with the same remote id supplies the name', () => {
   const mine = channel('Newsletter 120363041234567890');
-  const theirs = { ...channel('Shuttle News'), id: 'other', account_id: 'wa-2' };
-  assert.equal(displayNameFor({ ...mine, id: 'self' }, [theirs]), 'Shuttle News');
+  const theirs = { ...channel('Cove News'), id: 'other', account_id: 'wa-2' };
+  assert.equal(displayNameFor({ ...mine, id: 'self' }, [theirs]), 'Cove News');
   assert.equal(displayNameFor({ ...mine, id: 'self' }, [{ ...theirs, title: 'Channel' }]), 'Unnamed channel');
   assert.equal(displayNameFor({ ...mine, id: 'self' }, [{ ...theirs, id: 'self' }]), 'Unnamed channel', 'a row is not its own sibling');
 });

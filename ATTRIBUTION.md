@@ -26,8 +26,10 @@ These are the libraries and binaries the sidecars use. Shuttle’s wrappers live
 | Telegram | **aiotdlib** release assets | Optional source of prebuilt `tdjson` shared libraries (`./connectors/tdlib/fetch.sh`) | MIT | [pylakey/aiotdlib](https://github.com/pylakey/aiotdlib) |
 | Telegram | **ntgcalls** | Telegram call engine, loaded by the connector for 1:1 audio and video calls | LGPL-3.0 | [pytgcalls/ntgcalls](https://github.com/pytgcalls/ntgcalls) |
 | Signal | **signal-cli** | Local JSON-RPC client for Signal (separate sidecar, downloaded on demand) | GPL-3.0 | [AsamK/signal-cli](https://github.com/AsamK/signal-cli) |
-| Messenger | **fbchat** | Unofficial Facebook Messenger client | BSD-3-Clause | [fbchat-dev/fbchat](https://github.com/fbchat-dev/fbchat) |
-| Instagram | **instagrapi** | Unofficial Instagram private API client | MIT | [subzeroid/instagrapi](https://github.com/subzeroid/instagrapi) |
+| Messenger, Instagram | **mautrix-meta** (`pkg/messagix`, `pkg/instameow`) | Unofficial client for the web protocols of Facebook and Instagram, linked into both connectors | AGPL-3.0-or-later | [mautrix/meta](https://github.com/mautrix/meta) |
+| Messenger themes | **Hermes** | How Messenger is asked for the theme of a chat. No code was copied | AGPL-3.0 | [gklka/Hermes](https://github.com/gklka/Hermes) |
+| Messenger | **whatsmeow** | End-to-end encrypted chats | MPL-2.0 | [tulir/whatsmeow](https://github.com/tulir/whatsmeow) |
+| Zalo | **zca-go** | Unofficial client for the protocol of Zalo Web, copied into `connectors/zalo/zca` | MIT | [panoti/zca-go](https://github.com/panoti/zca-go) |
 | Email | Pimalaya IO and Stalwart mail-parser / mail-builder | Gmail, Microsoft Graph, IMAP, SMTP and MIME | MIT OR Apache-2.0 | [Pimalaya](https://github.com/pimalaya) · [Stalwart](https://github.com/stalwartlabs) |
 
 ### WhatsApp / GOWA
@@ -68,15 +70,11 @@ Shuttle is AGPL-3.0-or-later; signal-cli runs as a separate GPL-3.0 process that
 
 Developers can still point Shuttle at a system-installed binary with `SHUTTLE_SIGNAL_CLI`.
 
-### Messenger / Instagram
+### Messenger / Instagram / Zalo
 
-`fbchat` and `instagrapi` talk to unofficial private APIs. They are not affiliated with Meta. Session cookies are as sensitive as a password; see [docs/storage.md](docs/storage.md). Using them may violate the networks’ terms of service.
+`mautrix-meta` and `zca-go` talk to unofficial private APIs. They are not affiliated with Meta or Zalo. Session cookies are as sensitive as a password; see [docs/storage.md](docs/storage.md). Using them may violate the networks’ terms of service.
 
-Install with:
-
-```bash
-pip install -r connectors/requirements.txt
-```
+The three connectors are Go programs (`hop-thu-messenger`, `hop-thu-instagram`, `hop-thu-zalo`) that ship beside the app. Their exact library versions are in each `go.mod`.
 
 (or use the embedded runtime from `./scripts/fetch-python-runtime.sh`).
 
@@ -113,10 +111,10 @@ cd shuttle-app/src-tauri && cargo license
 ## Notices that apply when redistributing
 
 1. Include this file and [LICENSE](LICENSE) with source and binary distributions of Shuttle itself.
-2. If you ship GOWA, tdjson, signal-cli, fbchat, or instagrapi, include their license texts as well. Ship [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) with every Shuttle app build and with the patched GOWA package: it carries the SQLite3 Multiple Ciphers, SQLCipher, LibTomCrypt and OpenSSL notices.
+2. If you ship GOWA, tdjson, signal-cli, mautrix-meta, or zca-go, include their license texts as well. Ship [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) with every Shuttle app build and with the patched GOWA package: it carries the SQLite3 Multiple Ciphers, SQLCipher, LibTomCrypt and OpenSSL notices.
 3. **Shuttle (AGPL-3.0-or-later):** keep the copyright and license notice and offer the corresponding source. See [docs/licensing.md](docs/licensing.md).
 4. **signal-cli (GPL-3.0):** published as a downloadable component; include GPL text and source availability as above.
 5. **whatsmeow (MPL-2.0):** if you modify whatsmeow (including via a patched GOWA), publish those file-level changes under MPL-2.0.
-6. Messenger and Instagram connectors use unofficial APIs; redistribution does not grant any right to those services.
+6. Messenger, Instagram and Zalo connectors use unofficial APIs; redistribution does not grant any right to those services.
 
 See also Settings → **Attributions** in the app.

@@ -41,7 +41,7 @@
       rows="3"
       aria-label="Message text"
       onkeydown={(e) => {
-        if (e.key === 'Enter' && !e.shiftKey) {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
           e.preventDefault();
           save();
         }

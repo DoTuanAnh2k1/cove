@@ -10,6 +10,7 @@
   import { isTauri } from '$lib/mock';
   import { save, open } from '@tauri-apps/plugin-dialog';
   import { searchSettings, type SettingEntry, type SettingsTab } from '$lib/settingsSearch';
+  import PanelHotkey from '$lib/components/PanelHotkey.svelte';
   import { shortcutModKey } from '$lib/shortcuts';
   import {
     ATTRIBUTION_SECTIONS,
@@ -153,7 +154,7 @@
   let ruleSourceConversationId = $state('');
   let ruleDestConversationId = $state('');
   let ruleKeyword = $state('');
-  let rulePrefix = $state('Forwarded from Shuttle');
+  let rulePrefix = $state('Forwarded from Cove');
   let ruleSuffix = $state('');
   let ruleDelaySeconds = $state('0');
   let backupPath = $state('');
@@ -565,7 +566,7 @@
   const performanceDefaults: PerformanceCfg = {
     low_memory_webview: true,
     unload_hidden_window: true,
-    unload_hidden_after_secs: 120,
+    unload_hidden_after_secs: 600,
   };
 
   function patchPerformance(partial: Partial<PerformanceCfg>) {
@@ -634,7 +635,7 @@
   }
 
   async function clearCacheNow() {
-    if (!confirm('Delete all downloaded media from Shuttle’s cache? Saved files are not touched, and anything still on WhatsApp can be downloaded again.')) return;
+    if (!confirm('Delete all downloaded media from Cove’s cache? Saved files are not touched, and anything still on WhatsApp can be downloaded again.')) return;
     clearingCache = true;
     cacheStatus = '';
     try {
@@ -703,7 +704,7 @@
         />
       </div>
       {#if query.trim()}
-        <div class="nav-group" role="group" aria-label="Search results">
+        <div class="nav-group results" role="group" aria-label="Search results">
           {#each matches as entry (entry.tab + entry.label)}
             <button type="button" class="nav-tab match" onclick={() => void openMatch(entry)}>
               <UiIcon name={entry.tab} />
@@ -714,6 +715,13 @@
           {/each}
         </div>
       {:else}
+        <select class="tab-picker" aria-label="Settings section" bind:value={activeTab}>
+          {#each TAB_GROUPS as group (group.label)}
+            <optgroup label={group.label}>
+              {#each group.tabs as tab (tab.id)}<option value={tab.id}>{tab.label}</option>{/each}
+            </optgroup>
+          {/each}
+        </select>
         {#each TAB_GROUPS as group (group.label)}
           <div class="nav-group" role="group" aria-label={group.label}>
             {#each group.tabs as tab (tab.id)}
@@ -831,7 +839,7 @@
           <p class="hint">
             Paste a
             <button type="button" class="linkish" onclick={() => openLink('https://github.com/jnsahaj/tweakcn')}>tweakcn</button>
-            share link or id. Shuttle fetches colours and fonts, then reloads the app.
+            share link or id. Cove fetches colours and fonts, then reloads the app.
           </p>
           <label>
             Built-in theme
@@ -917,7 +925,7 @@
           <p class="hint">Usage diagnostics include performance summaries and a monthly active-installation count. The count uses a new random ID each month.</p>
           <h3 class="privacy-subhead">Link and map previews</h3>
           <p class="hint">
-            Shuttle fetches these itself, never the chat view. A website sees this device's IP address
+            Cove fetches these itself, never the chat view. A website sees this device's IP address
             when a message with its link scrolls into view. OpenStreetMap sees roughly where a shared
             location is. Turn either off and the cards still show the name, coordinates and link.
           </p>
@@ -1132,7 +1140,7 @@
         <section>
           <h2>Media &amp; storage</h2>
           <p class="hint">
-            Downloaded media lives in a private cache inside Shuttle's data folder. A file only reaches
+            Downloaded media lives in a private cache inside Cove's data folder. A file only reaches
             your save folder when you save it.
           </p>
 
@@ -1387,7 +1395,7 @@
               restoreNeedsRestart = false;
               try {
                 await onrestorebackup(restorePath, restorePassword);
-                backupStatus = 'Backup unpacked. Restart Shuttle to finish applying it.';
+                backupStatus = 'Backup unpacked. Restart Cove to finish applying it.';
                 restoreNeedsRestart = true;
               } catch (e) {
                 backupStatus = e instanceof Error ? e.message : String(e);
@@ -1398,12 +1406,13 @@
             <p class="hint">{backupStatus}</p>
           {/if}
           {#if restoreNeedsRestart}
-            <button type="button" class="restart-btn" onclick={() => void restartApp()}>Restart Shuttle now</button>
+            <button type="button" class="restart-btn" onclick={() => void restartApp()}>Restart Cove now</button>
           {/if}
         </section>
       {:else if activeTab === 'keyboard'}
         <section>
           <h2>Keyboard shortcuts</h2>
+          <PanelHotkey />
           <p class="hint">Shortcuts are disabled while typing in a text field, except quick switch and Escape.</p>
           <table class="shortcut-table">
             <thead>
@@ -1414,6 +1423,7 @@
             </thead>
             <tbody>
               <tr><td><kbd>{modKey}+K</kbd></td><td>Open quick switch</td></tr>
+              <tr><td><kbd>1</kbd> – <kbd>9</kbd></td><td>Open the chat at that place in the list</td></tr>
               <tr><td><kbd>/</kbd></td><td>Focus conversation search</td></tr>
               <tr><td><kbd>j</kbd> / <kbd>↓</kbd></td><td>Next conversation</td></tr>
               <tr><td><kbd>k</kbd> / <kbd>↑</kbd></td><td>Previous conversation</td></tr>
@@ -1429,7 +1439,7 @@
         <section>
           <h2>Performance</h2>
           <p class="hint">
-            Shuttle lives in the tray most of the day. Unloading the hidden window hands back the memory its
+            Cove lives in the tray most of the day. Unloading the hidden window hands back the memory its
             WebView takes; showing it again rebuilds it from where you left off. Messages, notifications,
             reminders and scheduled sends keep running either way.
           </p>
@@ -1453,7 +1463,7 @@
             />
           </label>
           <p class="hint">
-            A window that is ringing or in a call is never unloaded. Drafts, the open chat and your filters
+            A window that is in a call, signing in, recording or holding unsent files is never unloaded. Drafts, the open chat and your filters
             come back with it.
           </p>
           {#if lowMemorySupported}
@@ -1508,8 +1518,8 @@
         <section>
           <h2>Diagnostics</h2>
           <p class="about-lead">
-            A local snapshot of Shuttle and this computer for bug reports. Nothing is uploaded. Use the copy buttons,
-            then paste the report into the feedback form so we can see what Shuttle is running on.
+            A local snapshot of Cove and this computer for bug reports. Nothing is uploaded. Use the copy buttons,
+            then paste the report into the feedback form so we can see what Cove is running on.
           </p>
           <div class="diag-actions">
             <button
@@ -1576,7 +1586,7 @@
                   <dd>{report.app.platform}</dd>
                   <dt>Uptime</dt>
                   <dd>{formatUptime(report.app.uptime_seconds)}</dd>
-                  <dt>Shuttle process</dt>
+                  <dt>Cove process</dt>
                   <dd>
                     {report.app.process_cpu_percent.toFixed(1)}% CPU · {formatBytes(report.app.process_memory_bytes)}
                   </dd>
@@ -1690,7 +1700,7 @@
               <div class="diag-card">
                 <h3>Storage</h3>
                 <p class="diag-note">
-                  Shuttle data: {formatBytes(report.storage.app_data_bytes)} · Media cache:
+                  Cove data: {formatBytes(report.storage.app_data_bytes)} · Media cache:
                   {formatBytes(report.storage.media_cache_bytes)} ({report.storage.media_cache_files} files)
                 </p>
                 {#each report.storage.disks as disk (disk.mount + disk.name)}
@@ -1817,21 +1827,22 @@
         </section>
       {:else if activeTab === 'about'}
         <section>
-          <h2>About Shuttle</h2>
+          <h2>About Cove</h2>
           <p class="about-lead">
-            Shuttle is a local-first unified messaging desktop app. One inbox for WhatsApp, Telegram, Signal, Messenger,
+            Cove is a local-first unified messaging desktop app. One inbox for WhatsApp, Telegram, Signal, Messenger,
             Instagram, and email — on your machine, not in the cloud.
           </p>
           <p class="hint about-license">{SHUTTLE_LICENSE.summary}</p>
           <p class="hint">
-            Created by
+            Cove is a modified version of
+            <button type="button" class="linkish" onclick={() => openLink(SHUTTLE_LICENSE.sourceUrl)}>Shuttle</button>, created by
             <button type="button" class="linkish" onclick={() => openLink('https://shee.se')}>Sheese Sheikh</button>
             ·
             <button type="button" class="linkish" onclick={() => openLink('https://github.com/smsheese')}>GitHub</button>
           </p>
 
           <div class="about-card version-card">
-            <span class="about-card-label">Shuttle</span>
+            <span class="about-card-label">Cove</span>
             <span class="about-card-value">v{appFacts?.version ?? '…'}</span>
             <button type="button" class="tiny" onclick={() => void checkUpdates(true)} disabled={updateBusy}>
               {updateBusy && !updateProgress ? 'Checking…' : 'Check for updates'}
@@ -1886,7 +1897,7 @@
           <h2>Feedback</h2>
           <p class="hint">
             Found a bug or have an idea? The form lives on forms.tfs.qa and does not allow itself to be shown inside
-            another app, so Shuttle opens it in your browser. Nothing about your chats goes with it.
+            another app, so Cove opens it in your browser. Nothing about your chats goes with it.
           </p>
           <div class="feedback-actions">
             <button type="button" class="apply-theme-btn" onclick={() => void openLink(FEEDBACK_FORM_URL)}>
@@ -2696,6 +2707,10 @@
     line-height: 1.3;
   }
 
+  .tab-picker {
+    display: none;
+  }
+
   /* Narrow windows keep two card columns: a slimmer nav and tighter body padding buy the room. */
   @media (max-width: 900px) {
     .settings-nav {
@@ -2712,23 +2727,26 @@
     }
     .settings-nav {
       width: 100%;
-      flex-direction: row;
-      overflow-x: auto;
       border-right: none;
       border-bottom: 1px solid var(--border-subtle);
-      gap: 4px;
-      padding: 8px;
+      gap: 8px;
+      padding: 12px 16px;
     }
-    .search {
-      width: 170px;
+    /* The panel has no room for fifteen tabs in a row. */
+    .nav-group:not(.results) {
+      display: none;
     }
-    .nav-group {
-      flex-direction: row;
-    }
-    .nav-tab {
-      white-space: nowrap;
-      flex-shrink: 0;
+    .tab-picker {
+      display: block;
+      width: 100%;
     }
   }
   .key-saved { display: flex; align-items: center; gap: 0.5rem; font-size: 0.85em; opacity: 0.8; margin-top: 0.25rem; }
+  @media (max-width: 639px) {
+    .settings { background: radial-gradient(130% 300px at 20% -70px, #34447a 0%, transparent 100%), linear-gradient(var(--deep-top), var(--deep-bottom)); }
+    .settings-header, .settings-nav { border-bottom: 0; background: none; }
+    .settings-header { padding: 48px 18px 2px; }
+    .settings-nav { padding-top: 8px; }
+    .settings-body { background: none; }
+  }
 </style>

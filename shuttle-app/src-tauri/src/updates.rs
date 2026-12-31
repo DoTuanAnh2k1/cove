@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tauri::Emitter;
 
-const RELEASE_URL: &str = "https://api.github.com/repos/smsheese/shuttle/releases/latest";
+/// Where this build's own releases are listed. None yet: upstream Shuttle's releases lack WorkAI
+/// and the panel, so installing one over this build would remove them.
+const RELEASE_URL: Option<&str> = None;
 const USER_AGENT: &str = "shuttle-app";
 const CHECK_TTL: Duration = Duration::from_secs(60 * 60);
 
@@ -248,8 +250,19 @@ impl UpdateManager {
                 return Ok(check);
             }
         }
-        let release = self.fetch_release().await?;
         let current = env!("CARGO_PKG_VERSION").to_string();
+        let Some(release_url) = RELEASE_URL else {
+            return Ok(UpdateCheck {
+                latest: current.clone(),
+                current,
+                available: false,
+                notes_url: String::new(),
+                notes: String::new(),
+                asset: None,
+                checksums_url: None,
+            });
+        };
+        let release = self.fetch_release(release_url).await?;
         let latest = release.tag_name.trim_start_matches('v').to_string();
         let asset = select_asset(&release.assets, current_platform(), current_arch(), &latest)
             .map(|asset| UpdateAsset {
@@ -275,10 +288,10 @@ impl UpdateManager {
         Ok(check)
     }
 
-    async fn fetch_release(&self) -> Result<RawRelease, String> {
+    async fn fetch_release(&self, url: &str) -> Result<RawRelease, String> {
         let response = self
             .http
-            .get(RELEASE_URL)
+            .get(url)
             .header(reqwest::header::USER_AGENT, USER_AGENT)
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
             .send()
@@ -291,7 +304,7 @@ impl UpdateManager {
             return Err("GitHub is limiting update checks from this computer. Try again later.".into());
         }
         if status == reqwest::StatusCode::NOT_FOUND {
-            return Err("GitHub has no published release of Shuttle yet.".into());
+            return Err("GitHub has no published release of Cove yet.".into());
         }
         if !status.is_success() {
             return Err(format!("GitHub answered with HTTP {}.", status.as_u16()));
@@ -299,9 +312,9 @@ impl UpdateManager {
         let release: RawRelease = response
             .json()
             .await
-            .map_err(|_| "GitHub sent a release Shuttle could not read.".to_string())?;
+            .map_err(|_| "GitHub sent a release Cove could not read.".to_string())?;
         if release.draft || release.prerelease {
-            return Err("The newest release is a draft or a prerelease, so Shuttle ignores it.".into());
+            return Err("The newest release is a draft or a prerelease, so Cove ignores it.".into());
         }
         Ok(release)
     }
@@ -600,13 +613,13 @@ mod tests {
             Some(appimage.as_str())
         );
         assert_eq!(sha_expected_from_sums(&sums, "other.deb"), None);
-        assert_eq!(sha_expected_from_sums("not-a-checksum  Shuttle.deb", "Shuttle.deb"), None);
+        assert_eq!(sha_expected_from_sums("not-a-checksum  Cove.deb", "Cove.deb"), None);
     }
 
     #[test]
     fn a_download_that_matches_its_checksum_is_accepted() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("Shuttle.deb");
+        let path = dir.path().join("Cove.deb");
         fs::write(&path, b"installer bytes").unwrap();
         let real = sha256_file(&path).unwrap();
         assert!(verify_download(&path, Some(&real)).is_ok());
@@ -617,7 +630,7 @@ mod tests {
     #[test]
     fn a_download_that_fails_its_checksum_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("Shuttle.deb");
+        let path = dir.path().join("Cove.deb");
         fs::write(&path, b"installer bytes").unwrap();
         let error = verify_download(&path, Some(&"0".repeat(64))).unwrap_err();
         assert!(error.contains("checksum"));

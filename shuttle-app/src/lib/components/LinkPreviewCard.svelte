@@ -35,7 +35,7 @@
     const d = new Date(iso);
     return Number.isNaN(d.getTime())
       ? ''
-      : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' });
+      : d.toLocaleDateString('en-GB', { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' });
   }
   const providerName = $derived(
     !embed ? '' : embed.provider === 'youtube' ? 'YouTube' : embed.provider === 'vimeo' ? 'Vimeo' : 'Instagram'

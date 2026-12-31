@@ -100,7 +100,7 @@
   </div>
   {#if invite.time_zone_unknown && !cancelled && !reply}
     <div class="invite-muted">
-      Shuttle does not know the time zone “{invite.time_zone_unknown}”, so it cannot add this at the right time.
+      Cove does not know the time zone “{invite.time_zone_unknown}”, so it cannot add this at the right time.
     </div>
   {/if}
   {#if error}<div class="invite-error" role="alert">{error}</div>{/if}

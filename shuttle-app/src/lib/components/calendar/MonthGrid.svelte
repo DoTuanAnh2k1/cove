@@ -50,7 +50,7 @@
 <div class="month">
   <div class="names">
     {#each days.slice(0, 7) as day (day.getDay())}
-      <span>{day.toLocaleDateString(undefined, { weekday: 'short' })}</span>
+      <span>{day.toLocaleDateString('en-GB', { weekday: 'short' })}</span>
     {/each}
   </div>
   <div class="grid" style="grid-template-rows: repeat({days.length / 7}, minmax(92px, 1fr))">

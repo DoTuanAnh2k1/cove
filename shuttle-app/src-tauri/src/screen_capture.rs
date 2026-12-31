@@ -208,7 +208,7 @@ pub fn start_screen_capture(app: tauri::AppHandle, capture_id: String) -> Result
         return Err("On Wayland, screen sharing needs a desktop portal (xdg-desktop-portal) with screen capture support.".into());
     }
     let ffmpeg = find_ffmpeg().ok_or_else(|| {
-        "Screen sharing needs ffmpeg on this system. Install ffmpeg (or set SHUTTLE_FFMPEG_BIN) and restart Shuttle.".to_string()
+        "Screen sharing needs ffmpeg on this system. Install ffmpeg (or set SHUTTLE_FFMPEG_BIN) and restart Cove.".to_string()
     })?;
     let mut command = Command::new(&ffmpeg);
     command.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);

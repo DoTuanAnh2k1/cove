@@ -328,14 +328,14 @@ fn search_names(
     // Score only the name columns, then load complete rows for the best candidates.
     let mut stmt = conn.prepare(
         "SELECT c.id, c.title, COALESCE(linked.display_name, k.display_name), 0,
-                c.last_message_at
+                c.last_message_at, c.nickname
          FROM conversations c
          LEFT JOIN contacts linked ON linked.id = c.contact_id
          LEFT JOIN contacts k ON k.account_id = c.account_id AND k.remote_id = c.remote_id
                                AND c.conversation_type = 'direct'
          WHERE c.remote_id NOT LIKE 'status@%'
          UNION ALL
-         SELECT k.id, k.display_name, NULL, 1, NULL FROM contacts k
+         SELECT k.id, k.display_name, NULL, 1, NULL, NULL FROM contacts k
          WHERE k.remote_id NOT LIKE 'status@%' AND json_extract(k.metadata, '$.saved') IS NOT 0
            AND NOT EXISTS (
              SELECT 1 FROM conversations c WHERE c.account_id = k.account_id
@@ -348,10 +348,12 @@ fn search_names(
     while let Some(row) = rows.next()? {
         let title: String = row.get(1)?;
         let linked: Option<String> = row.get(2)?;
+        let nickname: Option<String> = row.get(5)?;
         let rank = query
             .rank(&title)
             .into_iter()
             .chain(linked.as_deref().and_then(|name| query.rank(name)))
+            .chain(nickname.as_deref().and_then(|name| query.rank(name)))
             .min();
         if let Some(rank) = rank {
             ranked.push((

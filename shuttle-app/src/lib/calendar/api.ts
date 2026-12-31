@@ -97,7 +97,7 @@ export async function saveCalendarEntry(
     draft,
     entryId: target.entryId,
     calendarId: target.calendarId,
-    timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    timeZone: Intl.DateTimeFormat('en-GB').resolvedOptions().timeZone,
   });
 }
 

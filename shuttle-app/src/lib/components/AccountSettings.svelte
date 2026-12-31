@@ -75,7 +75,7 @@
 {#if !account}
   <div class="empty">
     <p class="empty-title">No accounts yet</p>
-    <p class="hint">Connect WhatsApp, Telegram, Signal, Messenger, Instagram or email to see your chats here.</p>
+    <p class="hint">Connect WhatsApp, Telegram, Signal, Messenger, WorkAI, Instagram or email to see your chats here.</p>
     <button type="button" class="add primary" onclick={onadd}><UiIcon name="plus" /> Add account</button>
   </div>
 {:else}
@@ -454,4 +454,9 @@
       grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
     }
   }
+  .group { border: 0; background: #ffffff0a; box-shadow: inset 0 0 0 1px #ffffff0f; border-radius: 18px; }
+  .item { border-radius: 16px; background: #ffffff0a; box-shadow: inset 0 0 0 1px #ffffff0f; }
+  .item:hover { background: #ffffff14; }
+  .item.active { background: #ffffff1a; box-shadow: inset 0 0 0 1.5px var(--accent); }
+  @media (max-width: 639px) { ul { gap: 8px; } }
 </style>

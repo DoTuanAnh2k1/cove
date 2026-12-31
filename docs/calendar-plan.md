@@ -125,7 +125,7 @@ Deleting a calendar account removes its rows, outbox entries and keyring item. D
 - **Views:** Agenda (default), Day, Week (with work week), Month. A small "Today" strip in the chat side panel.
 - **Sources pane:** accounts grouped Personal / Work / Ungrouped, a checkbox and colour per calendar, and local layers for chat reminders, scheduled messages and todos.
 - **Event detail:** time and zone, repeat rule, location, Join button, organiser and attendees with RSVP, description (sanitised), "Open in Google/Outlook", "Share to chat", "Open chat", edit and delete when writable.
-- **Popovers** open next to the clicked chip, button or message, as `AGENTS.md` requires. `RemindModal.svelte` is centred today; move it to its trigger when it gains the calendar picker.
+- **Popovers** open next to the clicked chip, button or message. `RemindModal.svelte` is centred today; move it to its trigger when it gains the calendar picker.
 - **Same meeting in several accounts:** show one chip striped in each calendar's colour, listing each copy and RSVP. Match on iCal UID plus occurrence time. Graph's `iCalUId` differs for every occurrence of a series, so also match on normalised title, start, end and organiser or own address.
 - **Conflicts:** computed locally over busy, not declined, timed events after merging.
 - **Join links:** provider fields first, then Meet, Teams, Zoom and Webex links found in location or description.

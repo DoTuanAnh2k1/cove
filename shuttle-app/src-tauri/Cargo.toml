@@ -79,10 +79,10 @@ windows-core = "0.61"
 [target.'cfg(target_os = "linux")'.dependencies]
 # Same crate and version wry links. `v2_8` carries the audio/video flags on the media request.
 webkit2gtk = { version = "=2.0.2", features = ["v2_8"] }
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-# The live WebKitGTK check in permissions.rs needs a GtkWindow; wry already builds this crate.
+# Asking for the keyboard with the right timestamp (main_window.rs). wry already builds both.
 gtk = "0.18"
+gdkx11 = "0.18"
+
 
 [dev-dependencies]
 tempfile = "3.27.0"

@@ -504,8 +504,9 @@ Built with `./connectors/build.sh` for local dev launchers, or run directly — 
 | `whatsapp-connector` | `connectors/whatsapp-connector.py` | Live QR via GOWA | [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice) REST, loopback webhook, and WebSocket on `127.0.0.1` |
 | `telegram-connector` | `connectors/telegram-connector.py` | QR code (scan under Settings → Devices) or phone + code, optional 2FA | TDLib `tdjson` (Shuttle's `api_id` / `api_hash`) |
 | `signal-connector` | `connectors/signal-connector.py` | Phone registration | signal-cli JSON-RPC |
-| `messenger-connector` | `connectors/messenger-connector.py` | Email + password | `fbchat` (unofficial) |
-| `instagram-connector` | `connectors/instagram-connector.py` | Username + password, 2FA | `instagrapi` (unofficial) |
+| `hop-thu-messenger` | `connectors/messenger` (Go) | Facebook's own page | mautrix-meta (unofficial) |
+| `hop-thu-instagram` | `connectors/instagram` (Go) | Instagram's own page | mautrix-meta (unofficial) |
+| `hop-thu-zalo` | `connectors/zalo` (Go) | QR code | zca-go (unofficial) |
 | `shuttle-email-connector` | [connectors/email-native](email.md) | OAuth or password | Pimalaya Gmail, Microsoft Graph, IMAP and SMTP |
 
 ### WhatsApp / GOWA

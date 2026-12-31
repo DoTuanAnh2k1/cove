@@ -123,7 +123,14 @@ pub struct Conversation {
     pub account_id: String,
     pub remote_id: String,
     pub contact_id: Option<String>,
+    /// The name to show: the nickname when there is one, else the network's.
     pub title: String,
+    /// The user's own name for this chat, kept on this device.
+    #[serde(default)]
+    pub nickname: Option<String>,
+    /// The network's name, only when a nickname replaces it in `title`.
+    #[serde(default)]
+    pub network_title: Option<String>,
     pub conversation_type: ConversationType,
     pub unread_count: i64,
     pub last_message_at: Option<DateTime<Utc>>,
@@ -650,6 +657,8 @@ pub struct ConversationPatch {
     pub clear_notify: Option<bool>,
     pub send_receipts: Option<bool>,
     pub clear_receipts: Option<bool>,
+    /// Empty removes the nickname.
+    pub nickname: Option<String>,
     /// Replaces the chat's overrides (unset groups inherit the account's choice).
     pub auto_download: Option<AutoDownloadPrefs>,
 }

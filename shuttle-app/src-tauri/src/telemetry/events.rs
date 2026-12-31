@@ -69,8 +69,10 @@ const CONNECTOR_TYPES: &[&str] = &[
     "telegram",
     "signal",
     "messenger",
+    "zalo",
     "instagram",
     "email",
+    "workai",
 ];
 
 pub fn validate_app_event(name: &str, props: &Map<String, Value>) -> Option<Map<String, Value>> {

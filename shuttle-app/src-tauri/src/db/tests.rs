@@ -651,6 +651,7 @@ fn empty_patch() -> ConversationPatch {
         clear_notify: None,
         send_receipts: None,
         clear_receipts: None,
+        nickname: None,
         auto_download: None,
     }
 }
@@ -4433,4 +4434,64 @@ fn mail_stored_before_the_recipient_index_is_indexed_once() {
         .query_row("SELECT uses FROM email_contacts WHERE address = 'old@x.org'", [], |r| r.get(0))
         .unwrap();
     assert_eq!(uses, 451);
+}
+
+#[test]
+fn a_nickname_names_the_chat_here_and_survives_new_names_from_the_network() {
+    let f = fx();
+    let event = |name: &str| conv_ev(WA_PHONE, Some(json!({ "push": name })));
+    f.db.apply_conversation_event(&f.account, &event("Lan Anh")).unwrap();
+    let id = conv(&f, WA_PHONE).id;
+    let name = |n: &str| ConversationPatch { nickname: Some(n.into()), ..empty_patch() };
+
+    let named = f.db.patch_conversation(&id, &name("  Boss ")).unwrap();
+    assert_eq!((named.title.as_str(), named.nickname.as_deref()), ("Boss", Some("Boss")));
+    assert_eq!(named.network_title.as_deref(), Some("Lan Anh"));
+
+    f.db.apply_conversation_event(&f.account, &event("Lan Anh Tran")).unwrap();
+    f.db.refresh_titles(&f.account).unwrap();
+    let renamed = conv(&f, WA_PHONE);
+    assert_eq!((renamed.title.as_str(), renamed.network_title.as_deref()), ("Boss", Some("Lan Anh Tran")));
+    for query in ["Boss", "Lan Anh"] {
+        assert_eq!(f.db.search(query).unwrap().len(), 1, "{query}");
+    }
+    // An unrelated change keeps it; an empty nickname brings the network's name back.
+    let pinned = ConversationPatch { pinned: Some(true), ..empty_patch() };
+    assert_eq!(f.db.patch_conversation(&id, &pinned).unwrap().title, "Boss");
+    let plain = f.db.patch_conversation(&id, &name(" ")).unwrap();
+    assert_eq!((plain.title.as_str(), plain.nickname, plain.network_title), ("Lan Anh Tran", None, None));
+}
+
+#[test]
+fn a_theme_and_a_new_sender_name_reach_the_stored_chat() {
+    let f = fx();
+    f.db.apply_conversation_event(&f.account, &conv_ev(WA_PHONE, None)).unwrap();
+    let theme = |t: serde_json::Value| {
+        let patch = json!({ "theme": t });
+        f.db.merge_conversation_metadata(&f.account, WA_PHONE, &patch).unwrap().unwrap().metadata
+    };
+    assert_eq!(theme(json!({ "color": "#ff0000", "picture": "/a.jpg" }))["theme"]["color"], "#ff0000");
+    let next = theme(json!({ "color": "#00ff00", "picture": "" }));
+    assert_eq!((next["theme"]["color"].as_str(), next["theme"]["picture"].as_str()), (Some("#00ff00"), Some("")));
+    assert_eq!(theme(json!(false))["theme"], json!(false));
+
+    let id = conv(&f, WA_PHONE).id;
+    {
+        let inbox = f.db.inbox(&f.account).unwrap();
+        let conn = inbox.conn.lock();
+        for (row, sender, direction) in [("a", "8", "inbound"), ("b", "7", "inbound"), ("c", "8", "outbound")] {
+            conn.execute(
+                "INSERT INTO messages (id, conversation_id, remote_id, sender_id, sender_name, direction, body, timestamp, status, metadata)
+                 VALUES (?1, ?2, ?1, ?3, 'Minh', ?4, 'x', '2026-01-01T00:00:00Z', 'delivered', '{}')",
+                rusqlite::params![row, id, sender, direction],
+            )
+            .unwrap();
+        }
+    }
+    f.db.rename_sender(&f.account, WA_PHONE, "8", "Minh lead").unwrap();
+    let inbox = f.db.inbox(&f.account).unwrap();
+    let conn = inbox.conn.lock();
+    let mut rows = conn.prepare("SELECT sender_name FROM messages ORDER BY id").unwrap();
+    let names: Vec<String> = rows.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(names, ["Minh lead", "Minh", "Minh"]);
 }

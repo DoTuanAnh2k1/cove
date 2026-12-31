@@ -4,7 +4,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/connectors/bin"
 mkdir -p "$BIN"
 
-for name in whatsapp telegram signal messenger instagram email; do
+for name in whatsapp telegram signal email; do
   cat > "$BIN/${name}-connector" <<EOF
 #!/usr/bin/env bash
 export PYTHONPATH="$ROOT/connectors\${PYTHONPATH:+:\$PYTHONPATH}"
@@ -18,4 +18,4 @@ echo "Optional native deps:"
 echo "  ./connectors/gowa/fetch.sh"
 echo "  ./connectors/tdlib/fetch.sh"
 echo "  ./connectors/signal/fetch.sh"
-echo "Python extras (Messenger / Instagram): pip install -r connectors/requirements.txt"
+echo "Messenger, Instagram and Zalo are Go programs: go build in connectors/<name>"

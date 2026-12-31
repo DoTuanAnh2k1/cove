@@ -154,7 +154,7 @@ function revive(draft: ComposeDraft): ComposeDraft {
   if (next.held) {
     next.held = false;
     next.notSent = true;
-    next.error = 'Shuttle was closed before this mail was sent.';
+    next.error = 'Cove was closed before this mail was sent.';
   }
   if (next.sending) {
     next.sending = false;
@@ -279,12 +279,12 @@ export function createDraftStore(storage: DraftStorage) {
       const { json, skipped } = serialize();
       try {
         await storage.save(json);
-        storage.onNotice?.(skipped ? 'This draft is too large to save. Remove large images, or send it before closing Shuttle.' : null);
+        storage.onNotice?.(skipped ? 'This draft is too large to save. Remove large images, or send it before closing Cove.' : null);
         if (!skipped) storage.clearLegacy?.();
       } catch (e) {
         dirty = true;
         console.warn('Could not save drafts', e);
-        storage.onNotice?.('Your draft could not be saved. Keep Shuttle open until it is sent.');
+        storage.onNotice?.('Your draft could not be saved. Keep Cove open until it is sent.');
       }
     })();
     try {

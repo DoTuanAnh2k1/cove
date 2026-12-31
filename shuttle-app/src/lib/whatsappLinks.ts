@@ -45,7 +45,7 @@ export function whatsappCallFallback(
   return {
     url,
     message: url
-      ? `${kind} calls run in WhatsApp Web, inside Shuttle. The first call links this account once.`
-      : `${kind} calls run in WhatsApp Web inside Shuttle. Shuttle has no number for this contact.`,
+      ? `${kind} calls run in WhatsApp Web, inside Cove. The first call links this account once.`
+      : `${kind} calls run in WhatsApp Web inside Cove. Cove has no number for this contact.`,
   };
 }

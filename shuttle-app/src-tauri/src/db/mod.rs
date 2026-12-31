@@ -1,7 +1,7 @@
 const CONV_SELECT: &str = "SELECT c.id, c.account_id, c.remote_id, c.contact_id, c.title, c.conversation_type,
         c.unread_count, c.last_message_at, c.last_message_preview, c.pinned, c.archived, c.muted, c.metadata,
         c.workspace_id, c.priority_group, c.notes, c.notify_enabled, c.send_receipts,
-        c.auto_download, c.last_message_from_me, c.last_message_sender_id, c.last_message_sender_name
+        c.auto_download, c.last_message_from_me, c.last_message_sender_id, c.last_message_sender_name, c.nickname
  FROM conversations c";
 
 /// Months of mail a new email account syncs; 0 means all of it.
@@ -1343,10 +1343,10 @@ impl Database {
                 "SELECT DISTINCT c.id, c.account_id, c.remote_id, c.contact_id, c.title, c.conversation_type,
                         c.unread_count, c.last_message_at, c.last_message_preview, c.pinned, c.archived, c.muted, c.metadata,
                         c.workspace_id, c.priority_group, c.notes, c.notify_enabled, c.send_receipts,
-                        c.auto_download, c.last_message_from_me, c.last_message_sender_id, c.last_message_sender_name
+                        c.auto_download, c.last_message_from_me, c.last_message_sender_id, c.last_message_sender_name, c.nickname
                  FROM conversations c
                  LEFT JOIN messages m ON m.conversation_id = c.id
-                 WHERE c.title LIKE ?1 OR m.body LIKE ?1
+                 WHERE c.title LIKE ?1 OR c.nickname LIKE ?1 OR m.body LIKE ?1
                  ORDER BY c.last_message_at DESC LIMIT 50",
             )?;
             let rows = stmt.query_map(params![&pattern], map_conversation_row)?;
@@ -1598,6 +1598,13 @@ impl Database {
             conn.execute(
                 "UPDATE conversations SET send_receipts = ?1 WHERE id = ?2",
                 params![if r { 1 } else { 0 }, id],
+            )?;
+        }
+        if let Some(nickname) = &patch.nickname {
+            let nickname = Some(nickname.trim()).filter(|n| !n.is_empty());
+            conn.execute(
+                "UPDATE conversations SET nickname = ?1 WHERE id = ?2",
+                params![nickname, id],
             )?;
         }
         if let Some(prefs) = &patch.auto_download {
@@ -2654,12 +2661,16 @@ fn map_account_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
 }
 
 fn map_conversation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
+    let network_title: String = row.get(4)?;
+    let nickname: Option<String> = row.get(22)?;
     Ok(Conversation {
         id: row.get(0)?,
         account_id: row.get(1)?,
         remote_id: row.get(2)?,
         contact_id: row.get(3)?,
-        title: row.get(4)?,
+        title: nickname.clone().unwrap_or_else(|| network_title.clone()),
+        network_title: nickname.is_some().then_some(network_title),
+        nickname,
         conversation_type: parse_conversation_type(&row.get::<_, String>(5)?),
         unread_count: row.get(6)?,
         last_message_at: row

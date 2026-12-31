@@ -90,6 +90,16 @@ pub(crate) fn store_purposes(root: &Path) -> BTreeSet<String> {
             }
         }
     }
+    for connector in ["messenger", "zalo", "instagram"] {
+        if let Ok(entries) = fs::read_dir(root.join("connectors").join(connector)) {
+            for entry in entries.flatten() {
+                if entry.path().join("db-encrypted").exists() {
+                    let account_id = entry.file_name().to_string_lossy().into_owned();
+                    out.insert(format!("{connector}-db:{account_id}"));
+                }
+            }
+        }
+    }
     out
 }
 

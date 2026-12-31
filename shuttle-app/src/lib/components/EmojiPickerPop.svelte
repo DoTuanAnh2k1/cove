@@ -21,7 +21,7 @@
 </script>
 
 <div class="emoji-host" bind:this={host}>
-  <emoji-picker class="light"></emoji-picker>
+  <emoji-picker class="dark" data-source="/emoji/data.json"></emoji-picker>
 </div>
 
 <style>

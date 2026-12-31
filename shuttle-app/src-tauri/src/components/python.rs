@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use crate::connectors::process_tree::hide_console;
@@ -119,8 +119,6 @@ pub fn find_managed_python(root: &PathBuf) -> Option<PathBuf> {
 
 pub fn python_deps_dir(components_root: &PathBuf, connector_id: &str) -> Option<PathBuf> {
     let dep = match connector_id {
-        "messenger" => Some("messenger"),
-        "instagram" => Some("instagram"),
         // Telegram's own imports are stdlib and tdjson; this pack is only the call library.
         "telegram" => Some("telegram-calls"),
         _ => None,
@@ -135,72 +133,5 @@ pub fn python_deps_dir(components_root: &PathBuf, connector_id: &str) -> Option<
         Some(path)
     } else {
         None
-    }
-}
-
-/// The fbchat range the Messenger connector's API is written against; keep it in step with
-/// `connectors/requirements.txt` and `scripts/publish-components.sh`.
-const FBCHAT_MIN: (u32, u32, u32) = (1, 9, 7);
-const FBCHAT_BELOW_MAJOR: u32 = 2;
-
-fn parse_triplet(raw: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = raw.split('.').map(|part| {
-        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
-        digits.parse::<u32>().ok()
-    });
-    Some((parts.next()??, parts.next().flatten().unwrap_or(0), parts.next().flatten().unwrap_or(0)))
-}
-
-/// Version of the fbchat a deps pack carries, read from its `fbchat-<version>.dist-info`.
-pub fn fbchat_version_in(deps: &Path) -> Option<String> {
-    for entry in std::fs::read_dir(deps).ok()?.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(rest) = name.strip_prefix("fbchat-") else {
-            continue;
-        };
-        if let Some(version) = rest
-            .strip_suffix(".dist-info")
-            .or_else(|| rest.strip_suffix(".egg-info"))
-        {
-            return Some(version.to_string());
-        }
-    }
-    None
-}
-
-/// True when the pack holds fbchat `>=1.9.7,<2`. A 2.x pack satisfied the old presence check but
-/// has none of the 1.x API, so the Messenger connector rejected it after every start.
-pub fn fbchat_pin_satisfied(deps: &Path) -> bool {
-    fbchat_version_in(deps)
-        .and_then(|v| parse_triplet(&v))
-        .is_some_and(|v| v >= FBCHAT_MIN && v.0 < FBCHAT_BELOW_MAJOR)
-}
-
-#[cfg(test)]
-mod pin_tests {
-    use super::*;
-
-    fn pack(version: Option<&str>) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("fbchat")).unwrap();
-        if let Some(v) = version {
-            std::fs::create_dir_all(dir.path().join(format!("fbchat-{v}.dist-info"))).unwrap();
-        }
-        dir
-    }
-
-    #[test]
-    fn only_fbchat_1_9_7_up_to_2_satisfies_the_pin() {
-        for (version, ok) in [
-            (Some("1.9.7"), true),
-            (Some("1.9.9"), true),
-            (Some("1.10.0"), true),
-            (Some("1.9.6"), false),
-            (Some("2.0.0a1"), false),
-            (Some("2.0.0"), false),
-            (None, false),
-        ] {
-            assert_eq!(fbchat_pin_satisfied(pack(version).path()), ok, "{version:?}");
-        }
     }
 }

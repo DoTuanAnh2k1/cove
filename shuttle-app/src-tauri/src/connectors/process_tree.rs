@@ -71,7 +71,7 @@ mod windows_job {
             let job = CreateJobObjectW(null_mut(), null_mut());
             if job.is_null() {
                 tracing::warn!(
-                    "CreateJobObjectW failed; connector orphans may survive Shuttle exit"
+                    "CreateJobObjectW failed; connector orphans may survive Cove exit"
                 );
                 return 0;
             }
@@ -85,7 +85,7 @@ mod windows_job {
             );
             if ok == 0 {
                 tracing::warn!(
-                    "SetInformationJobObject failed; connector orphans may survive Shuttle exit"
+                    "SetInformationJobObject failed; connector orphans may survive Cove exit"
                 );
             }
             job as usize

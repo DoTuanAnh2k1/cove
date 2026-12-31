@@ -84,6 +84,24 @@ export function getCallAudioContext(): AudioContext {
   return sharedAudioContext;
 }
 
+/** Who needs the call audio right now. A running context costs CPU even while it is silent. */
+const audioUsers = new Set<string>();
+
+export function holdCallAudio(user: string, on: boolean): void {
+  if (on) {
+    audioUsers.add(user);
+    if (sharedAudioContext?.state === 'suspended') void sharedAudioContext.resume().catch(() => undefined);
+  } else if (audioUsers.delete(user)) {
+    restCallAudio();
+  }
+}
+
+function restCallAudio(): void {
+  if (!audioUsers.size && sharedAudioContext?.state === 'running') {
+    void sharedAudioContext.suspend().catch(() => undefined);
+  }
+}
+
 /**
  * Create or resume the shared call AudioContext synchronously inside a click
  * handler (calling a call button, answering a ring). Webviews keep an
@@ -93,13 +111,16 @@ export function getCallAudioContext(): AudioContext {
 export function primeCallAudio(): void {
   try {
     const ctx = getCallAudioContext();
-    if (ctx.state === 'suspended') void ctx.resume().catch(() => undefined);
+    // Once a gesture let it run, it may run again later without one.
+    if (ctx.state === 'suspended') void ctx.resume().then(restCallAudio, () => undefined);
     if (!audioGestureInstalled && typeof window !== 'undefined') {
       audioGestureInstalled = true;
       const resume = () => {
         if (sharedAudioContext?.state === 'suspended') {
-          void sharedAudioContext.resume().catch(() => undefined);
+          void sharedAudioContext.resume().then(restCallAudio, () => undefined);
         }
+        window.removeEventListener('pointerdown', resume, true);
+        window.removeEventListener('keydown', resume, true);
       };
       window.addEventListener('pointerdown', resume, true);
       window.addEventListener('keydown', resume, true);
@@ -308,6 +329,7 @@ export class CallMediaSession {
 
   async start(): Promise<void> {
     primeCallAudio();
+    holdCallAudio(this.url, true);
     this.audioContext = getCallAudioContext();
     this.withVideo = this.options.withVideo && hasWebCodecs();
     if (this.options.withVideo && !this.withVideo) {
@@ -347,6 +369,7 @@ export class CallMediaSession {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    holdCallAudio(this.url, false);
     this.screenSharing = false;
     this.captureMode = null;
     this.cameraSuspendedForShare = false;

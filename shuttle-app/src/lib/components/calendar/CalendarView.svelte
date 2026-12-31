@@ -44,10 +44,10 @@
 
   const days = $derived(viewDays(mode, anchorDay));
   const title = $derived.by(() => {
-    if (mode === 'month') return anchorDay.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+    if (mode === 'month') return anchorDay.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
     const first = days[0];
     const last = days[days.length - 1];
-    const short = (d: Date) => d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+    const short = (d: Date) => d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
     return `${short(first)} – ${short(last)} ${last.getFullYear()}`;
   });
 

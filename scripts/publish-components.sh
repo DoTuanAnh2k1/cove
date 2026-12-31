@@ -165,29 +165,6 @@ if [[ -d "$ROOT/connectors/signal" ]]; then
   add_entry "native:signal-cli" "$OUT_FILE" "$PLATFORM_KEY-native-signal-cli.tar.gz" "" "$(primary_payload "$TMP/signal" signal-cli signal-cli.exe runtime/bin/signal-cli)"
 fi
 
-pack_python_deps() {
-  local name="$1"
-  local requirement="$2"
-  local dest="$TMP/$name"
-  rm -rf "$dest"
-  mkdir -p "$dest"
-  # A venv, because Homebrew and Debian Pythons refuse system-wide pip installs (PEP 668).
-  local venv="$TMP/pip-venv"
-  if [[ ! -d "$venv" ]]; then
-    python3 -m venv "$venv"
-  fi
-  local vpy="$venv/bin/python"
-  [[ -x "$vpy" ]] || vpy="$venv/Scripts/python.exe"
-  "$vpy" -m pip install --disable-pip-version-check --upgrade pip wheel >/dev/null
-  "$vpy" -m pip install --disable-pip-version-check "$requirement" -t "$dest" >/dev/null
-  local out="$PLATFORM_DIR/python-deps-$name.tar.gz"
-  # Pack the contents, not the folder: the app extracts straight into python-deps/<name>.
-  # NOTE: build this with the same Python minor version as the shipped python-runtime, or compiled
-  # wheels (pydantic_core, curl_cffi) fail to import with the bundled interpreter.
-  tar -czf "$out" -C "$dest" .
-  add_entry "python:deps:$name" "$out" "$PLATFORM_KEY-python-deps-$name.tar.gz"
-}
-
 # The bundled interpreter a compiled wheel must match, read from the runtime that ships with
 # this build rather than from the host's python3.
 runtime_python_minor() {
@@ -253,13 +230,11 @@ pack_telegram_calls() {
 
 if command -v python3 >/dev/null 2>&1; then
   echo "==> Python dependency packs"
-  pack_python_deps messenger "fbchat>=1.9.7,<2"
-  pack_python_deps instagram "instagrapi>=3.2.25"
   pack_telegram_calls
 fi
 
 echo "==> Connector scripts"
-for script in shuttle_ipc.py whatsapp-connector.py telegram-connector.py signal-connector.py messenger-connector.py instagram-connector.py; do
+for script in shuttle_ipc.py whatsapp-connector.py telegram-connector.py signal-connector.py; do
   src="$ROOT/connectors/$script"
   [[ -f "$src" ]] || continue
   cp -f "$src" "$SCRIPTS_DIR/$script"

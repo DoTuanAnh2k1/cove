@@ -1,179 +1,143 @@
-# Shuttle
+<div align="center">
 
-**Lightweight, local-first unified messaging for the desktop.** One inbox for WhatsApp, Telegram, Signal, Messenger, Instagram DMs, and email — on your machine, not in a Shuttle cloud.
+<img src="shuttle-app/static/cove-logo.svg" width="96" alt="Cove logo">
 
-Shuttle aims to be the **no-thought answer** for low resource use: fast and responsive on Windows, Linux, and macOS (amd64 and arm64), with quality-of-life features that make multi-account messaging feel native — without the Chromium-per-service tax. The shell is [Tauri 2](https://tauri.app/) + [Svelte 5](https://svelte.dev/); the core is Rust and SQLite. Each network runs as an isolated sidecar so the UI never talks to providers directly. New connectors stay easy: one protocol, one process, no UI fork.
+# Cove
 
-## Features
+**Every chat app you use, in one small panel. Press Ctrl+Space, answer, press it again.**
 
-- **Unified inbox** across networks and accounts, with search, unread badges, pin / mute / archive
-- **Sign-in that matches the network** — QR, phone + code, browser sign-in, password, or IMAP/SMTP
-- **Data stays local** — per-account SQLite inboxes, appearance in `config.json`, credentials in the OS keyring
-- **Native notifications** with quiet hours and per-account / per-chat mute; read receipts off until you opt in
-- **Organization** — workspaces, priority groups, per-chat notes (optionally with a timer or alarm), and todos that can quote a message
-- **Routing** — forward between chats or accounts, delayed send, scheduled messages
-- **Calendar** — Week, Month and Agenda views; add events, tasks and repeating reminders locally or into Google calendars from several accounts, next to your chat reminders, scheduled messages and todos ([details](docs/calendar.md))
-- **Themes** — system light/dark, bundled presets, or pasted CSS
-- **Daily-driver chrome** — system tray (close-to-tray), Ctrl/Cmd+K quick switch, keyboard shortcuts
-- **Account sleep** — idle connectors hibernate after a few minutes; wake when you open that account (distinct from disable)
-- **Shared sidecars** — one Python process per network, not per account
-- **Media** — in-thread players, lightbox, canvas image editor on attach; downloads go to a private cache with per-account/per-chat auto-download rules and timed cleanup, and only files you save land in your save folder (never overwritten)
-- **Calls** — Telegram direct chats have audio calls that run in Shuttle itself: the connector carries the call and a floating call panel offers mute and hang up, with incoming rings answering through Reject and Answer. Video is not carried yet. WhatsApp direct chats place audio and video calls natively through the patched GOWA sidecar (`meowcaller` on the account's existing linked device, so there is no separate WhatsApp Web sign-in): the same floating panel offers mute, hang up, camera video, audio→video switching, screen sharing and a live call duration that stays for 10 seconds after hang-up, and incoming calls ring in Shuttle with Reject and Answer. Group calls are not carried yet for either network
-- **Backup / restore** — password-protected export/import with optional media; restart after restore
-- **Optional telemetry** (PostHog) — off by default, with Settings → Privacy toggles
+English | [Tiếng Việt](README.vi.md)
 
-**Website:** <https://smsheese.github.io/shuttle/> (static landing page, source in [`site/`](site/)).
+</div>
 
-Product north star (lightweight · responsive · cross-platform · QoL · contributor-friendly) and remaining work: [docs/roadmap.md](docs/roadmap.md). Architecture: [docs/](docs/README.md).
+> Do you ever have the problem of switching between every single chat app while you are "working"?
+> Here is the solution.
 
-## Connectors
+![Cove: one chat list for six apps, a group chat, and one search across all of them](docs/images/cove.png)
 
-Sidecars are Python processes over a newline-delimited JSON protocol — **one process per network**, shared across accounts of that type. **Release installers ship the core app only.** When you add an account, Shuttle downloads the connector scripts, native helpers, slim Python runtime, and any pip deps from a versioned S3 manifest (`SHUTTLE_COMPONENTS_BASE_URL`, baked at build time). System Python 3.12+ is used when compatible.
+Messenger, WhatsApp, Telegram, Zalo, Instagram and WorkAI share one chat list. The panel slides in on the left of the screen, stays above your other windows, and gets out of the way when you are done. The people and messages in the pictures are made up.
 
-| Network | Integrator | Auth | Notes |
-| --- | --- | --- | --- |
-| WhatsApp | [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice) (local, `127.0.0.1`) | QR | MIT; uses [whatsmeow](https://github.com/tulir/whatsmeow) (MPL-2.0) |
-| Telegram | [TDLib](https://github.com/tdlib/td) `tdjson` | QR code, or phone + code | Official client library (BSL-1.0). Uses Shuttle's own `api_id` / `api_hash`, set in `.env` or by CI |
-| Signal | [signal-cli](https://github.com/AsamK/signal-cli) JSON-RPC | Phone | Unofficial. **GPL-3.0**; downloaded on demand (~350 MB) |
-| Messenger | [fbchat](https://github.com/fbchat-dev/fbchat) | Email + password | Unofficial private API (BSD-3-Clause) |
-| Instagram | [instagrapi](https://github.com/subzeroid/instagrapi) | Username + password | Unofficial private API (MIT) |
-| [Email](docs/email.md) | Pimalaya native sidecar | Google or Microsoft OAuth, or IMAP/SMTP over TLS | Downloads on selection |
+## What it does
 
-### Third-party connectors and your accounts
+- **One inbox.** Chats from all six apps in one list. Filter by app, pin the chats that matter, and search every app at once.
+- **Made for the keyboard.** Open, reply and hide without touching the mouse.
+- **Real messaging.** Text, several pictures at once, videos, files, voice messages, replies, reactions, and forwarding between apps. What works differs a little from app to app.
+- **End-to-end encrypted Messenger chats**, including older messages once you enter your Messenger PIN.
+- **Looks like your chats.** Themes from Messenger, Instagram and Telegram come along, and any chat can have its own background and nickname.
+- **Quiet.** Mute one chat, one app or everything. Nothing pops up while the panel is already open. Read receipts stay off until you turn them on.
 
-Shuttle is only the desktop app. It reaches each network through the third-party connectors and libraries listed above, and most of them are unofficial. The WhatsApp, Signal, Messenger and Instagram connectors are not made or approved by those networks, and using them may conflict with the networks' terms of service.
+![Cove: a chat with its own colours, the chat menu, and the settings](docs/images/cove-more.png)
 
-- A network can limit, suspend or permanently ban an account that uses a third-party client. It can also change its service so that a connector stops working.
-- You choose which accounts to connect, and you do so at your own risk. Check each network's terms first, and don't connect an account you can't afford to lose.
-- To the extent the law allows, Shuttle's maintainers and contributors are not responsible for blocked, suspended or banned accounts, or for lost messages, contacts or business that result. We cannot restore an account. Only the network can.
+## Shortcuts
 
-Shuttle is an independent project. It is not affiliated with, endorsed by or sponsored by Meta, WhatsApp, Telegram, Signal, Google, Microsoft or any other network or provider. The software comes without warranty, as set out in sections 15 and 16 of the [license](LICENSE). See also the [terms of service](https://smsheese.github.io/shuttle/terms.html).
-
-Full credits and redistribution notes: [ATTRIBUTION.md](ATTRIBUTION.md). Protocol and data model: [docs/core.md](docs/core.md).
-
-## License
-
-Shuttle (the desktop app, Rust core, and connector wrappers) is free and open source under the **[GNU AGPL-3.0-or-later](LICENSE)**. Anyone may use, modify and build on it; if you distribute it or run a modified version as a service, you must share your source under the same license. Products that cannot do that can buy a [commercial license](COMMERCIAL-LICENSE.md). Contributing: [CONTRIBUTING.md](CONTRIBUTING.md).
-
-Third-party integrators keep **their own licenses**. Shuttle does not relicense them. In particular:
-
-- **signal-cli** is GPL-3.0 and is downloaded when you add Signal (license text ships with the app)
-- Embedded CPython is MPL-2.0 / PSF
-- GOWA, TDLib, fbchat, and instagrapi keep MIT / BSL / BSD as listed above
-
-See [docs/licensing.md](docs/licensing.md) for intent and obligations, and **Settings → Attributions** in the app.
-
-## Architecture
-
-```
-Svelte UI  ←→  Tauri IPC  ←→  Rust Core (SQLite, events, keyring)
-                                    ↕ JSON-lines on stdin/stdout
-         WhatsApp · Telegram · Signal · Messenger · Instagram · Email
-```
-
-Messages and sessions live under the OS application data directory (on Linux, `~/.local/share/shuttle`). The message database is not encrypted at rest — use full-disk encryption. Details: [docs/storage.md](docs/storage.md).
-
-## Platforms
-
-| OS | amd64 | arm64 | Installers |
-| --- | --- | --- | --- |
-| Linux | yes | yes | `.deb`, AppImage |
-| macOS | yes | yes | `.dmg` / universal `.app` |
-| Windows | yes | yes | `.msi`, NSIS `.exe` |
-
-Android is a possible future target and is not in the current build. See [docs/platforms.md](docs/platforms.md).
+| Keys | What happens |
+| --- | --- |
+| `Ctrl+Space` | Show or hide the panel, from anywhere |
+| `1` to `9` | Open that chat in the list |
+| `Alt+1` to `Alt+9` | The same, while you are typing |
+| `Ctrl+1` | Show all apps |
+| `Ctrl+2` to `Ctrl+9` | Show one app |
+| `Ctrl+V` | Attach copied pictures or files |
+| `Esc` | Go back |
 
 ## Install
 
-Download the installer for your system from the [latest release](https://github.com/smsheese/shuttle/releases/latest): `.dmg` (macOS), `.msi` or `-setup.exe` (Windows), `.deb`, `.rpm` or `.AppImage` (Linux). Verify with `SHA256SUMS`; Linux packages carry detached `.asc` GPG signatures when the release was signed. Shuttle has no auto-updater yet, so install new releases by hand. Network components (WhatsApp, Telegram, Signal, ...) download from the same release when you add the first account of that network.
+Cove is built and used on **Ubuntu with GNOME** (Wayland). Other Linux desktops should run it, but there you have to bind a key to `hop-thu --toggle` yourself. The code it is based on also supports Windows and macOS; Cove has not been tested there. There is no ready-made download yet, so you build it once.
 
-**Unsigned test builds.** The 0.6.0 builds are not code-signed yet, so each OS warns on first launch.
-- **Windows.** SmartScreen shows "Windows protected your PC". Choose *More info*, then *Run anyway*.
-- **macOS.** Gatekeeper says the app is damaged or from an unidentified developer. Drag Shuttle to Applications, then run `xattr -dr com.apple.quarantine /Applications/Shuttle.app` once, or right-click the app and choose *Open*.
-- **Linux.** No warning. Check `SHA256SUMS` against the download.
-
-**Before you add WhatsApp.** Shuttle talks to WhatsApp through GOWA, an unofficial client. WhatsApp may restrict numbers that use unofficial clients, so use a spare number if the account matters to you. See [Third-party connectors and your accounts](#third-party-connectors-and-your-accounts). Calls run natively on the same linked device: the patched GOWA sidecar carries WhatsApp audio and video calls through meowcaller, with no second WhatsApp Web login. WhatsApp video calls use WebCodecs in Shuttle's webview (Linux WebKitGTK, Windows WebView2, macOS WKWebView); without WebCodecs or camera access, the call still runs with audio only.
-
-**Bring your own keys.** GIF and sticker search needs your own free Giphy key, and Translate needs your OpenRouter key and model id. Both go in Settings. Shuttle ships with none.
-
-**Telemetry.** Usage and crash diagnostics go to Shuttle's PostHog project only if you turn them on in Settings → Privacy. Usage diagnostics include a monthly active-installation count. Both switches are off by default. See the [privacy policy](PRIVACY.md), [event reference](docs/telemetry-events.md), and [security reporting instructions](SECURITY.md).
-
-## Quick start
+**1. Install the tools**
 
 ```bash
-# Frontend preview (works without Tauri system deps)
-cd shuttle-app && npm install && npm run dev
-
-# Full desktop app (requires Tauri prerequisites)
-cd shuttle-app && npm run tauri dev
-
-# Connector sidecars (local dev — production downloads on add-account)
-./connectors/build.sh
-./connectors/gowa/fetch.sh         # WhatsApp / GOWA
-./connectors/tdlib/fetch.sh        # Telegram / TDLib
-./connectors/signal/fetch.sh       # Signal / signal-cli
-./scripts/fetch-python-runtime.sh  # Embedded CPython + Messenger/Instagram deps
+sudo apt install git build-essential pkg-config perl python3 ffmpeg \
+  libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev \
+  librsvg2-dev libdbus-1-dev libssl-dev libayatana-appindicator3-dev libxdo-dev \
+  gnome-keyring libsecret-1-0
 ```
+
+You also need [Rust](https://rustup.rs), [Node.js](https://nodejs.org) 20 or newer and [Go](https://go.dev/dl/) 1.26 or newer.
+
+**2. Build**
 
 ```bash
-./scripts/build-release.sh
-# Builds a slim core-only installer for the host OS.
-# macOS Intel + Apple Silicon in one app:
-./scripts/build-release.sh -- --target universal-apple-darwin
-
-# Publish lazy-install component archives to S3 (maintainers):
-SHUTTLE_COMPONENTS_BASE_URL=https://your-cdn.example/components ./scripts/publish-components.sh
+git clone https://github.com/DoTuanAnh2k1/cove.git
+cd cove
+./scripts/build-linux.sh ~/.local/opt/cove
 ```
 
-Set `SHUTTLE_COMPONENTS_BASE_URL` when building release installers so the app knows where to fetch `v{version}/manifest.json`.
-
-Optional overrides: `SHUTTLE_DATA_DIR`, `SHUTTLE_PYTHON`, `SHUTTLE_GOWA_BIN`, `SHUTTLE_GOWA_VERSION`, `SHUTTLE_TDLIB`, `SHUTTLE_SIGNAL_CLI`. The GOWA release is pinned and checked against SHA-256; see [connectors/gowa/README.md](connectors/gowa/README.md).
-
-For local telemetry testing, copy [`.env.example`](.env.example) to `.env`. Production CI builds bake GitHub Environment secrets into the binary. See [docs/telemetry-events.md](docs/telemetry-events.md).
-
-### Linux prerequisites
-
-Tauri needs the WebKit **development** headers, not only the runtime libraries:
+**3. Start**
 
 ```bash
-sudo apt install \
-  build-essential \
-  pkg-config \
-  libglib2.0-dev \
-  libgtk-3-dev \
-  libwebkit2gtk-4.1-dev \
-  libjavascriptcoregtk-4.1-dev \
-  libsoup-3.0-dev \
-  librsvg2-dev \
-  libdbus-1-dev \
-  libssl-dev \
-  libayatana-appindicator3-dev \
-  libxdo-dev
+~/.local/opt/cove/hop-thu
 ```
 
-OS keyring (instead of `~/.local/share/shuttle/secrets/`):
+The first start adds Cove to the applications menu, sets `Ctrl+Space`, and makes Cove start hidden when you log in. You can change the last two in **Settings → Keyboard**. Keep the four programs in that folder together: each of the others runs one network.
 
-```bash
-sudo apt install gnome-keyring libsecret-1-0
-```
+**4. Add your accounts** in **Settings → Accounts → Add account**
 
-Desktop notifications use D-Bus (`notify-rust`). Cinnamon / GNOME / KDE already provide a daemon; a minimal session may need `dunst` or equivalent.
-
-## Documentation
-
-| Doc | Topic |
+| App | How you sign in |
 | --- | --- |
-| [docs/overview.md](docs/overview.md) | Architecture and principles |
-| [docs/core.md](docs/core.md) | Protocol, data model, Tauri commands |
-| [docs/storage.md](docs/storage.md) | Where files live and how they are protected |
-| [docs/calendar.md](docs/calendar.md) | Calendar setup, sign-in and sync |
-| [docs/platforms.md](docs/platforms.md) | OS / CPU matrix and packaging |
-| [docs/licensing.md](docs/licensing.md) | AGPL-3.0, commercial licensing and third-party licenses |
-| [docs/roadmap.md](docs/roadmap.md) | Remaining work |
-| [docs/telemetry-events.md](docs/telemetry-events.md) | Opt-in telemetry |
+| Messenger, Instagram, WorkAI | On the network's own page |
+| WhatsApp, Zalo | Scan a QR code with your phone |
+| Telegram | Scan a QR code, or phone number and code. Get your own free API id and hash at [my.telegram.org](https://my.telegram.org) first |
 
-Index: [docs/README.md](docs/README.md).
+WhatsApp and Telegram need a helper program. Cove downloads it when you add the account, from the server of the Shuttle project, and checks its SHA-256.
 
-## Changelog
+**Update:** run `git pull`, then step 2 again, then quit and start Cove. **Remove:** delete `~/.local/opt/cove` and `~/.local/share/shuttle`. The second folder holds your messages and logins.
 
-See [CHANGELOG.md](CHANGELOG.md).
+## What it uses
+
+Measured on one laptop with Ubuntu 25.10, all six accounts connected (memory as PSS, which counts shared memory once):
+
+| | Memory | CPU, share of one core |
+| --- | --- | --- |
+| Cove, panel hidden for a while | **about 360 MB** | not measured |
+| Cove, panel loaded | about 550 to 690 MB | 0.3 to 0.9 % |
+| Chrome, 15 processes, for scale | about 1150 MB | not measured |
+
+After ten minutes out of sight, the panel gives its share of the memory back. It returns in about a second, and messages keep arriving meanwhile. (The 360 MB were measured with that wait shortened.) On disk the app takes about 120 MB, plus your messages and pictures.
+
+These are single measurements, not a benchmark. The Chrome figure is one ordinary browsing session, shown for scale only.
+
+## Your messages
+
+Cove has no server and no account of its own. Your computer talks to each network directly.
+
+**Protected**
+
+- Messages, contacts and chat lists are stored in encrypted databases (SQLCipher, AES-256). Logins are encrypted too.
+- The key is kept in your system keyring, not next to the data. Only if there is no keyring does it go into a file that only your user can read.
+- The data folder can only be opened by your user.
+- The WhatsApp helper listens on this computer only and refuses requests without its password.
+- Usage statistics and crash reports are off, and a build you make yourself has no key to send them with.
+- View-once photos and videos on Messenger, Instagram, WhatsApp and Telegram are not shown or stored. Cove tells you to open them on your phone.
+
+**Not protected, so you know**
+
+- **Pictures, videos, files, avatars and link previews you have loaded are stored unencrypted** in that folder, as are some chat ids, times and the WhatsApp helper's log. Turn on full-disk encryption if others can get at your disk.
+- There is no app lock. Whoever uses your unlocked computer can read your chats, and so can any program running as your user.
+- Link previews are on. When a message with a link appears, your computer visits that site, which then sees your IP address. Turn it off in **Settings → Privacy**.
+- Encryption between people is up to each network. WhatsApp chats and encrypted Messenger chats are end-to-end encrypted with Cove as one of your devices. Ordinary Telegram, Instagram, Zalo and WorkAI chats can be read by the company that runs them, with or without Cove.
+- Nobody independent has audited this code.
+
+More detail: [docs/storage.md](docs/storage.md), [PRIVACY.md](PRIVACY.md), [SECURITY.md](SECURITY.md).
+
+> [!WARNING]
+> Except for Telegram's official library, Cove reaches these networks in ways they do not officially support. **They may limit or ban an account that uses it.** Do not start with an account you cannot afford to lose. Cove is not affiliated with Meta, WhatsApp, Telegram, Zalo or WorkAI. For a work account, check that your employer allows it.
+
+## For developers
+
+The app is Rust ([Tauri 2](https://tauri.app)) with a [Svelte 5](https://svelte.dev) interface. Each network is its own small program (Go or Python) that talks to the app in lines of JSON, so one that crashes does not take the rest down.
+
+```bash
+cd shuttle-app && npm ci && npm run dev    # the interface with made-up chats, in a browser
+npm test && npm run check                  # interface tests
+cd src-tauri && cargo test                 # app tests
+python3 -m unittest discover -s connectors/tests    # from the top folder: Python connectors
+```
+
+Start reading at [docs/overview.md](docs/overview.md). Many documents, folders and file names still use the name Shuttle.
+
+## Credits and license
+
+Cove is a modified version of **[Shuttle](https://github.com/smsheese/shuttle)** by Mohammed Sheese Sheikh, whose work is the base of all this. It is a separate project, not an official Shuttle build. The networks are reached with [mautrix-meta](https://github.com/mautrix/meta), [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice), [TDLib](https://github.com/tdlib/td) and [zca-go](https://github.com/panoti/zca-go); [ATTRIBUTION.md](ATTRIBUTION.md) lists everything.
+
+License: [AGPL-3.0-or-later](LICENSE).

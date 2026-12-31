@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tauri::{
-    AppHandle, LogicalPosition, LogicalSize, Manager, Runtime, WebviewWindow, WebviewWindowBuilder,
+    AppHandle, LogicalPosition, LogicalSize, Manager, PhysicalSize, Runtime, WebviewWindow,
+    WebviewWindowBuilder,
 };
 
 use crate::connectors::AppEvent;
@@ -47,7 +48,7 @@ impl Default for UnloadPolicy {
     fn default() -> Self {
         Self {
             enabled: true,
-            delay: Duration::from_secs(120),
+            delay: Duration::from_secs(600),
         }
     }
 }
@@ -63,6 +64,8 @@ pub struct UnloadCheck {
     /// The current generation.
     pub generation: u64,
     pub in_call: bool,
+    /// The page holds something a rebuild would lose.
+    pub held: bool,
 }
 
 /// Whether the armed timer may still destroy the window.
@@ -73,6 +76,7 @@ pub struct UnloadCheck {
 pub fn should_unload(check: UnloadCheck) -> bool {
     check.policy.enabled
         && !check.in_call
+        && !check.held
         && matches!(check.phase, Phase::Hidden { .. })
         && check.generation == check.fired_generation
 }
@@ -111,11 +115,114 @@ impl State {
 
 static STATE: Mutex<State> = Mutex::new(State::new());
 
+/// Set by the page while it holds something a rebuild would lose.
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn hold(hold: bool) {
+    HELD.store(hold, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn policy<R: Runtime>(app: &AppHandle<R>) -> UnloadPolicy {
     let performance = crate::commands::performance_config(app);
+    // For the live checks, which cannot wait ten minutes.
+    if let Some(secs) = std::env::var("SHUTTLE_UNLOAD_SECS").ok().and_then(|v| v.parse().ok()) {
+        return UnloadPolicy { enabled: true, delay: Duration::from_secs(secs) };
+    }
     UnloadPolicy {
         enabled: performance.unload_hidden_window,
         delay: Duration::from_secs(u64::from(performance.unload_hidden_after_secs.max(5))),
+    }
+}
+
+/// Width of the panel in logical pixels. Its height is the whole work area.
+const PANEL_WIDTH: f64 = 420.0;
+
+/// Whether the panel is spread over the whole work area to show a picture or video.
+static WIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Give the picture viewer the whole screen, and the panel its own width back afterwards.
+#[tauri::command]
+pub fn set_viewer_wide(window: WebviewWindow, wide: bool) {
+    WIDE.store(wide, std::sync::atomic::Ordering::Relaxed);
+    dock(&window);
+}
+
+/// Put the panel against the left edge of the main screen, clear of the desktop's own bars.
+pub fn dock<R: Runtime>(win: &WebviewWindow<R>) {
+    let monitor = win
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.current_monitor().ok().flatten())
+        .or_else(|| win.available_monitors().ok()?.into_iter().next());
+    let Some(monitor) = monitor else {
+        return;
+    };
+    let area = monitor.work_area();
+    let width = if WIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        area.size.width
+    } else {
+        (PANEL_WIDTH * monitor.scale_factor()).round() as u32
+    };
+    let size = PhysicalSize::new(width.min(area.size.width), area.size.height);
+    let _ = win.set_size(size);
+    let _ = win.set_position(area.position);
+}
+
+/// Show the window with the keyboard in it.
+///
+/// GNOME refuses the keyboard to a window that asks with an old timestamp, taking it for one that
+/// popped up by itself, and GTK asks with the last time this app was touched. The shortcut was
+/// pressed just now, so the window has to say so.
+#[cfg(target_os = "linux")]
+fn take_keyboard<R: Runtime>(win: &WebviewWindow<R>) {
+    use gtk::prelude::*;
+    let target = win.clone();
+    let _ = win.run_on_main_thread(move || {
+        let Ok(window) = target.gtk_window() else {
+            return;
+        };
+        let Some(surface) = window.window().and_then(|w| w.downcast::<gdkx11::X11Window>().ok())
+        else {
+            return window.present();
+        };
+        let now = gdkx11::functions::x11_get_server_time(&surface);
+        surface.set_user_time(now);
+        window.present_with_time(now);
+        let _ = target.with_webview(|view| view.inner().grab_focus());
+    });
+}
+
+static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+
+/// Remember the app for [`on_screen`], which connectors call without a handle.
+pub fn remember(app: &AppHandle) {
+    let _ = APP.set(app.clone());
+}
+
+/// Whether the user has the panel in front of them. It stays above other windows, so while it is
+/// shown a new message is already in view and needs no notification.
+pub fn on_screen() -> bool {
+    let phase = STATE.lock().phase;
+    let window = || APP.get()?.get_webview_window("main");
+    in_view(phase, false)
+        && window().is_some_and(|win| in_view(phase, win.is_minimized().unwrap_or(false)))
+}
+
+fn in_view(phase: Phase, minimized: bool) -> bool {
+    matches!(phase, Phase::Visible) && !minimized
+}
+
+/// The hotkey: hide the panel when it is on screen, else bring it up.
+pub fn toggle<R: Runtime>(app: &AppHandle<R>) {
+    let visible = matches!(STATE.lock().phase, Phase::Visible)
+        && app
+            .get_webview_window("main")
+            .is_some_and(|win| win.is_visible().unwrap_or(true) && !win.is_minimized().unwrap_or(false));
+    if visible {
+        hide(app);
+    } else {
+        show(app);
     }
 }
 
@@ -129,6 +236,7 @@ pub fn show<R: Runtime>(app: &AppHandle<R>) {
         (needs_rebuild, state.geometry)
     };
     if needs_rebuild {
+        WIDE.store(false, std::sync::atomic::Ordering::Relaxed);
         if rebuild(app, geometry).is_none() {
             STATE.lock().phase = Phase::Unloaded;
             return;
@@ -140,7 +248,12 @@ pub fn show<R: Runtime>(app: &AppHandle<R>) {
     }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
+        dock(&win);
+        #[cfg(target_os = "linux")]
+        take_keyboard(&win);
         let _ = win.show();
+        // A window manager may place a window anew when it appears.
+        dock(&win);
         let _ = win.set_focus();
     }
 }
@@ -200,9 +313,13 @@ fn try_unload<R: Runtime>(app: &AppHandle<R>, fired_generation: u64) {
             fired_generation,
             generation: state.generation,
             in_call: !state.calls.is_empty(),
+            held: HELD.load(std::sync::atomic::Ordering::Relaxed),
         }
     };
     if !should_unload(check) {
+        if should_unload(UnloadCheck { held: false, ..check }) {
+            arm_unload(app, policy, fired_generation);
+        }
         return;
     }
     let Some(win) = app.get_webview_window("main") else {
@@ -235,6 +352,13 @@ fn try_unload<R: Runtime>(app: &AppHandle<R>, fired_generation: u64) {
         };
         return;
     }
+    // The allocator keeps what the page's traffic used until it is asked to give it back.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(2));
+        // SAFETY: `malloc_trim` has no preconditions and is safe to call from any thread.
+        unsafe { libc::malloc_trim(0) };
+    });
     tracing::debug!(
         "unloaded the main window after {}s hidden",
         hidden_for.as_secs()
@@ -311,7 +435,11 @@ fn rebuild<R: Runtime>(app: &AppHandle<R>, geometry: Option<Geometry>) -> Option
         let _ = win.maximize();
     }
     let _ = win.unminimize();
+    dock(&win);
+    #[cfg(target_os = "linux")]
+    take_keyboard(&win);
     let _ = win.show();
+    dock(&win);
     let _ = win.set_focus();
     // X11 can drop an icon set before the window is mapped, as at startup.
     #[cfg(not(target_os = "macos"))]
@@ -426,6 +554,7 @@ mod tests {
             fired_generation: generation,
             generation,
             in_call: false,
+            held: false,
         }
     }
 
@@ -443,6 +572,14 @@ mod tests {
     }
 
     #[test]
+    fn only_a_panel_on_the_screen_replaces_notifications() {
+        assert!(super::in_view(Phase::Visible, false));
+        assert!(!super::in_view(Phase::Visible, true));
+        assert!(!super::in_view(hidden(), false));
+        assert!(!super::in_view(Phase::Unloaded, false));
+    }
+
+    #[test]
     fn a_rebuilt_window_is_not_unloaded_again() {
         assert!(!should_unload(check(Phase::Unloaded, 5)));
     }
@@ -452,6 +589,13 @@ mod tests {
         let mut in_call = check(hidden(), 3);
         in_call.in_call = true;
         assert!(!should_unload(in_call));
+    }
+
+    #[test]
+    fn unsent_work_holds_the_window_open() {
+        let mut held = check(hidden(), 3);
+        held.held = true;
+        assert!(!should_unload(held));
     }
 
     #[test]

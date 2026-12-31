@@ -162,7 +162,7 @@ export function layoutDay(items: CalendarItem[], day: Date): Block[] {
 }
 
 export function timeLabel(ms: number, hour12: boolean): string {
-  return new Date(ms).toLocaleTimeString(undefined, {
+  return new Date(ms).toLocaleTimeString('en-GB', {
     hour: hour12 ? 'numeric' : '2-digit',
     minute: '2-digit',
     hour12,
@@ -170,7 +170,7 @@ export function timeLabel(ms: number, hour12: boolean): string {
 }
 
 export function dayLabel(d: Date, today = new Date()): string {
-  const label = d.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
+  const label = d.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' });
   if (dayKey(d) === dayKey(today)) return `Today · ${label}`;
   if (dayKey(d) === dayKey(addDays(today, 1))) return `Tomorrow · ${label}`;
   return label;
@@ -192,7 +192,7 @@ export function agendaTime(item: CalendarItem, day: Date, hour12: boolean): stri
 export function whenLabel(item: CalendarItem, hour12: boolean): string {
   const [start, end] = itemBounds(item);
   const date = (ms: number) =>
-    new Date(ms).toLocaleDateString(undefined, {
+    new Date(ms).toLocaleDateString('en-GB', {
       weekday: 'short',
       day: 'numeric',
       month: 'short',

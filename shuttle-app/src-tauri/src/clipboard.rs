@@ -104,6 +104,130 @@ fn with_clipboard<T>(
     f(guard.as_ref().expect("initialised above")).map_err(|e| e.to_string())
 }
 
+// ------------------------------------------------------------------ pasting
+
+/// A file taken from the clipboard for the message box.
+#[derive(Debug, serde::Serialize)]
+pub struct PastedFile {
+    name: String,
+    mime: String,
+    data_base64: String,
+}
+
+/// Picture formats in the order they are asked for.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const PASTED_IMAGES: [(&str, &str); 5] = [
+    ("image/png", "png"),
+    ("image/jpeg", "jpg"),
+    ("image/webp", "webp"),
+    ("image/gif", "gif"),
+    ("image/bmp", "bmp"),
+];
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, PartialEq)]
+enum Wanted {
+    Files,
+    Picture(&'static str, &'static str),
+}
+
+/// What to take from a clipboard offering `targets`. Text beside a picture means the picture is
+/// only a rendering of that text (spreadsheets, documents), so the text wins.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn wanted(targets: &[String]) -> Option<Wanted> {
+    let has = |name: &str| targets.iter().any(|t| t == name);
+    if has("text/uri-list") {
+        return Some(Wanted::Files);
+    }
+    if has("UTF8_STRING") || has("text/plain") || has("text/plain;charset=utf-8") {
+        return None;
+    }
+    PASTED_IMAGES.iter().find(|(mime, _)| has(mime)).map(|(mime, ext)| Wanted::Picture(mime, ext))
+}
+
+/// WebKitGTK keeps pictures out of the page's paste event, so the page asks here. GTK's own
+/// clipboard is used because it belongs to the focused window, on X11 and Wayland alike.
+#[cfg(target_os = "linux")]
+pub async fn pasted_files(app: tauri::AppHandle) -> Result<Vec<PastedFile>, String> {
+    use base64::Engine as _;
+    const MAX: u64 = 100 * 1024 * 1024;
+    let encode = |bytes: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(bytes);
+
+    let targets = ask(&app, "TARGETS", |data| {
+        let atoms = data.targets().unwrap_or_default();
+        atoms.iter().map(|a| a.name().to_string()).collect::<Vec<_>>()
+    })
+    .await?;
+    match wanted(&targets) {
+        None => Ok(Vec::new()),
+        Some(Wanted::Picture(mime, ext)) => {
+            let bytes = ask(&app, mime, |data| data.data()).await?;
+            if bytes.is_empty() {
+                return Ok(Vec::new());
+            }
+            Ok(vec![PastedFile {
+                name: format!("image.{ext}"),
+                mime: mime.into(),
+                data_base64: encode(bytes),
+            }])
+        }
+        Some(Wanted::Files) => {
+            let list = ask(&app, "text/uri-list", |data| data.data()).await?;
+            let mut files = Vec::new();
+            for path in listed_paths(&String::from_utf8_lossy(&list)) {
+                let Ok(meta) = tokio::fs::metadata(&path).await else { continue };
+                if !meta.is_file() {
+                    continue;
+                }
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                if meta.len() > MAX {
+                    return Err(format!("{name} is larger than 100 MB"));
+                }
+                let bytes = tokio::fs::read(&path).await.map_err(|e| e.to_string())?;
+                files.push(PastedFile { name, mime: String::new(), data_base64: encode(bytes) });
+            }
+            Ok(files)
+        }
+    }
+}
+
+/// Elsewhere the paste event itself carries the files.
+#[cfg(not(target_os = "linux"))]
+pub async fn pasted_files(_app: tauri::AppHandle) -> Result<Vec<PastedFile>, String> {
+    Ok(Vec::new())
+}
+
+#[cfg(target_os = "linux")]
+fn listed_paths(list: &str) -> Vec<PathBuf> {
+    list.lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("file://"))
+        .filter_map(|line| gtk::glib::filename_from_uri(line).ok())
+        .map(|(path, _)| path)
+        .collect()
+}
+
+/// Asks the clipboard's owner for one target without blocking the window.
+#[cfg(target_os = "linux")]
+async fn ask<T: Send + 'static>(
+    app: &tauri::AppHandle,
+    target: &'static str,
+    read: fn(&gtk::SelectionData) -> T,
+) -> Result<T, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+        clipboard.request_contents(&gtk::gdk::Atom::intern(target), move |_, data| {
+            let _ = tx.send(read(data));
+        });
+    })
+    .map_err(|e| e.to_string())?;
+    match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
+        Ok(Ok(value)) => Ok(value),
+        _ => Err("The clipboard did not answer".into()),
+    }
+}
+
 // ------------------------------------------------------------------ per-OS payloads
 
 /// Linux (X11 and Wayland): every target is written explicitly so both backends offer the
@@ -303,11 +427,28 @@ mod tests {
     fn file_uri_escapes_what_must_be_escaped() {
         assert_eq!(file_uri("/home/a/b.png"), "file:///home/a/b.png");
         assert_eq!(file_uri("/tmp/my file #1%.jpg"), "file:///tmp/my%20file%20%231%25.jpg");
-        assert_eq!(file_uri("/tmp/é.png"), "file:///tmp/%C3%A9.png");
+        assert_eq!(file_uri("/tmp/\u{e9}.png"), "file:///tmp/%C3%A9.png");
         assert_eq!(
             file_uri("/tmp/a/TFSBS (You)-1.jpg"),
             "file:///tmp/a/TFSBS%20%28You%29-1.jpg"
         );
+    }
+
+    #[test]
+    fn a_paste_takes_files_then_text_then_pictures() {
+        let pick = |t: &[&str]| wanted(&t.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(pick(&["TARGETS", "image/bmp", "image/png"]), Some(Wanted::Picture("image/png", "png")));
+        assert_eq!(pick(&["text/html", "image/jpeg"]), Some(Wanted::Picture("image/jpeg", "jpg")));
+        assert_eq!(pick(&["UTF8_STRING", "text/uri-list", "image/png"]), Some(Wanted::Files));
+        assert_eq!(pick(&["UTF8_STRING", "image/png"]), None);
+        assert_eq!(pick(&["TARGETS"]), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pasted_file_lists_become_paths() {
+        let list = "# note\r\nfile:///tmp/%C3%A9%20a.png\r\nhttps://a.b/c.png\r\nfile:///tmp/b.jpg";
+        assert_eq!(listed_paths(list), [PathBuf::from("/tmp/\u{e9} a.png"), PathBuf::from("/tmp/b.jpg")]);
     }
 
     #[test]

@@ -43,7 +43,7 @@ fn register_windows_identity(data_dir: &Path) -> std::io::Result<()> {
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let key = wide(&format!("Software\\Classes\\AppUserModelId\\{APP_ID}"));
     for (name, value) in [
-        ("DisplayName", "Shuttle".to_string()),
+        ("DisplayName", "Cove".to_string()),
         ("IconUri", icon.to_string_lossy().into_owned()),
     ] {
         let name = wide(name);
@@ -137,7 +137,7 @@ fn show(title: &str, context: Option<&str>, body: &str) {
     notification
         .summary(title)
         .body(&preview)
-        .appname("Shuttle")
+        .appname("Cove")
         .timeout(notify_rust::Timeout::Milliseconds(8000));
     #[cfg(windows)]
     notification.app_id(APP_ID);

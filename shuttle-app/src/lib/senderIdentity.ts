@@ -31,7 +31,8 @@ export function senderLabel(msg: SenderFields): string {
   const isPerson = id.endsWith('@s.whatsapp.net') || id.endsWith('@c.us') || (!!id && !id.includes('@'));
   const nameIsId = !name || looksLikeJid(name) || (!!user && name === user) || PHONEISH.test(name);
   if (!nameIsId) return name;
-  if (isPerson && user) return formatPhone(user);
+  // Not every network's ids are phone numbers: WorkAI's are UUIDs.
+  if (isPerson && PHONEISH.test(user)) return formatPhone(user);
   if (!id && name && PHONEISH.test(name)) return formatPhone(name);
   // A LID, or a group JID stored by an older build: there is no number to show.
   return name && !looksLikeJid(name) && !(!!user && name === user) ? name : 'Group member';

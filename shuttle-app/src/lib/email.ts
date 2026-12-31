@@ -415,7 +415,7 @@ export function emailAuth(msg: Message): EmailAuth | null {
 /** Why this mail's sender should not be taken at its word, or null. */
 export function senderWarning(msg: Message): string | null {
   if (msg.metadata?.email_self_spoof === true) {
-    return 'This mail uses your own address, but Shuttle could not confirm that you sent it.';
+    return 'This mail uses your own address, but Cove could not confirm that you sent it.';
   }
   if (emailAuth(msg)?.dmarc === 'fail') {
     return 'The sender could not be verified (DMARC failed). The From address may be forged.';
@@ -487,8 +487,8 @@ export function inviteWhen(invite: EmailInvite): string {
     // iCalendar's all-day end is the day after the last one.
     const last = invite.end ? at(invite.end, 1) : first;
     return last > first
-      ? `${first.toLocaleDateString([], day)} – ${last.toLocaleDateString([], day)} · All day`
-      : `${first.toLocaleDateString([], day)} · All day`;
+      ? `${first.toLocaleDateString('en-GB', day)} – ${last.toLocaleDateString('en-GB', day)} · All day`
+      : `${first.toLocaleDateString('en-GB', day)} · All day`;
   }
   const start = new Date(invite.start);
   if (Number.isNaN(start.getTime())) return '';
@@ -497,15 +497,15 @@ export function inviteWhen(invite: EmailInvite): string {
   // A time with no offset parses as local, so it formats as the clock time the mail gave.
   const zone =
     invite.time_zone_unknown ||
-    new Intl.DateTimeFormat([], { timeZoneName: 'short' })
+    new Intl.DateTimeFormat('en-GB', { timeZoneName: 'short' })
       .formatToParts(start)
       .find((part) => part.type === 'timeZoneName')?.value;
-  let text = `${start.toLocaleDateString([], day)} · ${start.toLocaleTimeString([], time)}`;
+  let text = `${start.toLocaleDateString('en-GB', day)} · ${start.toLocaleTimeString('en-GB', time)}`;
   if (end && !Number.isNaN(end.getTime())) {
     text +=
       end.toDateString() === start.toDateString()
-        ? ` – ${end.toLocaleTimeString([], time)}`
-        : ` – ${end.toLocaleDateString([], day)} ${end.toLocaleTimeString([], time)}`;
+        ? ` – ${end.toLocaleTimeString('en-GB', time)}`
+        : ` – ${end.toLocaleDateString('en-GB', day)} ${end.toLocaleTimeString('en-GB', time)}`;
   }
   return zone ? `${text} (${zone})` : text;
 }
