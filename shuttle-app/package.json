@@ -22,7 +22,7 @@
     "countries-and-timezones": "^3.13.0",
     "emoji-picker-element": "^1.29.1",
     "libphonenumber-js": "^1.13.19",
-    "qrcode-generator": "^1.4.4",
+    "qrcode-generator": "^2.0.4",
     "suncalc": "^2.1.4"
   },
   "devDependencies": {
