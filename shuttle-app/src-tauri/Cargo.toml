@@ -63,7 +63,7 @@ posthog-rs = { version = "0.31", default-features = false, features = ["error-tr
 sysinfo = { version = "0.33", default-features = false, features = ["system", "disk"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   # CreateJobObjectW takes SECURITY_ATTRIBUTES and only exists with this feature.
   "Win32_Security",
