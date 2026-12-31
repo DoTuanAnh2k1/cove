@@ -15,7 +15,7 @@ case "$(uname -s)" in
     # The defines are those of libsqlite3-sys. Needs MSYS2 with its ucrt64 gcc and openssl.
     msys="${MSYS2_ROOT:-C:/msys64}/ucrt64"; lib="$(cygpath -m "$lib")"
     export PATH="$(cygpath -u "$msys")/bin:$PATH" CC="$msys/bin/gcc.exe"
-    "$CC" -O2 -w -c "$source_dir/sqlite3.c" -o "$lib/sqlite3.o" -I"$msys/include" \
+    "$CC" -O2 -w -c "$source_dir/sqlcipher.c" -o "$lib/sqlite3.o" -I"$msys/include" \
       -DSQLITE_CORE -DSQLITE_DEFAULT_FOREIGN_KEYS=1 -DSQLITE_ENABLE_API_ARMOR \
       -DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_ENABLE_FTS3 \
       -DSQLITE_ENABLE_FTS3_PARENTHESIS -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1 \
