@@ -6,7 +6,7 @@ Fedchat is based on Shuttle 0.12.0. What happened before that is in [docs/shuttl
 
 ## [Unreleased]
 
-## [0.1.0] - unreleased
+## [0.1.0] - 2026-12-31
 
 The first release of Fedchat, based on Shuttle 0.12.0.
 
