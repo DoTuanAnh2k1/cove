@@ -376,6 +376,9 @@ func (s *session) up(ctx context.Context, client *zca.Client) {
 	}
 	s.beside(func() { s.readMarks(ctx, client) })
 	if s.store.note("phone") == "" {
+		// Once per sign-in, whatever comes of it: this runs at every reconnect, and each time the
+		// phone would ask its owner again. What was missed in between comes from Zalo, above.
+		s.store.setNote("phone", "asked")
 		s.beside(func() { s.askPhone(ctx, client) })
 	}
 }
@@ -409,6 +412,11 @@ func (s *session) greet(ctx context.Context, client *zca.Client) {
 	}
 }
 
+// syncPhone is replaced in tests.
+var syncPhone = func(ctx context.Context, client *zca.Client, opts api.SyncMessagesOptions) (api.SyncMessagesResponse, error) {
+	return client.SyncMessages(ctx, opts)
+}
+
 // askPhone fetches the recent chats from the phone, as Zalo Web's "Sync messages" does. The phone
 // may ask its owner first.
 func (s *session) askPhone(ctx context.Context, client *zca.Client) {
@@ -426,12 +434,15 @@ func (s *session) askPhone(ctx context.Context, client *zca.Client) {
 		s.lock.Unlock()
 		s.event("history.sync.completed", object{})
 	}()
-	answer, err := client.SyncMessages(ctx, api.SyncMessagesOptions{
+	answer, err := syncPhone(ctx, client, api.SyncMessagesOptions{
 		From: time.Now().AddDate(0, 0, -syncDays), MaxConversations: syncChats, DeviceName: "Cove",
 	})
 	switch {
 	case errors.Is(err, zca.ErrSyncDeclined):
-		s.store.setNote("phone", "declined") // asked once is enough
+		s.store.setNote("phone", "declined")
+		return
+	case errors.Is(err, zca.ErrSyncNotConfirmed):
+		logf("the sync was not confirmed on the phone in time")
 		return
 	case err != nil:
 		logf("the phone did not send its messages: %T", err)

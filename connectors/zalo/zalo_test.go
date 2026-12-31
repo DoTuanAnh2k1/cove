@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -10,9 +11,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	zca "github.com/panoti/zca-go"
+	"github.com/panoti/zca-go/api"
 	"github.com/panoti/zca-go/model"
 	"github.com/panoti/zca-go/testzalo"
 )
@@ -237,7 +241,9 @@ func TestFilesAreFetchedFromZaloOnly(t *testing.T) {
 	w := start(t)
 	s, conn := w.signedIn()
 	w.zalo.Handle("f1-zpc.zdn.vn/hd.jpg", func(rw http.ResponseWriter, _ *http.Request) { _, _ = rw.Write([]byte("\xff\xd8\xfffull size")) })
-	w.zalo.Handle("f1-zpc.zdn.vn/away", func(rw http.ResponseWriter, r *http.Request) { http.Redirect(rw, r, "https://elsewhere.test/x", http.StatusFound) })
+	w.zalo.Handle("f1-zpc.zdn.vn/away", func(rw http.ResponseWriter, r *http.Request) {
+		http.Redirect(rw, r, "https://elsewhere.test/x", http.StatusFound)
+	})
 	live(conn,
 		msg("1", an, "0", object{"title": "look", "href": "https://f1-zpc.zdn.vn/small.jpg", "params": `{"hd":"https://f1-zpc.zdn.vn/hd.jpg","fileSize":"12"}`}, object{"msgType": "chat.photo"}),
 		msg("2", an, "0", object{"title": "plan.pdf", "href": "https://elsewhere.test/plan.pdf", "params": `{"fileSize":"99","fileExt":"pdf"}`}, object{"msgType": "share.file"}),
@@ -397,6 +403,33 @@ func TestMessageFromThePhoneAndTheSameFromZalo(t *testing.T) {
 	}
 	if m := s.store.message(an, "c7300"); m == nil || m.Quote.MsgID != "300" {
 		t.Errorf("its id was not learned: %+v", m)
+	}
+}
+
+// The live connection drops many times a day; the phone must not ask its owner each time.
+func TestThePhoneIsAskedOnlyOnce(t *testing.T) {
+	before := syncPhone
+	defer func() { syncPhone = before }()
+	var asked atomic.Int32
+	syncPhone = func(context.Context, *zca.Client, api.SyncMessagesOptions) (api.SyncMessagesResponse, error) {
+		asked.Add(1)
+		return api.SyncMessagesResponse{}, zca.ErrSyncNotConfirmed
+	}
+	w := start(t)
+	s, _ := w.signedIn()
+	client, err := s.connected()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.store.setNote("phone", "")
+	for range 3 {
+		done := make(chan struct{})
+		s.queue(s.jobs, func() { defer close(done); s.up(s.ctx, client) })
+		<-done
+		until(t, "the end of the sync", func() bool { s.lock.Lock(); defer s.lock.Unlock(); return asked.Load() > 0 && !s.syncing })
+	}
+	if asked.Load() != 1 {
+		t.Fatalf("asked %d times", asked.Load())
 	}
 }
 

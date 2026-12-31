@@ -10,6 +10,7 @@ Versions **0.0.1–0.0.9** reconstruct the development history from Cursor agent
 ## [Unreleased]
 
 ### Added
+- Zalo asks your phone to send its recent messages once after signing in, not at every reconnect.
 - View-once photos, videos and voice messages on Telegram are no longer kept: the chat shows a note to open them on the phone.
 - `scripts/build-linux.sh` builds the app and its connectors in one step, from public sources only.
 - Libraries with published flaws (brotli, zstd, zbus, zvariant, rustix) are updated.
