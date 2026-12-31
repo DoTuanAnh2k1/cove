@@ -1,6 +1,12 @@
 # Overview
 
-> Written for Shuttle, which Fedchat is based on, and still correct for the parts both share. What differs: [What is Shuttle's and what is new](../README.md#what-is-shuttles-and-what-is-new).
+> Written for Shuttle, which Fedchat is based on, and still correct for the parts both share. What Fedchat changed:
+>
+> - The window is a panel on the left edge, shown and hidden by a shortcut, with number keys and an app filter.
+> - Messenger and Instagram have new connectors: sign-in on the network's own page, live messages, themes, and encrypted chats on Messenger.
+> - Zalo and WorkAI are new. Telegram also sends pictures, videos and files, and shows themes.
+> - WhatsApp, Signal and email use Shuttle's connectors. Signal and email have not been tested in Fedchat.
+> - The helper programs for WhatsApp, Telegram and Signal are downloaded from Shuttle's server.
 
 Shuttle is a **lightweight, local-first desktop messaging app**: one inbox for several networks, with data and sessions on this machine. There is no Shuttle cloud and no Shuttle account.
 

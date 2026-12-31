@@ -10,7 +10,16 @@ Thank you for helping. Bug reports, fixes, translations of the README and new ne
 
 ## Set up
 
-Install the tools listed in the [README](README.md#install), then:
+You need [Rust](https://rustup.rs), [Node.js](https://nodejs.org) 20 or newer, [Go](https://go.dev/dl/) 1.26 or newer and Python 3. On Ubuntu, also install:
+
+```bash
+sudo apt install git build-essential pkg-config perl python3 ffmpeg \
+  libgtk-3-dev libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev \
+  librsvg2-dev libdbus-1-dev libssl-dev libayatana-appindicator3-dev libxdo-dev \
+  gnome-keyring libsecret-1-0
+```
+
+Then:
 
 ```bash
 git clone https://github.com/DoTuanAnh2k1/fedchat.git && cd fedchat
@@ -28,6 +37,8 @@ cd shuttle-app && npm ci && npm run dev      # the interface with made-up chats,
 | `connectors/messenger`, `instagram`, `zalo` | Connectors written in Go |
 | `connectors/*.py` | Connectors for WhatsApp, Telegram and WorkAI, and the inherited ones |
 | `docs` | How it works. Start with [overview.md](docs/overview.md); [core.md](docs/core.md) has the connector protocol |
+
+Each network is its own small program that talks to the app in lines of JSON, so one that crashes does not take the rest down.
 
 Many names still say Shuttle. Keep them: renaming files makes it harder to take fixes from the original.
 
