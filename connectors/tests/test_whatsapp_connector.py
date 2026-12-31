@@ -1636,6 +1636,24 @@ class ViewOnceTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), b'time="x" level=error msg="bad"\n')
 
 
+class MutedTests(unittest.TestCase):
+    def test_only_changes_to_this_accounts_chats_are_told(self):
+        s = make_session()
+        s._chat_cache = {PHONE: {}, "120@g.us": {}, "130@g.us": {}}
+        row = lambda jid, until, own=SELF_A: {"our_jid": own, "chat_jid": jid, "until": until}
+        later = int(time.time()) + 1000
+        rows = [row(PHONE, later), row("120@g.us", 5), row("130@g.us", later, SELF_B), row("140@g.us", later)]
+        with Capture() as cap:
+            s.on_stored_mutes(rows)
+            s.on_stored_mutes(rows)
+            s._chat_cache["140@g.us"] = {}
+            s.on_stored_mutes(rows)
+            s.on_stored_mutes([])
+        told = [(p["remote_id"], p["muted"]) for p in (m["payload"] for m in cap.out if m.get("event") == "chat.muted")]
+        self.assertEqual(told[:2], [(PHONE, True), ("140@g.us", True)])
+        self.assertEqual(sorted(told[2:]), sorted([(PHONE, False), ("140@g.us", False)]))
+
+
 class ChatSettingsTests(unittest.TestCase):
     def test_filtered_to_own_jid(self):
         gowa = FakeGowa()
@@ -2845,7 +2863,7 @@ class CatchUpTests(unittest.TestCase):
             first_cycle = list(cap.out)
             cap.out.clear()
             s._catch_up_locked()
-        self.assertFalse([m for m in first_cycle if m["event"].startswith("message.")])
+        self.assertFalse([m for m in first_cycle if m.get("event", "").startswith("message.")])
         self.assertEqual(cap.out, [], "second cycle with no new data must emit nothing")
         # a new message lands
         g.chats[0]["last_message_time"] = T2

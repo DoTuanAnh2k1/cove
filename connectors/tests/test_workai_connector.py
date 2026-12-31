@@ -237,6 +237,15 @@ class SyncTests(Case):
         self.assertEqual(Path(received["message"]["sender_avatar_path"]).read_bytes(), b"\x89PNG data")
         self.assertEqual(self.events("chat.read")[0]["remote_id"], "g1")
 
+    def test_a_chat_muted_on_workai_is_told_when_it_changes(self):
+        told = lambda: [p["muted"] for p in self.events("chat.muted")]
+        self.session()._sync_all()
+        self.assertEqual(told(), [])
+        for muted in (False, True, True, False):
+            self.server.convs[0]["isMuted"] = muted
+            self.session()._poll()
+        self.assertEqual(told(), [True, False])
+
     def test_a_restart_only_reads_what_is_new(self):
         self.session()._sync_all()
         self.out.clear()

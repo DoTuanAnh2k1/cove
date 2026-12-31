@@ -6,6 +6,7 @@ mod mail;
 pub use mail::EmailExtras;
 mod protocol;
 pub(crate) mod restore_key;
+mod whatsapp_mutes;
 
 pub use forward::{ForwardResult, ForwardTarget};
 pub use message_ops::{message_actions, MessageOpResult};
@@ -860,6 +861,26 @@ impl ConnectorManager {
                         }
                         ConnectorResponse::DatabaseKeyCurrent { account_id } => {
                             this.settle_restored_key(&connector_id_owned, &account_id);
+                        }
+                        ConnectorResponse::StoredMutesWanted { account_id }
+                            if connector_id_owned == "whatsapp" =>
+                        {
+                            let sent = whatsapp_mutes::read(&this.data_dir).and_then(|mutes| {
+                                this.send_to_connector(
+                                    &account_id,
+                                    &ConnectorRequest::StoredMutes {
+                                        account_id: account_id.clone(),
+                                        mutes,
+                                    },
+                                )
+                            });
+                            if let Err(e) = sent {
+                                // Asked for twice a minute, so said once.
+                                static SAID: std::sync::Once = std::sync::Once::new();
+                                SAID.call_once(|| {
+                                    tracing::warn!("WhatsApp's muted chats could not be read: {e}")
+                                });
+                            }
                         }
                         ConnectorResponse::ContactProfile {
                             conversation_id,

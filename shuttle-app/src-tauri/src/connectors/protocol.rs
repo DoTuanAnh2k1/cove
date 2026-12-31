@@ -341,6 +341,11 @@ pub enum ConnectorRequest {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         terminate_other_sessions: bool,
     },
+    /// The answer to `stored_mutes_wanted`.
+    StoredMutes {
+        account_id: String,
+        mutes: Vec<super::whatsapp_mutes::StoredMute>,
+    },
     Shutdown,
 }
 
@@ -424,6 +429,8 @@ pub enum ConnectorResponse {
     /// The connector's own database opened under the current data key (re-keyed from a restored
     /// backup's key if it had to be), so that backup's key is no longer needed for it.
     DatabaseKeyCurrent { account_id: String },
+    /// WhatsApp only: asks for the mutes in GOWA's store, which GOWA itself does not report.
+    StoredMutesWanted { account_id: String },
     MailToken { account_id: String, refresh_token: String },
 }
 

@@ -3381,6 +3381,8 @@ class SyncState:
         # were reported).
         self.reply_files: set[str] = set()
         self.reply_chats: set[str] = set()
+        # Chats the app was last told are muted on WhatsApp.
+        self.muted: set[str] = set()
         self._dirty = False
         self._load()
 
@@ -3403,6 +3405,7 @@ class SyncState:
         self.thumb_files = _str_set(raw, "thumb_files")
         self.reply_files = _str_set(raw, "reply_files")
         self.reply_chats = _str_set(raw, "reply_chats")
+        self.muted = _str_set(raw, "muted")
         c = raw.get("cursors")
         if isinstance(c, dict):
             for k, v in c.items():
@@ -3438,6 +3441,7 @@ class SyncState:
                 "thumbs_count": self.thumbs_count,
                 "reply_files": sorted(self.reply_files),
                 "reply_chats": sorted(self.reply_chats),
+                "muted": sorted(self.muted),
             }
             self._dirty = False
         tmp = self.path.with_name(self.path.name + ".tmp")
@@ -3470,6 +3474,12 @@ class SyncState:
             if cur is None or dt > cur:
                 self.cursors[key] = dt.isoformat()
                 self._dirty = True
+
+    def set_muted(self, chats: set[str]) -> None:
+        with self._lock:
+            self.muted = chats
+            self._dirty = True
+        self.save()
 
     def mark_backfilled(self, keys: list[str]) -> None:
         with self._lock:
@@ -3584,6 +3594,7 @@ class WhatsAppSession:
     METADATA_IDLE_REFRESH_SECONDS = 300.0
     METADATA_SETTLE_SECONDS = 600.0
     GROUP_REFRESH_SECONDS = 300.0
+    MUTES_REFRESH_SECONDS = 30.0
 
     def __init__(self, account_id: str, state: Optional[SyncState] = None):
         self.account_id = account_id
@@ -3617,6 +3628,7 @@ class WhatsAppSession:
         self._metadata_checked_at = float("-inf")  # time.monotonic() can be small right after boot, so 0 is not "never"
         self._metadata_lock = threading.Lock()
         self._chat_settings: dict[str, dict[str, bool]] = {}
+        self._mutes_asked_at = float("-inf")
         # group jid -> (announce only, this account is an admin), from GOWA's group info.
         self._group_send: dict[str, tuple[bool, bool]] = {}
         # Group JID -> members, as [{"user": mention digits, "ids": all digits of the person}].
@@ -5473,8 +5485,38 @@ class WhatsAppSession:
         finally:
             self._catchup_lock.release()
 
+    def _ask_mutes(self) -> None:
+        """GOWA does not report mutes. The app reads them from its store and answers with
+        `stored_mutes`."""
+        now = time.monotonic()
+        if now - self._mutes_asked_at >= self.MUTES_REFRESH_SECONDS:
+            self._mutes_asked_at = now
+            send({"type": "stored_mutes_wanted", "account_id": self.account_id})
+
+    def on_stored_mutes(self, rows: Any) -> None:
+        """Pass on changes made on WhatsApp, and mutes that ran out. A chat muted only in this app
+        is left as it is."""
+        own_user = jid_core_user(self._self_jid) if self._self_jid else None
+        if not own_user:
+            return
+        now = time.time()
+        muted: set[str] = set()
+        for row in rows if isinstance(rows, list) else []:
+            until = int(row.get("until") or 0)
+            if jid_core_user(row.get("our_jid")) == own_user and (until < 0 or until > now):
+                muted.add(canonical_chat_jid(str(row.get("chat_jid")), self._lid_map))
+        with self._emit_lock:
+            known = set(self._chat_cache)
+        changed = (muted ^ self.state.muted) & known
+        for jid in sorted(changed):
+            self._emit("chat.muted", {"remote_id": jid, "muted": jid in muted})
+        if changed:
+            log(f"muted chats changed: {len(changed)}")
+            self.state.set_muted((self.state.muted - changed) | (muted & changed))
+
     def _catch_up_locked(self) -> None:
         assert self.client
+        self._ask_mutes()
         refreshed = self._refresh_metadata()
         # Dumps can arrive after the initial /chats listing. Previously those files
         # were never revisited until a reconnect, leaving most of the inbox absent.
@@ -7484,6 +7526,9 @@ class Dispatcher:
             except Exception as e:
                 log(f"authenticate failed: {e}")
                 send_error(account_id, str(e))
+        elif rtype == "stored_mutes":
+            if session:
+                session.on_stored_mutes(req.get("mutes"))
         elif rtype == "sync_history":
             if session and session._connected:
                 try:

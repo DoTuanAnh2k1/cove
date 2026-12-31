@@ -58,7 +58,8 @@ The first release of Fedchat, based on Shuttle 0.12.0.
 - Messenger's local database, which holds the keys of encrypted chats, is now encrypted. An existing one is converted at the first start.
 
 ### Fixed
-- Chats muted on Telegram, one by one or as a whole kind such as all groups, are muted here too.
+- Chats muted on Telegram (one by one, or a whole kind such as all groups), WhatsApp and WorkAI are
+  muted here too.
 - The window could freeze for good on GNOME, although the app behind it kept running.
 - Chats open on their newest message without jumping, and switching chats and opening pictures is smoother.
 - The app no longer uses the processor while idle after a click.

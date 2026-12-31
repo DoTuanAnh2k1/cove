@@ -564,6 +564,9 @@ class WorkAISession:
         self._avatar_files: dict[str, Optional[str]] = {}
         self._marks_path = account_dir(CONNECTOR_ID, account_id) / "marks.json"
         self._marks = self._load_marks()
+        # Chats the app was last told are muted on WorkAI, kept between runs.
+        self._muted_path = self._marks_path.with_name("muted.json")
+        self._muted = self._load_muted()
         self._outbox = Worker("workai-send")
         self._sync = Worker("workai-sync")
         self._media = Worker("workai-media")
@@ -693,6 +696,25 @@ class WorkAISession:
         except OSError as e:
             log(CONNECTOR_ID, f"marks: {e}")
 
+    def _load_muted(self) -> set[str]:
+        try:
+            return {str(c) for c in json.loads(self._muted_path.read_text("utf-8"))}
+        except (OSError, ValueError, TypeError):
+            return set()
+
+    def _tell_muted(self, cid: str, muted: bool) -> None:
+        """Pass on a change made on WorkAI. A chat muted only in this app is left as it is."""
+        if muted == (cid in self._muted):
+            return
+        (self._muted.add if muted else self._muted.discard)(cid)
+        emit_event(self.account_id, "chat.muted", {"remote_id": cid, "muted": muted})
+        try:
+            part = self._muted_path.with_suffix(".part")
+            part.write_text(json.dumps(sorted(self._muted)), "utf-8")
+            part.replace(self._muted_path)
+        except OSError as e:
+            log(CONNECTOR_ID, f"muted chats: {e}")
+
     def _refresh_list(self) -> list[dict[str, Any]]:
         assert self.api
         rows = [c for c in self.api.call("GET", "im/conversations") or [] if isinstance(c, dict) and c.get("id")]
@@ -716,6 +738,8 @@ class WorkAISession:
         if self._protected.get(cid):
             payload["preview"] = PROTECTED_PREVIEW
         emit_event(self.account_id, "conversation.updated", payload)
+        if "isMuted" in conv:
+            self._tell_muted(cid, bool(conv["isMuted"]))
         if at and not conv.get("unread") and self._reads.get(cid) != at:
             self._reads[cid] = at
             emit_event(self.account_id, "chat.read", {"remote_id": cid, "read_through": at})
