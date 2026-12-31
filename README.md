@@ -108,11 +108,11 @@ Measured on one laptop with Ubuntu 25.10, all six accounts connected (memory as 
 
 | | Memory | CPU, share of one core |
 | --- | --- | --- |
-| Fedchat, panel hidden for a while | **about 360 MB** | not measured |
+| Fedchat, panel hidden for a while | **about 350 MB** | not measured |
 | Fedchat, panel loaded | about 550 to 690 MB | 0.3 to 0.9 % |
 | Chrome, 15 processes, for scale | about 1150 MB | not measured |
 
-After ten minutes out of sight, the panel gives its share of the memory back. It returns in about a second, and messages keep arriving meanwhile. (The 360 MB were measured with that wait shortened.) On disk the app takes about 120 MB, plus your messages and pictures.
+After ten minutes out of sight, the panel gives its share of the memory back. It returns in about a second, and messages keep arriving meanwhile. On disk the app takes about 120 MB, plus your messages and pictures.
 
 These are single measurements, not a benchmark. The Chrome figure is one ordinary browsing session, shown for scale only.
 

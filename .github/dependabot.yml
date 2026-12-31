@@ -15,4 +15,5 @@ updates:
   - package-ecosystem: gomod
     directories: [/connectors/messenger, /connectors/instagram, /connectors/zalo]
     schedule: { interval: monthly }
-    groups: { go: { patterns: ['*'] } }
+    allow: [{ dependency-type: direct }]
+    groups: { go: { patterns: ['*'], update-types: [minor, patch] } }

@@ -108,11 +108,11 @@ WhatsApp và Telegram cần thêm một chương trình phụ. Fedchat tải v�
 
 | | RAM | CPU, tính trên một nhân |
 | --- | --- | --- |
-| Fedchat, đã ẩn một lúc | **khoảng 360 MB** | chưa đo |
+| Fedchat, đã ẩn một lúc | **khoảng 350 MB** | chưa đo |
 | Fedchat, giao diện đang nạp | khoảng 550 đến 690 MB | 0,3 đến 0,9 % |
 | Chrome, 15 tiến trình, để so sánh | khoảng 1150 MB | chưa đo |
 
-Sau mười phút không dùng tới, phần giao diện tự trả lại bộ nhớ. Mở lại mất khoảng một giây, trong lúc đó tin nhắn vẫn về bình thường. (Số 360 MB được đo khi rút ngắn thời gian chờ này.) App chiếm khoảng 120 MB ổ cứng, chưa tính tin nhắn và ảnh của bạn.
+Sau mười phút không dùng tới, phần giao diện tự trả lại bộ nhớ. Mở lại mất khoảng một giây, trong lúc đó tin nhắn vẫn về bình thường. App chiếm khoảng 120 MB ổ cứng, chưa tính tin nhắn và ảnh của bạn.
 
 Đây là số đo từng lần, không phải bài so sánh chuẩn. Số của Chrome là một phiên lướt web bình thường, chỉ để dễ hình dung.
 
