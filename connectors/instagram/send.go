@@ -127,9 +127,7 @@ func (s *session) transmit(id string, wait time.Duration, job func(context.Conte
 		return "", problem(err)
 	}
 	ms := orNow(sent.TimestampMS.Time)
-	if s.store.message(id, mid) == nil {
-		s.store.saveMessage(id, stored{ID: mid, Sender: s.own(), MS: ms})
-	}
+	s.store.addMessage(id, stored{ID: mid, Sender: s.own(), MS: ms})
 	s.edit(id, func(c *chat) { c.LastMS = max(c.LastMS, ms) })
 	return mid, nil
 }

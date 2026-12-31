@@ -159,6 +159,13 @@ func (s *store) saveMessage(chatID string, m stored) {
 		chatID, m.ID, m.Sender, m.MS, media, m.Expires)
 }
 
+// addMessage leaves a message that is already known as it is: the live connection may have stored a
+// fuller copy, with its file, at the same moment.
+func (s *store) addMessage(chatID string, m stored) {
+	s.exec(`INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (chat, id) DO NOTHING`,
+		chatID, m.ID, m.Sender, m.MS, "", m.Expires)
+}
+
 func (s *store) one(query string, args ...any) *stored {
 	var m stored
 	var media string

@@ -856,3 +856,16 @@ func TestAChatTheme(t *testing.T) {
 		t.Error("an answer without a chat was taken for one without a theme")
 	}
 }
+
+func TestAnAnswerDoesNotReplaceTheFullerCopy(t *testing.T) {
+	s := start(t).ready()
+	s.store.saveMessage(annID, stored{ID: "early", Sender: me, MS: 9000, Media: &mediaRef{}})
+	s.store.addMessage(annID, stored{ID: "early", Sender: me, MS: 9000})
+	s.store.addMessage(annID, stored{ID: "alone", Sender: me, MS: 9000})
+	if m := s.store.message(annID, "early"); m == nil || m.Media == nil {
+		t.Error("the file of a sent message was forgotten")
+	}
+	if s.store.message(annID, "alone") == nil {
+		t.Error("a sent message was not stored")
+	}
+}
