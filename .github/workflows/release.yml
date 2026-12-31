@@ -1,7 +1,8 @@
 name: Release
 
-# Run by hand from the Actions tab. It builds Fedchat for every system and puts the files in a draft
-# release that only maintainers see. Nothing is public, and no tag exists, until someone publishes it.
+# Run by hand from the Actions tab once Build has passed for the newest commit that changed the app.
+# It puts the files of that build, already tested, in a draft release that only maintainers see.
+# Nothing is public, and no tag exists, until someone publishes it.
 on:
   workflow_dispatch:
 
@@ -9,20 +10,25 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    uses: ./.github/workflows/build.yml
-
   draft:
-    needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
         with:
-          path: files
-          merge-multiple: true
+          fetch-depth: 0
+      - name: Files of the newest build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          read -r run built result < <(gh run list -w build.yml -b main -L 1 \
+            --json databaseId,headSha,conclusion --jq '.[0]|[.databaseId,.headSha,.conclusion]|@tsv')
+          if [ "$result" != success ]; then echo "::error::The newest build has not passed"; exit 1; fi
+          # Nothing that goes into the app may have changed since.
+          git diff --exit-code --stat "$built" HEAD -- shuttle-app connectors scripts
+          gh run download "$run" -D files
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}

@@ -1,9 +1,8 @@
 name: Build
 
-# Fedchat for every system, ready to try. Run it by hand from the Actions tab; release.yml uses it too.
+# Fedchat for every system, ready to try. release.yml takes its files from here.
 on:
   workflow_dispatch:
-  workflow_call:
   push:
     branches: [main]
     paths: ['shuttle-app/**', 'connectors/**', 'scripts/**', '.github/workflows/build.yml', '.github/actions/**']

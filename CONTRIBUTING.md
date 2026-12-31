@@ -69,4 +69,4 @@ Sign off each commit with `git commit -s`. This adds a `Signed-off-by` line, whi
 
 ## Releases (maintainers)
 
-Set the new version in `shuttle-app/package.json`, `tauri.conf.json` and `Cargo.toml`, update `CHANGELOG.md`, push, and run the **Release** workflow from the Actions tab. It builds Fedchat for every system and prepares a draft release. Publishing the draft creates the tag.
+Set the new version in `shuttle-app/package.json`, `tauri.conf.json` and `Cargo.toml`, update `CHANGELOG.md`, push, wait for the **Build** workflow to pass, and run the **Release** workflow from the Actions tab. It puts the files of that build in a draft release. Publishing the draft creates the tag.
