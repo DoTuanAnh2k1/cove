@@ -55,7 +55,7 @@ const SETTINGS: SettingEntry[] = [
   { tab: 'performance', label: 'Performance', terms: 'memory ram unload tray webgl' },
   { tab: 'performance', label: 'Account sleep', terms: 'hibernate idle memory' },
   { tab: 'diagnostics', label: 'Diagnostics', terms: 'logs report bug system' },
-  { tab: 'about', label: 'About Cove', terms: 'version update licence license' },
+  { tab: 'about', label: 'About Fedchat', terms: 'version update licence license' },
   { tab: 'about', label: 'Feedback', terms: 'bug idea contact' },
 ];
 

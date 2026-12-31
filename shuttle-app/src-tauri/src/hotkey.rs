@@ -144,7 +144,7 @@ fn apply(binding: &str) -> Result<(), String> {
         }
     }
     let own = entry(OWN_PATH);
-    gsettings(&["set", &own, "name", &literal("Show or hide Cove")])?;
+    gsettings(&["set", &own, "name", &literal("Show or hide Fedchat")])?;
     gsettings(&["set", &own, "command", &literal(&toggle_command()?)])?;
     gsettings(&["set", &own, "binding", &literal(binding)])?;
     if !list.iter().any(|path| path == OWN_PATH) {

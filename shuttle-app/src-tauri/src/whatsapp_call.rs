@@ -111,7 +111,7 @@ pub fn open(app: &AppHandle, account_id: &str, phone: &str, mode: &str) -> Resul
     #[cfg(target_os = "macos")]
     if !macos_isolates_profiles() {
         return Err(
-            "Calls in Cove need macOS 14 or newer to keep each account's WhatsApp Web login separate. Use Open in WhatsApp instead."
+            "Calls in Fedchat need macOS 14 or newer to keep each account's WhatsApp Web login separate. Use Open in WhatsApp instead."
                 .into(),
         );
     }

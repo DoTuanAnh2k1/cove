@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="shuttle-app/static/cove-logo.svg" width="96" alt="Logo Cove">
+<img src="shuttle-app/static/fedchat-logo.svg" width="96" alt="Logo Fedchat">
 
-# Cove
+# Fedchat
 
 **Mọi app nhắn tin gom vào một cửa sổ nhỏ. Bấm Ctrl+Space, trả lời, bấm lần nữa là xong.**
 
@@ -13,9 +13,11 @@
 > Bạn có bao giờ mệt vì phải nhảy qua nhảy lại giữa đủ thứ app nhắn tin trong lúc đang "làm việc" không?
 > Đây là giải pháp.
 
-![Cove: một danh sách chat cho sáu app, một nhóm chat, và ô tìm kiếm chung cho tất cả](docs/images/cove.png)
+![Fedchat: một danh sách chat cho sáu app, một nhóm chat, và ô tìm kiếm chung cho tất cả](docs/images/fedchat.png)
 
 Messenger, WhatsApp, Telegram, Zalo, Instagram và WorkAI nằm chung một danh sách. Cửa sổ hiện ra bên trái màn hình, nằm trên các cửa sổ khác, và ẩn đi khi bạn xong việc. Người và tin nhắn trong ảnh đều là dữ liệu mẫu.
+
+Fedchat là viết tắt của **Federation chat**: nhiều mạng riêng, trò chuyện ở một chỗ.
 
 ## Làm được gì
 
@@ -26,7 +28,7 @@ Messenger, WhatsApp, Telegram, Zalo, Instagram và WorkAI nằm chung một danh
 - **Giữ nguyên giao diện quen thuộc.** Lấy theme từ Messenger, Instagram và Telegram; đoạn chat nào cũng đặt được nền và biệt danh riêng.
 - **Không làm phiền.** Tắt thông báo từng đoạn chat, từng app hoặc tất cả. Cửa sổ đang mở thì không bật thông báo nữa. App không báo "đã xem" cho đến khi bạn tự bật.
 
-![Cove: đoạn chat có màu riêng, menu của đoạn chat và phần cài đặt](docs/images/cove-more.png)
+![Fedchat: đoạn chat có màu riêng, menu của đoạn chat và phần cài đặt](docs/images/fedchat-more.png)
 
 ## Phím tắt
 
@@ -42,7 +44,7 @@ Messenger, WhatsApp, Telegram, Zalo, Instagram và WorkAI nằm chung một danh
 
 ## Cài đặt
 
-Cove được làm và dùng hằng ngày trên **Ubuntu với GNOME** (Wayland). Các bản Linux khác chắc cũng chạy được, nhưng bạn phải tự gán phím tắt cho lệnh `hop-thu --toggle`. Mã nguồn gốc có hỗ trợ Windows và macOS, còn Cove thì chưa thử trên đó. Hiện chưa có bản tải sẵn nên bạn cần tự build một lần.
+Fedchat được làm và dùng hằng ngày trên **Ubuntu với GNOME** (Wayland). Các bản Linux khác chắc cũng chạy được, nhưng bạn phải tự gán phím tắt cho lệnh `hop-thu --toggle`. Mã nguồn gốc có hỗ trợ Windows và macOS, còn Fedchat thì chưa thử trên đó. Hiện chưa có bản tải sẵn nên bạn cần tự build một lần.
 
 **1. Cài công cụ**
 
@@ -58,18 +60,18 @@ Cần thêm [Rust](https://rustup.rs), [Node.js](https://nodejs.org) 20 trở l�
 **2. Build**
 
 ```bash
-git clone https://github.com/DoTuanAnh2k1/cove.git
-cd cove
-./scripts/build-linux.sh ~/.local/opt/cove
+git clone https://github.com/DoTuanAnh2k1/fedchat.git
+cd fedchat
+./scripts/build-linux.sh ~/.local/opt/fedchat
 ```
 
 **3. Chạy**
 
 ```bash
-~/.local/opt/cove/hop-thu
+~/.local/opt/fedchat/hop-thu
 ```
 
-Lần chạy đầu, Cove tự thêm mình vào menu ứng dụng, đặt phím `Ctrl+Space` và tự chạy ẩn mỗi khi bạn đăng nhập máy. Hai mục sau đổi được trong **Settings → Keyboard**. Để cả bốn chương trình chung một thư mục, vì mỗi chương trình còn lại phụ trách một mạng.
+Lần chạy đầu, Fedchat tự thêm mình vào menu ứng dụng, đặt phím `Ctrl+Space` và tự chạy ẩn mỗi khi bạn đăng nhập máy. Hai mục sau đổi được trong **Settings → Keyboard**. Để cả bốn chương trình chung một thư mục, vì mỗi chương trình còn lại phụ trách một mạng.
 
 **4. Thêm tài khoản** trong **Settings → Accounts → Add account**
 
@@ -79,9 +81,9 @@ Lần chạy đầu, Cove tự thêm mình vào menu ứng dụng, đặt phím 
 | WhatsApp, Zalo | Quét mã QR bằng điện thoại |
 | Telegram | Quét mã QR, hoặc số điện thoại và mã xác nhận. Trước đó cần lấy API id và hash miễn phí của riêng bạn tại [my.telegram.org](https://my.telegram.org) |
 
-WhatsApp và Telegram cần thêm một chương trình phụ. Cove tải về lúc bạn thêm tài khoản, từ máy chủ của dự án Shuttle, và đối chiếu mã SHA-256.
+WhatsApp và Telegram cần thêm một chương trình phụ. Fedchat tải về lúc bạn thêm tài khoản, từ máy chủ của dự án Shuttle, và đối chiếu mã SHA-256.
 
-**Cập nhật:** chạy `git pull`, làm lại bước 2, rồi thoát và mở lại Cove. **Gỡ:** xóa `~/.local/opt/cove` và `~/.local/share/shuttle`. Thư mục thứ hai chứa tin nhắn và phiên đăng nhập của bạn.
+**Cập nhật:** chạy `git pull`, làm lại bước 2, rồi thoát và mở lại Fedchat. **Gỡ:** xóa `~/.local/opt/fedchat` và `~/.local/share/shuttle`. Thư mục thứ hai chứa tin nhắn và phiên đăng nhập của bạn.
 
 ## Tốn bao nhiêu tài nguyên
 
@@ -89,8 +91,8 @@ WhatsApp và Telegram cần thêm một chương trình phụ. Cove tải về l
 
 | | RAM | CPU, tính trên một nhân |
 | --- | --- | --- |
-| Cove, đã ẩn một lúc | **khoảng 360 MB** | chưa đo |
-| Cove, giao diện đang nạp | khoảng 550 đến 690 MB | 0,3 đến 0,9 % |
+| Fedchat, đã ẩn một lúc | **khoảng 360 MB** | chưa đo |
+| Fedchat, giao diện đang nạp | khoảng 550 đến 690 MB | 0,3 đến 0,9 % |
 | Chrome, 15 tiến trình, để so sánh | khoảng 1150 MB | chưa đo |
 
 Sau mười phút không dùng tới, phần giao diện tự trả lại bộ nhớ. Mở lại mất khoảng một giây, trong lúc đó tin nhắn vẫn về bình thường. (Số 360 MB được đo khi rút ngắn thời gian chờ này.) App chiếm khoảng 120 MB ổ cứng, chưa tính tin nhắn và ảnh của bạn.
@@ -99,7 +101,7 @@ Sau mười phút không dùng tới, phần giao diện tự trả lại bộ n
 
 ## Tin nhắn của bạn có an toàn không
 
-Cove không có máy chủ, cũng không có tài khoản riêng. Máy bạn nói chuyện thẳng với từng mạng.
+Fedchat không có máy chủ, cũng không có tài khoản riêng. Máy bạn nói chuyện thẳng với từng mạng.
 
 **Được bảo vệ**
 
@@ -108,20 +110,20 @@ Cove không có máy chủ, cũng không có tài khoản riêng. Máy bạn nó
 - Thư mục dữ liệu chỉ người dùng của bạn mở được.
 - Chương trình phụ của WhatsApp chỉ nghe trong máy và từ chối yêu cầu không có mật khẩu.
 - Thống kê sử dụng và báo lỗi đều tắt. Bản bạn tự build cũng không có khóa để gửi đi.
-- Ảnh và video xem một lần của Messenger, Instagram, WhatsApp và Telegram không được hiện hay lưu lại. Cove nhắc bạn mở trên điện thoại.
+- Ảnh và video xem một lần của Messenger, Instagram, WhatsApp và Telegram không được hiện hay lưu lại. Fedchat nhắc bạn mở trên điện thoại.
 
 **Chưa được bảo vệ, bạn nên biết**
 
 - **Ảnh, video, file, ảnh đại diện và bản xem trước link đã tải về thì không mã hóa**, cùng với một số mã đoạn chat, mốc thời gian và log của chương trình phụ WhatsApp. Nếu người khác có thể chạm vào ổ cứng, hãy bật mã hóa toàn bộ ổ đĩa.
 - Chưa có khóa ứng dụng. Ai dùng máy lúc bạn chưa khóa màn hình đều đọc được chat, và mọi chương trình chạy dưới quyền của bạn cũng vậy.
 - Xem trước link đang bật sẵn. Khi tin nhắn có link hiện ra, máy bạn sẽ truy cập trang đó và trang đó thấy địa chỉ IP của bạn. Tắt trong **Settings → Privacy**.
-- Mã hóa giữa người với người là chuyện của từng mạng. Chat WhatsApp và chat Messenger mã hóa vẫn là mã hóa đầu cuối, Cove chỉ là một thiết bị của bạn. Chat Telegram thường, Instagram, Zalo và WorkAI thì công ty vận hành đọc được, dù bạn có dùng Cove hay không.
+- Mã hóa giữa người với người là chuyện của từng mạng. Chat WhatsApp và chat Messenger mã hóa vẫn là mã hóa đầu cuối, Fedchat chỉ là một thiết bị của bạn. Chat Telegram thường, Instagram, Zalo và WorkAI thì công ty vận hành đọc được, dù bạn có dùng Fedchat hay không.
 - Chưa có bên độc lập nào kiểm tra mã nguồn này.
 
 Chi tiết hơn (tiếng Anh): [docs/storage.md](docs/storage.md), [PRIVACY.md](PRIVACY.md), [SECURITY.md](SECURITY.md).
 
 > [!WARNING]
-> Trừ Telegram dùng thư viện chính thức, Cove kết nối các mạng theo cách mà họ không chính thức hỗ trợ. **Tài khoản có thể bị hạn chế hoặc khóa.** Đừng thử với tài khoản mà bạn không thể mất. Cove không liên quan tới Meta, WhatsApp, Telegram, Zalo hay WorkAI. Với tài khoản công ty, hãy hỏi xem công ty có cho phép không.
+> Trừ Telegram dùng thư viện chính thức, Fedchat kết nối các mạng theo cách mà họ không chính thức hỗ trợ. **Tài khoản có thể bị hạn chế hoặc khóa.** Đừng thử với tài khoản mà bạn không thể mất. Fedchat không liên quan tới Meta, WhatsApp, Telegram, Zalo hay WorkAI. Với tài khoản công ty, hãy hỏi xem công ty có cho phép không.
 
 ## Dành cho lập trình viên
 
@@ -138,6 +140,6 @@ Nên đọc [docs/overview.md](docs/overview.md) trước. Nhiều tài liệu, 
 
 ## Nguồn gốc và giấy phép
 
-Cove là bản sửa đổi từ **[Shuttle](https://github.com/smsheese/shuttle)** của Mohammed Sheese Sheikh, nền tảng của toàn bộ dự án này. Đây là dự án riêng, không phải bản Shuttle chính thức. Việc kết nối tới các mạng dùng [mautrix-meta](https://github.com/mautrix/meta), [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice), [TDLib](https://github.com/tdlib/td) và [zca-go](https://github.com/panoti/zca-go); danh sách đầy đủ ở [ATTRIBUTION.md](ATTRIBUTION.md).
+Fedchat là bản sửa đổi từ **[Shuttle](https://github.com/smsheese/shuttle)** của Mohammed Sheese Sheikh, nền tảng của toàn bộ dự án này. Đây là dự án riêng, không phải bản Shuttle chính thức. Việc kết nối tới các mạng dùng [mautrix-meta](https://github.com/mautrix/meta), [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice), [TDLib](https://github.com/tdlib/td) và [zca-go](https://github.com/panoti/zca-go); danh sách đầy đủ ở [ATTRIBUTION.md](ATTRIBUTION.md).
 
 Giấy phép: [AGPL-3.0-or-later](LICENSE).

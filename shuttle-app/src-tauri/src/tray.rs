@@ -13,7 +13,7 @@ fn show_main<R: Runtime>(app: &AppHandle<R>) {
 }
 
 pub fn setup_tray<R: Runtime>(app: &tauri::App<R>) -> Result<(), Box<dyn std::error::Error>> {
-    let show_i = MenuItem::with_id(app, "tray-show", "Show Cove", true, None::<&str>)?;
+    let show_i = MenuItem::with_id(app, "tray-show", "Show Fedchat", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit_i = MenuItem::with_id(app, "tray-quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show_i, &separator, &quit_i])?;
@@ -24,7 +24,7 @@ pub fn setup_tray<R: Runtime>(app: &tauri::App<R>) -> Result<(), Box<dyn std::er
         .or_else(|| Image::from_bytes(include_bytes!("../icons/icon.png")).ok());
 
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
-        .tooltip("Cove")
+        .tooltip("Fedchat")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -90,9 +90,9 @@ pub fn set_unread<R: Runtime>(app: &AppHandle<R>, count: i64) {
         return;
     };
     let tooltip = if count > 0 {
-        format!("Cove ({count} unread)")
+        format!("Fedchat ({count} unread)")
     } else {
-        "Cove".to_string()
+        "Fedchat".to_string()
     };
     let _ = tray.set_tooltip(Some(tooltip));
     #[cfg(target_os = "linux")]

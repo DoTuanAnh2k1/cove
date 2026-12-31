@@ -2376,7 +2376,7 @@ pub fn init_state(app: &AppHandle) -> Result<AppState, String> {
         Ok(false) => {}
         Err(e) => {
             return Err(format!(
-                "Cove could not finish restoring a backup ({e}). Nothing was lost: the \
+                "Fedchat could not finish restoring a backup ({e}). Nothing was lost: the \
                  restored files wait in {} and the restore continues on the next start",
                 data_dir.join(RESTORE_STAGED).display()
             ))

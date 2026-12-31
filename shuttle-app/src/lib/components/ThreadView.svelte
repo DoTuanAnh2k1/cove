@@ -1937,7 +1937,7 @@
     if (!recSet('start')) return;
     const devices = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
     if (!devices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      failRecording('This window cannot reach a microphone. Voice notes need the Cove desktop app.');
+      failRecording('This window cannot reach a microphone. Voice notes need the Fedchat desktop app.');
       return;
     }
     let stream: MediaStream;
@@ -2246,7 +2246,7 @@
             <p>{callFallback.message}</p>
             <div class="call-pop-actions">
               <button type="button" class="call-pop-primary" onclick={callInShuttle} disabled={!callFallback.url}>
-                Call in Cove
+                Call in Fedchat
               </button>
               {#if callFallback.url}
                 <button type="button" onclick={openCallInWhatsApp}>Open in WhatsApp</button>
@@ -2390,7 +2390,7 @@
         <div class="thread-empty-msgs history-gap">
           <p class="hint">
             WhatsApp lists this chat as newer than the messages stored on this linked device.
-            Cove cannot download the missing bodies until WhatsApp sends them.
+            Fedchat cannot download the missing bodies until WhatsApp sends them.
           </p>
         </div>
       {/if}
@@ -2639,7 +2639,7 @@
                 {#if caption}
                   <p>{caption}</p>
                 {:else if isUnsupportedKind(kind)}
-                  <p class="hint">Cove can't show this kind of message yet. Open it on your phone.</p>
+                  <p class="hint">Fedchat can't show this kind of message yet. Open it on your phone.</p>
                 {/if}
               </div>
             {/if}

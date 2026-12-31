@@ -16,7 +16,7 @@ import (
 func main() {
 	// Lower levels of the library's log contain message contents and login tokens.
 	zerolog.SetGlobalLevel(zerolog.WarnLevel)
-	zlog.Logger = zerolog.New(os.Stderr)
+	zlog.Logger = zerolog.New(quietLog{os.Stderr})
 	sessions := map[string]*session{}
 	in := bufio.NewReaderSize(os.Stdin, 1<<20)
 	for {

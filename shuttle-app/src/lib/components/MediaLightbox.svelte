@@ -274,7 +274,7 @@
           ></iframe>
         {:else if isPdf && pdfFailed}
           <div class="doc-fallback" data-keep>
-            <p>Could not preview this PDF in Cove.</p>
+            <p>Could not preview this PDF in Fedchat.</p>
             {#if canOpenExternal}
               <button type="button" class="btn primary" onclick={openWithSystem}>Open with system</button>
             {:else}

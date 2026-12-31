@@ -36,19 +36,19 @@
   const explanation = $derived.by(() => {
     switch (network) {
       case 'whatsapp':
-        return 'Cove unlinks this computer as a linked device on WhatsApp, then deletes its own copy of the login. Your phone stays signed in.';
+        return 'Fedchat unlinks this computer as a linked device on WhatsApp, then deletes its own copy of the login. Your phone stays signed in.';
       case 'telegram':
-        return 'Cove asks Telegram to end this app\u2019s login, then deletes its own copy. Your phone stays signed in unless you also choose to sign out your other sessions below.';
+        return 'Fedchat asks Telegram to end this app\u2019s login, then deletes its own copy. Your phone stays signed in unless you also choose to sign out your other sessions below.';
       case 'instagram':
-        return 'Cove asks Instagram to end this login, then deletes its own copy. Instagram cannot confirm that a copy of the login taken earlier stops working, so check Meta Accounts Center too.';
+        return 'Fedchat asks Instagram to end this login, then deletes its own copy. Instagram cannot confirm that a copy of the login taken earlier stops working, so check Meta Accounts Center too.';
       case 'messenger':
-        return 'Cove asks Facebook to end this login, then deletes its own copy. Facebook cannot confirm that a copy of the login taken earlier stops working, so check Meta Accounts Center too.';
+        return 'Fedchat asks Facebook to end this login, then deletes its own copy. Facebook cannot confirm that a copy of the login taken earlier stops working, so check Meta Accounts Center too.';
       case 'zalo':
-        return 'Cove asks Zalo to end this login, then deletes its own copy. Your phone stays signed in. Zalo cannot confirm that a copy of the login taken earlier stops working, so check the login list in Zalo\u2019s settings too.';
+        return 'Fedchat asks Zalo to end this login, then deletes its own copy. Your phone stays signed in. Zalo cannot confirm that a copy of the login taken earlier stops working, so check the login list in Zalo\u2019s settings too.';
       case 'email':
-        return 'Cove removes your saved login from this computer. Revoke access or rotate the app password at your mail provider to end remote access.';
+        return 'Fedchat removes your saved login from this computer. Revoke access or rotate the app password at your mail provider to end remote access.';
       default:
-        return 'Cove asks the network to end this login, then deletes its own copy.';
+        return 'Fedchat asks the network to end this login, then deletes its own copy.';
     }
   });
 

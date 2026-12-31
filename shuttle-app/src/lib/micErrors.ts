@@ -8,9 +8,9 @@ const BUSY = new Set(['NotReadableError', 'TrackStartError']);
 /** Only macOS and Windows have an OS switch a person can find; Linux has no such setting. */
 const BLOCKED_BY_OS: Record<DesktopOs, string | null> = {
   macos:
-    'macOS has blocked the microphone for Cove. Open System Settings > Privacy & Security > Microphone, switch Cove on, then try again.',
+    'macOS has blocked the microphone for Fedchat. Open System Settings > Privacy & Security > Microphone, switch Fedchat on, then try again.',
   windows:
-    'Windows has blocked the microphone for Cove. Open Settings > Privacy & security > Microphone, turn on "Let desktop apps access your microphone", then try again.',
+    'Windows has blocked the microphone for Fedchat. Open Settings > Privacy & security > Microphone, turn on "Let desktop apps access your microphone", then try again.',
   linux: null,
 };
 

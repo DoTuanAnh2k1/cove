@@ -115,7 +115,7 @@ func newSession(req *request) (*session, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &session{
 		account: req.AccountID, store: st,
-		log:  zerolog.New(os.Stderr).Level(zerolog.WarnLevel),
+		log:  zerolog.New(quietLog{os.Stderr}).Level(zerolog.WarnLevel),
 		jobs: make(chan func(), 1024), outbox: make(chan func(), 256), files: make(chan func(), 1024),
 		ready: make(chan struct{}), safe: make(chan struct{}),
 		members: map[int64]map[int64]bool{}, asked: map[int64]bool{}, pictures: map[int64]string{},

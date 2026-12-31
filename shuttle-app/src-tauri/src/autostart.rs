@@ -42,7 +42,7 @@ fn quoted(program: &str) -> String {
 fn entry(program: &str, icon: &str, hidden: bool) -> String {
     let exec = quoted(program) + if hidden { " --hidden" } else { "" };
     format!(
-        "[Desktop Entry]\nType=Application\nName=Cove\nComment=Messenger, WhatsApp, Telegram, Zalo, Instagram and WorkAI in one place\nExec={exec}\nIcon={icon}\nTerminal=false\nCategories=Network;InstantMessaging;\nStartupNotify=false\n"
+        "[Desktop Entry]\nType=Application\nName=Fedchat\nComment=Messenger, WhatsApp, Telegram, Zalo, Instagram and WorkAI in one place\nExec={exec}\nIcon={icon}\nTerminal=false\nCategories=Network;InstantMessaging;\nStartupNotify=false\n"
     )
 }
 
@@ -59,8 +59,10 @@ fn write(path: &Path, text: &str) -> std::io::Result<()> {
 fn install(path: Option<PathBuf>, data_dir: &Path, hidden: bool) -> Result<(), String> {
     let path = path.ok_or("could not find your home folder")?;
     let program = crate::hotkey::program()?;
-    let icon = data_dir.join("cove-icon.png");
-    let _ = std::fs::remove_file(data_dir.join("gom-icon.png")); // the name it had before
+    let icon = data_dir.join("fedchat-icon.png");
+    for old in ["gom-icon.png", "cove-icon.png"] {
+        let _ = std::fs::remove_file(data_dir.join(old)); // names it had before
+    }
     let bytes: &[u8] = include_bytes!("../icons/icon-256.png");
     if std::fs::read(&icon).ok().as_deref() != Some(bytes) {
         std::fs::write(&icon, bytes).map_err(|e| e.to_string())?;

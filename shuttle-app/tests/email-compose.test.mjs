@@ -196,7 +196,7 @@ test('no sender warning without data', () => {
   assert.ok(email.senderWarning(mail({ email_self_spoof: true })));
   assert.equal(
     email.senderWarning(mail({ email_self_spoof: true })),
-    'This mail uses your own address, but Cove could not confirm that you sent it.',
+    'This mail uses your own address, but Fedchat could not confirm that you sent it.',
   );
 });
 
@@ -248,7 +248,7 @@ test('a passing failure to read the drafts is retried, never treated as damage',
   let sealed = JSON.stringify({ version: 1, drafts: { a: { body: 'old' } } });
   const store = drafts.createDraftStore({
     load: async () => {
-      if (fail) throw new Error('could not read Cove\'s data key from the OS keyring');
+      if (fail) throw new Error('could not read Fedchat\'s data key from the OS keyring');
       return sealed;
     },
     save: async (json) => (sealed = json),

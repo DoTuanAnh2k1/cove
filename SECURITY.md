@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Please do not open a public issue for a security problem. Use GitHub's private vulnerability reporting on this repository (Security tab, "Report a vulnerability"). Include the Cove version, your OS, and the steps to reproduce.
+Please do not open a public issue for a security problem. Use GitHub's private vulnerability reporting on this repository (Security tab, "Report a vulnerability"). Include the Fedchat version, your OS, and the steps to reproduce.
 
 You can expect an acknowledgement within a few days. Fixes ship in the next release, with credit if you want it.
 
@@ -16,4 +16,4 @@ Only the latest release receives fixes.
 
 ## Verifying downloads
 
-Cove publishes no ready-made downloads. Build it from this repository with `scripts/build-linux.sh`.
+Fedchat publishes no ready-made downloads. Build it from this repository with `scripts/build-linux.sh`.

@@ -66,7 +66,7 @@
     <input type="checkbox" bind:checked={readOnly} />
     Read-only access
   </label>
-  <p>Leave this off to add new entries to this account's calendars from Cove.</p>
+  <p>Leave this off to add new entries to this account's calendars from Fedchat.</p>
 
   {#if error}
     <p class="error" role="alert">{error}</p>

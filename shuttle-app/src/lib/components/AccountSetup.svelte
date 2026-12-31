@@ -71,7 +71,7 @@
       qr: [
         { title: 'Open WhatsApp on your phone', detail: 'Go to Settings, then Linked devices.' },
         { title: 'Tap Link a device', detail: 'Unlock your phone if it asks.' },
-        { title: 'Point the camera at this code', detail: 'Cove connects as soon as it is scanned.' },
+        { title: 'Point the camera at this code', detail: 'Fedchat connects as soon as it is scanned.' },
       ],
     },
     telegram: {
@@ -91,7 +91,7 @@
     ] },
     zalo: {
       summary: 'Scan a QR code',
-      hint: 'Opening Zalo Web or Zalo PC signs Cove out until you connect it again.',
+      hint: 'Opening Zalo Web or Zalo PC signs Fedchat out until you connect it again.',
       qr: [
         { title: 'Open Zalo on your phone', detail: 'Tap the QR icon at the top of the screen.' },
         { title: 'Scan this code', detail: 'Then confirm the login on the phone.' },
@@ -120,9 +120,9 @@
   function accountRisk(connector: ConnectorInfo): string | null {
     if (connector.id === 'email') return null;
     const how = UNOFFICIAL.includes(connector.id)
-      ? `Cove reaches ${connector.name} through an unofficial third-party connector.`
-      : `Cove is a third-party app for ${connector.name}.`;
-    return `${how} ${connector.name} may suspend or ban accounts that use third-party apps. You connect at your own risk, and Cove is not responsible if that happens.`;
+      ? `Fedchat reaches ${connector.name} through an unofficial third-party connector.`
+      : `Fedchat is a third-party app for ${connector.name}.`;
+    return `${how} ${connector.name} may suspend or ban accounts that use third-party apps. You connect at your own risk, and Fedchat is not responsible if that happens.`;
   }
 
   const MAIL_PROVIDERS = [
@@ -526,7 +526,7 @@
 {#snippet identity()}
   {#if !relogin}
     <div class="field">
-      <label for="account-name">Name in Cove</label>
+      <label for="account-name">Name in Fedchat</label>
       <div class="identity">
         <input id="account-name" bind:value={accountName} oninput={identityChanged} placeholder={selected ? defaultName(selected) : ''} maxlength="60" />
         <input type="color" aria-label="Account colour" title="Account colour" bind:value={accentColor} oninput={identityChanged} />
@@ -721,7 +721,7 @@
                         <input id="email-password" type="password" autocomplete="current-password" bind:value={fields.password} />
                       </div>
                     {:else}
-                      <p class="note">Your browser opens so you can allow Cove to read, organise and send mail, and use your account name and photo.</p>
+                      <p class="note">Your browser opens so you can allow Fedchat to read, organise and send mail, and use your account name and photo.</p>
                     {/if}
                   {/if}
 
@@ -751,7 +751,7 @@
                       <summary>Advanced</summary>
                       <div class="advanced">
                         {#if fields.mailProvider === 'imap'}
-                          <p class="note">Leave these empty to let Cove find the servers.</p>
+                          <p class="note">Leave these empty to let Fedchat find the servers.</p>
                           <div class="field">
                             <label for="mail-user">Login name, if it is not the address</label>
                             <input id="mail-user" autocomplete="username" bind:value={fields.username} />

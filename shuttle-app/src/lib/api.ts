@@ -864,7 +864,7 @@ export async function retryMessage(
   messageId: string,
   resendUncertain = false
 ): Promise<Message> {
-  if (!isTauri()) throw new Error('Retrying needs the Cove desktop app');
+  if (!isTauri()) throw new Error('Retrying needs the Fedchat desktop app');
   return invoke('retry_message', { accountId, conversationId, messageId, resendUncertain });
 }
 

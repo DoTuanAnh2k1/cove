@@ -415,7 +415,7 @@ export function emailAuth(msg: Message): EmailAuth | null {
 /** Why this mail's sender should not be taken at its word, or null. */
 export function senderWarning(msg: Message): string | null {
   if (msg.metadata?.email_self_spoof === true) {
-    return 'This mail uses your own address, but Cove could not confirm that you sent it.';
+    return 'This mail uses your own address, but Fedchat could not confirm that you sent it.';
   }
   if (emailAuth(msg)?.dmarc === 'fail') {
     return 'The sender could not be verified (DMARC failed). The From address may be forged.';

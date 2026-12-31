@@ -28,7 +28,7 @@ pub fn reclaim(data_dir: &Path, connector_id: &str) {
     };
     if pid_alive(pid) && cmdline_looks_like_connector(pid, connector_id) {
         tracing::warn!(
-            "killing orphaned {connector_id} connector pid {pid} from previous Cove run"
+            "killing orphaned {connector_id} connector pid {pid} from previous Fedchat run"
         );
         kill_pid(pid);
     }
@@ -57,7 +57,7 @@ pub fn stop_gowa(data_dir: &Path) {
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
         if let Some(pid) = value.get("pid").and_then(|v| v.as_i64()).map(|p| p as i32) {
             if pid > 1 && pid_alive(pid) {
-                tracing::info!("stopping GOWA pid {pid} with Cove shutdown");
+                tracing::info!("stopping GOWA pid {pid} with Fedchat shutdown");
                 kill_pid(pid);
             }
         }

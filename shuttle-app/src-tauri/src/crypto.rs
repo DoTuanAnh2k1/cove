@@ -54,7 +54,7 @@ fn read_key_file(path: &Path) -> Result<Option<Zeroizing<[u8; KEY_LEN]>>, String
     match fs::read_to_string(path) {
         Ok(raw) => parse_key(&Zeroizing::new(raw)).map(Some).ok_or_else(|| {
             format!(
-                "the data key file {} is damaged; Cove left it untouched and made no new key",
+                "the data key file {} is damaged; Fedchat left it untouched and made no new key",
                 path.display()
             )
         }),
@@ -255,7 +255,7 @@ fn settle_conflict(
         return Ok(file);
     }
     Err(format!(
-        "Cove found two different data keys, one in the OS keyring and one in {}, and could \
+        "Fedchat found two different data keys, one in the OS keyring and one in {}, and could \
          not tell which one seals this install's data. Both were kept and nothing was changed",
         path.display()
     ))
@@ -266,9 +266,9 @@ fn settle_conflict(
 fn mint(vault: &dyn Vault, data_dir: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>, String> {
     if let Some(item) = sealed_on_disk(data_dir).first() {
         return Err(format!(
-            "Cove's data key is missing, but {} is sealed with it. No new key was made, so \
+            "Fedchat's data key is missing, but {} is sealed with it. No new key was made, so \
              nothing is lost: unlock or restore the OS keyring entry (or secrets/data-key) and \
-             start Cove again",
+             start Fedchat again",
             item.path().display()
         ));
     }
@@ -314,7 +314,7 @@ fn load_or_create(vault: &dyn Vault, data_dir: &Path) -> Result<Zeroizing<[u8; K
         }
         (None, Ok(None)) | (None, Err(VaultError::Unavailable(_))) => mint(vault, data_dir),
         (None, Err(VaultError::Failed(err))) => Err(format!(
-            "could not read Cove's data key from the OS keyring: {err}"
+            "could not read Fedchat's data key from the OS keyring: {err}"
         )),
     }
 }
@@ -323,7 +323,7 @@ fn warn_key_file_once(reason: &str) {
     static WARNED: OnceLock<()> = OnceLock::new();
     if WARNED.set(()).is_ok() {
         tracing::warn!(
-            "OS keyring unavailable ({reason}); Cove's data key is kept in a private file"
+            "OS keyring unavailable ({reason}); Fedchat's data key is kept in a private file"
         );
     }
 }

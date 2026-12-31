@@ -3254,7 +3254,7 @@ impl ConnectorManager {
                 }
                 SessionRevokeStatus::Failed => "The network did not end the session.".into(),
                 SessionRevokeStatus::Unsupported => {
-                    "This network has no session Cove can end.".into()
+                    "This network has no session Fedchat can end.".into()
                 }
             }),
         };
@@ -3295,7 +3295,7 @@ impl ConnectorManager {
         let outcome = if !connector_can_revoke(&account.connector_id) {
             SessionRevokeOutcome {
                 status: SessionRevokeStatus::Unsupported,
-                message: "This network has no session Cove can end from here. Its local \
+                message: "This network has no session Fedchat can end from here. Its local \
                           login was removed from this computer."
                     .into(),
             }
@@ -3887,7 +3887,7 @@ impl ConnectorManager {
                     serde_json::json!({
                         "account_id": account_id,
                         "message": format!(
-                            "The {connector_id} connector keeps stopping right after it starts, so Cove gave up. Wait a minute and reconnect the account, or restart Cove."
+                            "The {connector_id} connector keeps stopping right after it starts, so Fedchat gave up. Wait a minute and reconnect the account, or restart Fedchat."
                         ),
                     }),
                 );

@@ -63,11 +63,11 @@
     <button
       type="button"
       class="brand"
-      title="Cove"
-      aria-label="Cove"
+      title="Fedchat"
+      aria-label="Fedchat"
       onclick={onBrandClick}
     >
-      <img class="brand-logo" src="/cove-logo.svg" width="56" height="56" alt="" />
+      <img class="brand-logo" src="/fedchat-logo.svg" width="56" height="56" alt="" />
     </button>
 
     <button

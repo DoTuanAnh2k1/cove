@@ -99,7 +99,7 @@ pub fn validated_media_path(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, S
             }
         }
     }
-    Err("Media file is outside Cove's media folders".into())
+    Err("Media file is outside Fedchat's media folders".into())
 }
 
 /// True when `file` (canonical) is inside the download cache, not the legacy folder.
@@ -243,7 +243,7 @@ pub fn mark_from_internet(path: &Path) {
             .map_or(0, |d| d.as_secs());
         let status = std::process::Command::new("/usr/bin/xattr")
             .args(["-w", "com.apple.quarantine"])
-            .arg(format!("0081;{now:x};Cove;"))
+            .arg(format!("0081;{now:x};Fedchat;"))
             .arg(path)
             .status();
         if !status.is_ok_and(|s| s.success()) {
@@ -648,7 +648,7 @@ pub fn media_file_name(
     let when = message_time(timestamp, now);
     let base = format!(
         "{}-{}-{}",
-        name_part(account, "Cove"),
+        name_part(account, "Fedchat"),
         name_part(chat, "Chat"),
         when.format("%y%m%d-%H%M")
     );
@@ -854,10 +854,10 @@ mod tests {
         };
         let name = display_name(&hint("image", Some("AC798AA7D07D4EE0B6BAA3F981297348")), &bare);
         let local = local_stamp("2026-11-12T13:25:04+00:00");
-        assert_eq!(name, format!("Cove-Chat-{local}.jpg"));
+        assert_eq!(name, format!("Fedchat-Chat-{local}.jpg"));
         assert!(!name.contains(':'));
         assert!(display_name(&hint("video", None), &tmp.path().join("v.mp4"))
-            .starts_with("Cove-Chat-"));
+            .starts_with("Fedchat-Chat-"));
         assert!(display_name(&hint("video", None), &tmp.path().join("v.mp4")).ends_with(".mp4"));
         // Documents keep their name; a missing extension is added from the file.
         let pdf = tmp.path().join("DOC1");
@@ -865,11 +865,11 @@ mod tests {
         assert_eq!(display_name(&hint("document", Some("Invoice 7.pdf")), &pdf), "Invoice 7.pdf");
         assert_eq!(display_name(&hint("document", Some("Invoice 7")), &pdf), "Invoice 7.pdf");
         assert_eq!(display_name(&hint("document", Some("a/b:c.pdf")), &pdf), "b_c.pdf");
-        assert!(display_name(&hint("document", None), &pdf).starts_with("Cove-Chat-"));
+        assert!(display_name(&hint("document", None), &pdf).starts_with("Fedchat-Chat-"));
         // No timestamp falls back to now, still well formed.
         let now = display_name(&MediaNameHint { kind: Some("image".into()), ..Default::default() }, &bare);
         let year = Local::now().format("%y").to_string();
-        assert!(now.starts_with(&format!("Cove-Chat-{year}")) && now.ends_with(".jpg"));
+        assert!(now.starts_with(&format!("Fedchat-Chat-{year}")) && now.ends_with(".jpg"));
     }
 
     fn local_stamp(rfc3339: &str) -> String {
@@ -926,25 +926,25 @@ mod tests {
     #[test]
     fn media_file_name_parts_fall_back_when_empty() {
         let now = at(2026, 6, 7, 8, 9);
-        assert_eq!(media_file_name(None, None, None, Some("jpg"), now), "Cove-Chat-260607-0809.jpg");
-        assert_eq!(media_file_name(Some(""), Some("   "), None, None, now), "Cove-Chat-260607-0809");
+        assert_eq!(media_file_name(None, None, None, Some("jpg"), now), "Fedchat-Chat-260607-0809.jpg");
+        assert_eq!(media_file_name(Some(""), Some("   "), None, None, now), "Fedchat-Chat-260607-0809");
     }
 
     #[test]
     fn missing_or_unreadable_timestamps_fall_back_to_now() {
         let now = at(2026, 6, 7, 8, 9);
-        assert_eq!(media_file_name(None, None, None, None, now), "Cove-Chat-260607-0809");
-        assert_eq!(media_file_name(None, None, Some("yesterday"), None, now), "Cove-Chat-260607-0809");
+        assert_eq!(media_file_name(None, None, None, None, now), "Fedchat-Chat-260607-0809");
+        assert_eq!(media_file_name(None, None, Some("yesterday"), None, now), "Fedchat-Chat-260607-0809");
     }
 
     #[test]
     fn media_file_name_pads_and_rolls_over_at_midnight() {
         let late = media_file_name(None, None, None, Some("jpg"), at(2026, 6, 30, 23, 59));
-        assert_eq!(late, "Cove-Chat-260630-2359.jpg");
+        assert_eq!(late, "Fedchat-Chat-260630-2359.jpg");
         let midnight = media_file_name(None, None, None, None, at(2026, 7, 1, 0, 0));
-        assert_eq!(midnight, "Cove-Chat-260701-0000");
+        assert_eq!(midnight, "Fedchat-Chat-260701-0000");
         let padded = media_file_name(None, None, None, None, at(2026, 1, 2, 3, 4));
-        assert_eq!(padded, "Cove-Chat-260102-0304");
+        assert_eq!(padded, "Fedchat-Chat-260102-0304");
     }
 
     #[test]
@@ -966,7 +966,7 @@ mod tests {
         assert_eq!(media_file_name(Some("Work"), Some("Team"), None, Some(".mp4"), now), "Work-Team-260607-0809.mp4");
         assert_eq!(media_file_name(Some("Work"), Some("Team"), None, Some(""), now), "Work-Team-260607-0809");
         // An extension is not user text: anything but letters and digits is dropped.
-        assert_eq!(media_file_name(None, None, None, Some("j p"), now), "Cove-Chat-260607-0809");
+        assert_eq!(media_file_name(None, None, None, Some("j p"), now), "Fedchat-Chat-260607-0809");
     }
 
     #[test]

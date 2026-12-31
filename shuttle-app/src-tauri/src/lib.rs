@@ -118,16 +118,16 @@ fn apply_low_memory_webview<R: tauri::Runtime>(win: &tauri::WebviewWindow<R>) {
 /// Shuttle cannot run without its chat store: say why and quit, leaving every file as it is.
 fn report_startup_failure(app: &tauri::AppHandle, err: &str) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-    tracing::error!("Cove could not open its data: {err}");
+    tracing::error!("Fedchat could not open its data: {err}");
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
     }
     let handle = app.clone();
     app.dialog()
         .message(format!(
-            "Cove could not open your data, so it will close without changing anything.\n\n{err}"
+            "Fedchat could not open your data, so it will close without changing anything.\n\n{err}"
         ))
-        .title("Cove cannot start")
+        .title("Fedchat cannot start")
         .kind(MessageDialogKind::Error)
         .show(move |_| handle.exit(1));
 }

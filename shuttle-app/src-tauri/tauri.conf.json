@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Cove",
+  "productName": "Fedchat",
   "version": "0.12.0",
   "identifier": "com.shuttle.app",
   "build": {
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Cove",
+        "title": "Fedchat",
         "width": 420,
         "height": 800,
         "minWidth": 340,
@@ -42,7 +42,7 @@
     "copyright": "Copyright © 2026 Sheese Sheikh.",
     "category": "SocialNetworking",
     "shortDescription": "Local-first unified messaging for your desktop",
-    "longDescription": "Cove is a local-first unified messaging desktop app. One inbox for WhatsApp, Telegram, Signal, Messenger, Instagram, and email — on your machine, not in the cloud.\n\nCreated by Sheese Sheikh (https://shee.se, github.com/smsheese).",
+    "longDescription": "Fedchat is a local-first unified messaging desktop app. One inbox for WhatsApp, Telegram, Signal, Messenger, Instagram, and email — on your machine, not in the cloud.\n\nCreated by Sheese Sheikh (https://shee.se, github.com/smsheese).",
     "icon": [
       "icons/icon.png",
       "icons/icon.icns",

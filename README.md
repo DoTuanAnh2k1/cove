@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="shuttle-app/static/cove-logo.svg" width="96" alt="Cove logo">
+<img src="shuttle-app/static/fedchat-logo.svg" width="96" alt="Fedchat logo">
 
-# Cove
+# Fedchat
 
 **Every chat app you use, in one small panel. Press Ctrl+Space, answer, press it again.**
 
@@ -13,9 +13,11 @@ English | [Tiếng Việt](README.vi.md)
 > Do you ever have the problem of switching between every single chat app while you are "working"?
 > Here is the solution.
 
-![Cove: one chat list for six apps, a group chat, and one search across all of them](docs/images/cove.png)
+![Fedchat: one chat list for six apps, a group chat, and one search across all of them](docs/images/fedchat.png)
 
 Messenger, WhatsApp, Telegram, Zalo, Instagram and WorkAI share one chat list. The panel slides in on the left of the screen, stays above your other windows, and gets out of the way when you are done. The people and messages in the pictures are made up.
+
+The name is short for **Federation chat**: separate networks, one place to talk.
 
 ## What it does
 
@@ -26,7 +28,7 @@ Messenger, WhatsApp, Telegram, Zalo, Instagram and WorkAI share one chat list. T
 - **Looks like your chats.** Themes from Messenger, Instagram and Telegram come along, and any chat can have its own background and nickname.
 - **Quiet.** Mute one chat, one app or everything. Nothing pops up while the panel is already open. Read receipts stay off until you turn them on.
 
-![Cove: a chat with its own colours, the chat menu, and the settings](docs/images/cove-more.png)
+![Fedchat: a chat with its own colours, the chat menu, and the settings](docs/images/fedchat-more.png)
 
 ## Shortcuts
 
@@ -42,7 +44,7 @@ Messenger, WhatsApp, Telegram, Zalo, Instagram and WorkAI share one chat list. T
 
 ## Install
 
-Cove is built and used on **Ubuntu with GNOME** (Wayland). Other Linux desktops should run it, but there you have to bind a key to `hop-thu --toggle` yourself. The code it is based on also supports Windows and macOS; Cove has not been tested there. There is no ready-made download yet, so you build it once.
+Fedchat is built and used on **Ubuntu with GNOME** (Wayland). Other Linux desktops should run it, but there you have to bind a key to `hop-thu --toggle` yourself. The code it is based on also supports Windows and macOS; Fedchat has not been tested there. There is no ready-made download yet, so you build it once.
 
 **1. Install the tools**
 
@@ -58,18 +60,18 @@ You also need [Rust](https://rustup.rs), [Node.js](https://nodejs.org) 20 or new
 **2. Build**
 
 ```bash
-git clone https://github.com/DoTuanAnh2k1/cove.git
-cd cove
-./scripts/build-linux.sh ~/.local/opt/cove
+git clone https://github.com/DoTuanAnh2k1/fedchat.git
+cd fedchat
+./scripts/build-linux.sh ~/.local/opt/fedchat
 ```
 
 **3. Start**
 
 ```bash
-~/.local/opt/cove/hop-thu
+~/.local/opt/fedchat/hop-thu
 ```
 
-The first start adds Cove to the applications menu, sets `Ctrl+Space`, and makes Cove start hidden when you log in. You can change the last two in **Settings → Keyboard**. Keep the four programs in that folder together: each of the others runs one network.
+The first start adds Fedchat to the applications menu, sets `Ctrl+Space`, and makes Fedchat start hidden when you log in. You can change the last two in **Settings → Keyboard**. Keep the four programs in that folder together: each of the others runs one network.
 
 **4. Add your accounts** in **Settings → Accounts → Add account**
 
@@ -79,9 +81,9 @@ The first start adds Cove to the applications menu, sets `Ctrl+Space`, and makes
 | WhatsApp, Zalo | Scan a QR code with your phone |
 | Telegram | Scan a QR code, or phone number and code. Get your own free API id and hash at [my.telegram.org](https://my.telegram.org) first |
 
-WhatsApp and Telegram need a helper program. Cove downloads it when you add the account, from the server of the Shuttle project, and checks its SHA-256.
+WhatsApp and Telegram need a helper program. Fedchat downloads it when you add the account, from the server of the Shuttle project, and checks its SHA-256.
 
-**Update:** run `git pull`, then step 2 again, then quit and start Cove. **Remove:** delete `~/.local/opt/cove` and `~/.local/share/shuttle`. The second folder holds your messages and logins.
+**Update:** run `git pull`, then step 2 again, then quit and start Fedchat. **Remove:** delete `~/.local/opt/fedchat` and `~/.local/share/shuttle`. The second folder holds your messages and logins.
 
 ## What it uses
 
@@ -89,8 +91,8 @@ Measured on one laptop with Ubuntu 25.10, all six accounts connected (memory as 
 
 | | Memory | CPU, share of one core |
 | --- | --- | --- |
-| Cove, panel hidden for a while | **about 360 MB** | not measured |
-| Cove, panel loaded | about 550 to 690 MB | 0.3 to 0.9 % |
+| Fedchat, panel hidden for a while | **about 360 MB** | not measured |
+| Fedchat, panel loaded | about 550 to 690 MB | 0.3 to 0.9 % |
 | Chrome, 15 processes, for scale | about 1150 MB | not measured |
 
 After ten minutes out of sight, the panel gives its share of the memory back. It returns in about a second, and messages keep arriving meanwhile. (The 360 MB were measured with that wait shortened.) On disk the app takes about 120 MB, plus your messages and pictures.
@@ -99,7 +101,7 @@ These are single measurements, not a benchmark. The Chrome figure is one ordinar
 
 ## Your messages
 
-Cove has no server and no account of its own. Your computer talks to each network directly.
+Fedchat has no server and no account of its own. Your computer talks to each network directly.
 
 **Protected**
 
@@ -108,20 +110,20 @@ Cove has no server and no account of its own. Your computer talks to each networ
 - The data folder can only be opened by your user.
 - The WhatsApp helper listens on this computer only and refuses requests without its password.
 - Usage statistics and crash reports are off, and a build you make yourself has no key to send them with.
-- View-once photos and videos on Messenger, Instagram, WhatsApp and Telegram are not shown or stored. Cove tells you to open them on your phone.
+- View-once photos and videos on Messenger, Instagram, WhatsApp and Telegram are not shown or stored. Fedchat tells you to open them on your phone.
 
 **Not protected, so you know**
 
 - **Pictures, videos, files, avatars and link previews you have loaded are stored unencrypted** in that folder, as are some chat ids, times and the WhatsApp helper's log. Turn on full-disk encryption if others can get at your disk.
 - There is no app lock. Whoever uses your unlocked computer can read your chats, and so can any program running as your user.
 - Link previews are on. When a message with a link appears, your computer visits that site, which then sees your IP address. Turn it off in **Settings → Privacy**.
-- Encryption between people is up to each network. WhatsApp chats and encrypted Messenger chats are end-to-end encrypted with Cove as one of your devices. Ordinary Telegram, Instagram, Zalo and WorkAI chats can be read by the company that runs them, with or without Cove.
+- Encryption between people is up to each network. WhatsApp chats and encrypted Messenger chats are end-to-end encrypted with Fedchat as one of your devices. Ordinary Telegram, Instagram, Zalo and WorkAI chats can be read by the company that runs them, with or without Fedchat.
 - Nobody independent has audited this code.
 
 More detail: [docs/storage.md](docs/storage.md), [PRIVACY.md](PRIVACY.md), [SECURITY.md](SECURITY.md).
 
 > [!WARNING]
-> Except for Telegram's official library, Cove reaches these networks in ways they do not officially support. **They may limit or ban an account that uses it.** Do not start with an account you cannot afford to lose. Cove is not affiliated with Meta, WhatsApp, Telegram, Zalo or WorkAI. For a work account, check that your employer allows it.
+> Except for Telegram's official library, Fedchat reaches these networks in ways they do not officially support. **They may limit or ban an account that uses it.** Do not start with an account you cannot afford to lose. Fedchat is not affiliated with Meta, WhatsApp, Telegram, Zalo or WorkAI. For a work account, check that your employer allows it.
 
 ## For developers
 
@@ -138,6 +140,6 @@ Start reading at [docs/overview.md](docs/overview.md). Many documents, folders a
 
 ## Credits and license
 
-Cove is a modified version of **[Shuttle](https://github.com/smsheese/shuttle)** by Mohammed Sheese Sheikh, whose work is the base of all this. It is a separate project, not an official Shuttle build. The networks are reached with [mautrix-meta](https://github.com/mautrix/meta), [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice), [TDLib](https://github.com/tdlib/td) and [zca-go](https://github.com/panoti/zca-go); [ATTRIBUTION.md](ATTRIBUTION.md) lists everything.
+Fedchat is a modified version of **[Shuttle](https://github.com/smsheese/shuttle)** by Mohammed Sheese Sheikh, whose work is the base of all this. It is a separate project, not an official Shuttle build. The networks are reached with [mautrix-meta](https://github.com/mautrix/meta), [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice), [TDLib](https://github.com/tdlib/td) and [zca-go](https://github.com/panoti/zca-go); [ATTRIBUTION.md](ATTRIBUTION.md) lists everything.
 
 License: [AGPL-3.0-or-later](LICENSE).

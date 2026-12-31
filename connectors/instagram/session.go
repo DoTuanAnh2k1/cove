@@ -125,7 +125,7 @@ func newSession(req *request) (*session, error) {
 	}
 	send(object{"type": "database_key_current", "account_id": req.AccountID})
 	s := &session{
-		account: req.AccountID, store: st, log: zerolog.New(os.Stderr).Level(zerolog.WarnLevel),
+		account: req.AccountID, store: st, log: zerolog.New(quietLog{os.Stderr}).Level(zerolog.WarnLevel),
 		jobs: make(chan func(), 1024), outbox: make(chan func(), 256), files: make(chan func(), 1024),
 		ready: make(chan struct{}), told: map[string]string{}, dressed: map[string]time.Time{}, pictures: map[string]string{},
 		faces: map[int64]bool{}, mine: map[string]string{}, turns: map[string]*sync.Mutex{},

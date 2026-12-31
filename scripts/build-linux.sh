@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Builds Cove on Linux and puts its four programs in dist/cove (or the folder given).
+# Builds Fedchat on Linux and puts its four programs in dist/fedchat (or the folder given).
 #   ./scripts/build-linux.sh [folder]
 # Needs Node 20+, Rust, Go 1.26+, Python 3 and the packages listed in README.md.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-out="${1:-$root/dist/cove}"
+out="${1:-$root/dist/fedchat}"
 for tool in node npm cargo go python3 cc; do
   command -v "$tool" >/dev/null || { echo "$tool is missing. See README.md, Install." >&2; exit 1; }
 done

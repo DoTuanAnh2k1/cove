@@ -975,7 +975,7 @@ export const CONNECTOR_ICONS: Record<string, string> = {
 
 export const THEME_PRESETS = [
   { id: 'cmlhfpjhw000004l4f4ax3m7z', label: 'Light Green (tweakcn)' },
-  { id: 'shuttle', label: 'Cove' },
+  { id: 'shuttle', label: 'Fedchat' },
   { id: 'zinc', label: 'Zinc' },
   { id: 'ocean', label: 'Ocean' },
   { id: 'twilight', label: 'Twilight' },

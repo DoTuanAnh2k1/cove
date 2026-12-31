@@ -1410,7 +1410,7 @@ class TelegramSession:
             "api_id": int(api_id),
             "api_hash": str(api_hash),
             "system_language_code": "en",
-            "device_model": "Cove",
+            "device_model": "Fedchat",
             "system_version": "desktop",
             "application_version": VERSION,
             "@extra": {"tdlib_parameters": True},

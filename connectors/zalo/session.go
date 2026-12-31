@@ -435,7 +435,7 @@ func (s *session) askPhone(ctx context.Context, client *zca.Client) {
 		s.event("history.sync.completed", object{})
 	}()
 	answer, err := syncPhone(ctx, client, api.SyncMessagesOptions{
-		From: time.Now().AddDate(0, 0, -syncDays), MaxConversations: syncChats, DeviceName: "Cove",
+		From: time.Now().AddDate(0, 0, -syncDays), MaxConversations: syncChats, DeviceName: "Fedchat",
 	})
 	switch {
 	case errors.Is(err, zca.ErrSyncDeclined):

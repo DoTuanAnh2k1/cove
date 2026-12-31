@@ -10,6 +10,7 @@ Versions **0.0.1–0.0.9** reconstruct the development history from Cursor agent
 ## [Unreleased]
 
 ### Added
+- Logs of the Messenger and Instagram libraries no longer include the server data attached to them.
 - Zalo asks your phone to send its recent messages once after signing in, not at every reconnect.
 - View-once photos, videos and voice messages on Telegram are no longer kept: the chat shows a note to open them on the phone.
 - `scripts/build-linux.sh` builds the app and its connectors in one step, from public sources only.
@@ -40,7 +41,7 @@ Versions **0.0.1–0.0.9** reconstruct the development history from Cursor agent
 
 ### Changed
 - The window is unloaded after 10 minutes hidden, which hands back most of the memory the app uses. It stays loaded during a call, a login, a recording, or while files wait to be sent. Settings > Performance turns this off.
-- The app is now called Cove and has its own icon. It is a modified version of Shuttle; data stays where it was.
+- The app is now called Fedchat (for a short time it was Cove) and has its own icon. It is a modified version of Shuttle; data stays where it was.
 - New look: unread chats stand out in the colour of their app, the list is split into Pinned, Today and Earlier, chats have a wallpaper in the app's colour, and adding an account starts from app cards.
 - The interface is in English throughout.
 - Connector scripts ship inside the app instead of being downloaded.

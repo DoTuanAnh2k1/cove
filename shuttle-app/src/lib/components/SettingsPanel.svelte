@@ -154,7 +154,7 @@
   let ruleSourceConversationId = $state('');
   let ruleDestConversationId = $state('');
   let ruleKeyword = $state('');
-  let rulePrefix = $state('Forwarded from Cove');
+  let rulePrefix = $state('Forwarded from Fedchat');
   let ruleSuffix = $state('');
   let ruleDelaySeconds = $state('0');
   let backupPath = $state('');
@@ -635,7 +635,7 @@
   }
 
   async function clearCacheNow() {
-    if (!confirm('Delete all downloaded media from Cove’s cache? Saved files are not touched, and anything still on WhatsApp can be downloaded again.')) return;
+    if (!confirm('Delete all downloaded media from Fedchat’s cache? Saved files are not touched, and anything still on WhatsApp can be downloaded again.')) return;
     clearingCache = true;
     cacheStatus = '';
     try {
@@ -839,7 +839,7 @@
           <p class="hint">
             Paste a
             <button type="button" class="linkish" onclick={() => openLink('https://github.com/jnsahaj/tweakcn')}>tweakcn</button>
-            share link or id. Cove fetches colours and fonts, then reloads the app.
+            share link or id. Fedchat fetches colours and fonts, then reloads the app.
           </p>
           <label>
             Built-in theme
@@ -925,7 +925,7 @@
           <p class="hint">Usage diagnostics include performance summaries and a monthly active-installation count. The count uses a new random ID each month.</p>
           <h3 class="privacy-subhead">Link and map previews</h3>
           <p class="hint">
-            Cove fetches these itself, never the chat view. A website sees this device's IP address
+            Fedchat fetches these itself, never the chat view. A website sees this device's IP address
             when a message with its link scrolls into view. OpenStreetMap sees roughly where a shared
             location is. Turn either off and the cards still show the name, coordinates and link.
           </p>
@@ -1140,7 +1140,7 @@
         <section>
           <h2>Media &amp; storage</h2>
           <p class="hint">
-            Downloaded media lives in a private cache inside Cove's data folder. A file only reaches
+            Downloaded media lives in a private cache inside Fedchat's data folder. A file only reaches
             your save folder when you save it.
           </p>
 
@@ -1395,7 +1395,7 @@
               restoreNeedsRestart = false;
               try {
                 await onrestorebackup(restorePath, restorePassword);
-                backupStatus = 'Backup unpacked. Restart Cove to finish applying it.';
+                backupStatus = 'Backup unpacked. Restart Fedchat to finish applying it.';
                 restoreNeedsRestart = true;
               } catch (e) {
                 backupStatus = e instanceof Error ? e.message : String(e);
@@ -1406,7 +1406,7 @@
             <p class="hint">{backupStatus}</p>
           {/if}
           {#if restoreNeedsRestart}
-            <button type="button" class="restart-btn" onclick={() => void restartApp()}>Restart Cove now</button>
+            <button type="button" class="restart-btn" onclick={() => void restartApp()}>Restart Fedchat now</button>
           {/if}
         </section>
       {:else if activeTab === 'keyboard'}
@@ -1439,7 +1439,7 @@
         <section>
           <h2>Performance</h2>
           <p class="hint">
-            Cove lives in the tray most of the day. Unloading the hidden window hands back the memory its
+            Fedchat lives in the tray most of the day. Unloading the hidden window hands back the memory its
             WebView takes; showing it again rebuilds it from where you left off. Messages, notifications,
             reminders and scheduled sends keep running either way.
           </p>
@@ -1518,8 +1518,8 @@
         <section>
           <h2>Diagnostics</h2>
           <p class="about-lead">
-            A local snapshot of Cove and this computer for bug reports. Nothing is uploaded. Use the copy buttons,
-            then paste the report into the feedback form so we can see what Cove is running on.
+            A local snapshot of Fedchat and this computer for bug reports. Nothing is uploaded. Use the copy buttons,
+            then paste the report into the feedback form so we can see what Fedchat is running on.
           </p>
           <div class="diag-actions">
             <button
@@ -1586,7 +1586,7 @@
                   <dd>{report.app.platform}</dd>
                   <dt>Uptime</dt>
                   <dd>{formatUptime(report.app.uptime_seconds)}</dd>
-                  <dt>Cove process</dt>
+                  <dt>Fedchat process</dt>
                   <dd>
                     {report.app.process_cpu_percent.toFixed(1)}% CPU · {formatBytes(report.app.process_memory_bytes)}
                   </dd>
@@ -1700,7 +1700,7 @@
               <div class="diag-card">
                 <h3>Storage</h3>
                 <p class="diag-note">
-                  Cove data: {formatBytes(report.storage.app_data_bytes)} · Media cache:
+                  Fedchat data: {formatBytes(report.storage.app_data_bytes)} · Media cache:
                   {formatBytes(report.storage.media_cache_bytes)} ({report.storage.media_cache_files} files)
                 </p>
                 {#each report.storage.disks as disk (disk.mount + disk.name)}
@@ -1827,14 +1827,14 @@
         </section>
       {:else if activeTab === 'about'}
         <section>
-          <h2>About Cove</h2>
+          <h2>About Fedchat</h2>
           <p class="about-lead">
-            Cove is a local-first unified messaging desktop app. One inbox for WhatsApp, Telegram, Signal, Messenger,
+            Fedchat is a local-first unified messaging desktop app. One inbox for WhatsApp, Telegram, Signal, Messenger,
             Instagram, and email — on your machine, not in the cloud.
           </p>
           <p class="hint about-license">{SHUTTLE_LICENSE.summary}</p>
           <p class="hint">
-            Cove is a modified version of
+            Fedchat is a modified version of
             <button type="button" class="linkish" onclick={() => openLink(SHUTTLE_LICENSE.sourceUrl)}>Shuttle</button>, created by
             <button type="button" class="linkish" onclick={() => openLink('https://shee.se')}>Sheese Sheikh</button>
             ·
@@ -1842,7 +1842,7 @@
           </p>
 
           <div class="about-card version-card">
-            <span class="about-card-label">Cove</span>
+            <span class="about-card-label">Fedchat</span>
             <span class="about-card-value">v{appFacts?.version ?? '…'}</span>
             <button type="button" class="tiny" onclick={() => void checkUpdates(true)} disabled={updateBusy}>
               {updateBusy && !updateProgress ? 'Checking…' : 'Check for updates'}
@@ -1897,7 +1897,7 @@
           <h2>Feedback</h2>
           <p class="hint">
             Found a bug or have an idea? The form lives on forms.tfs.qa and does not allow itself to be shown inside
-            another app, so Cove opens it in your browser. Nothing about your chats goes with it.
+            another app, so Fedchat opens it in your browser. Nothing about your chats goes with it.
           </p>
           <div class="feedback-actions">
             <button type="button" class="apply-theme-btn" onclick={() => void openLink(FEEDBACK_FORM_URL)}>

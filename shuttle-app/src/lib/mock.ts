@@ -515,7 +515,7 @@ export const mockApi = {
   diagnosticsReportText: async (logMinutes = 30): Promise<string> => {
     const report = await mockApi.diagnosticsReport();
     const lines = [
-      'Cove diagnostics report',
+      'Fedchat diagnostics report',
       `Generated: ${report.generated_at}`,
       '',
       '== Application ==',
@@ -607,7 +607,7 @@ export const mockApi = {
         return {
           status: 'unsupported',
           message:
-            'Cove removes your saved login from this computer. Revoke access or rotate the app password at your mail provider to end remote access.',
+            'Fedchat removes your saved login from this computer. Revoke access or rotate the app password at your mail provider to end remote access.',
         };
     }
   },

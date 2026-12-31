@@ -304,7 +304,7 @@ impl UpdateManager {
             return Err("GitHub is limiting update checks from this computer. Try again later.".into());
         }
         if status == reqwest::StatusCode::NOT_FOUND {
-            return Err("GitHub has no published release of Cove yet.".into());
+            return Err("GitHub has no published release of Fedchat yet.".into());
         }
         if !status.is_success() {
             return Err(format!("GitHub answered with HTTP {}.", status.as_u16()));
@@ -312,9 +312,9 @@ impl UpdateManager {
         let release: RawRelease = response
             .json()
             .await
-            .map_err(|_| "GitHub sent a release Cove could not read.".to_string())?;
+            .map_err(|_| "GitHub sent a release Fedchat could not read.".to_string())?;
         if release.draft || release.prerelease {
-            return Err("The newest release is a draft or a prerelease, so Cove ignores it.".into());
+            return Err("The newest release is a draft or a prerelease, so Fedchat ignores it.".into());
         }
         Ok(release)
     }
@@ -613,13 +613,13 @@ mod tests {
             Some(appimage.as_str())
         );
         assert_eq!(sha_expected_from_sums(&sums, "other.deb"), None);
-        assert_eq!(sha_expected_from_sums("not-a-checksum  Cove.deb", "Cove.deb"), None);
+        assert_eq!(sha_expected_from_sums("not-a-checksum  Fedchat.deb", "Fedchat.deb"), None);
     }
 
     #[test]
     fn a_download_that_matches_its_checksum_is_accepted() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("Cove.deb");
+        let path = dir.path().join("Fedchat.deb");
         fs::write(&path, b"installer bytes").unwrap();
         let real = sha256_file(&path).unwrap();
         assert!(verify_download(&path, Some(&real)).is_ok());
@@ -630,7 +630,7 @@ mod tests {
     #[test]
     fn a_download_that_fails_its_checksum_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("Cove.deb");
+        let path = dir.path().join("Fedchat.deb");
         fs::write(&path, b"installer bytes").unwrap();
         let error = verify_download(&path, Some(&"0".repeat(64))).unwrap_err();
         assert!(error.contains("checksum"));

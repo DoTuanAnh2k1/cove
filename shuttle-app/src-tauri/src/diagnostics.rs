@@ -812,7 +812,7 @@ fn human_duration(seconds: u64) -> String {
 
 fn render_report_text(report: &DiagnosticsReport, logs: Option<&DiagnosticsLogs>) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "Cove diagnostics report");
+    let _ = writeln!(out, "Fedchat diagnostics report");
     let _ = writeln!(out, "Generated: {}", report.generated_at);
     let _ = writeln!(
         out,
@@ -834,7 +834,7 @@ fn render_report_text(report: &DiagnosticsReport, logs: Option<&DiagnosticsLogs>
     );
     let _ = writeln!(
         out,
-        "Cove process: CPU {:.1}%, memory {}",
+        "Fedchat process: CPU {:.1}%, memory {}",
         report.app.process_cpu_percent,
         human_bytes(report.app.process_memory_bytes)
     );
@@ -913,7 +913,7 @@ fn render_report_text(report: &DiagnosticsReport, logs: Option<&DiagnosticsLogs>
     let _ = writeln!(out, "\n== Storage ==");
     let _ = writeln!(
         out,
-        "Cove data: {} (media cache: {}, {} files)",
+        "Fedchat data: {} (media cache: {}, {} files)",
         human_bytes(report.storage.app_data_bytes),
         human_bytes(report.storage.media_cache_bytes),
         report.storage.media_cache_files
