@@ -32,7 +32,7 @@ Installed under `~/.local/share/shuttle/components/` (or `$SHUTTLE_DATA_DIR/comp
 
 Each install records its manifest version in `components/installed.json`, and Settings, About reads it back into a per-network list: installed or not, version, and the download size from the manifest. Nothing installs from that page; components still arrive only when you add or use an account on the network. When the manifest cannot be fetched the page shows sizes as unknown instead of failing.
 
-Publish component archives with `./scripts/publish-components.sh` (CI: `.github/workflows/publish-components.yml` on `v*` tags).
+The archives come from the Shuttle project. `./scripts/publish-components.sh` builds them; Fedchat does not publish its own.
 
 `npm run tauri dev` (any debug build) runs the connector scripts in the repo's `connectors/`, even if an installed build has downloaded scripts into the same data directory.
 
@@ -203,17 +203,9 @@ Artifacts land under `shuttle-app/src-tauri/target/release/bundle/`.
 
 ## CI
 
-`.github/workflows/release.yml` builds on:
+`.github/workflows/ci.yml` runs on every pull request and every push to `main`, on Linux (amd64): interface, Python and Rust tests, a full build with `scripts/build-linux.sh`, the Go connector tests, and checks for leaked secrets, licenses and known flaws. The build is kept for seven days so it can be tried out.
 
-- `ubuntu-latest` (Linux amd64)
-- `ubuntu-24.04-arm` (Linux arm64)
-- `macos-latest` (macOS universal)
-- `windows-latest` (Windows amd64)
-- `windows-11-arm` (Windows arm64)
-
-Tag a release as `v*` to upload bundles as GitHub release assets.
-
-Pushes to **`main`** also run this workflow using the GitHub **`production`** environment (telemetry secrets baked into the binary). Manual runs default to **`testing`**. See [telemetry-events.md](telemetry-events.md).
+`.github/workflows/release.yml` runs when a tag such as `v0.13.0` is pushed. It builds Fedchat for Linux and prepares a draft release. Fedchat has no Windows, macOS or arm64 builds.
 
 ## Prerequisites by OS
 

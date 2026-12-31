@@ -596,7 +596,7 @@
             {#if risk && !relogin && !followUp}
               <p class="warning risk">
                 {risk}
-                <a href="https://smsheese.github.io/shuttle/terms.html#connectors" target="_blank" rel="noreferrer">Terms</a>
+                <a href="https://github.com/DoTuanAnh2k1/fedchat#your-messages" target="_blank" rel="noreferrer">More</a>
               </p>
             {/if}
             {#if selected.id === 'telegram' && !followUp && !needsKeys}

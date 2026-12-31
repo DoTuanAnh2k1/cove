@@ -1,5 +1,5 @@
-# Shuttle ships under AGPL-3.0-or-later plus a commercial license (docs/licensing.md), so every
-# linked crate must be permissive or dual-licensed with a permissive option. Run: cargo deny check
+# The app is AGPL-3.0-or-later (docs/licensing.md), and every linked crate must be compatible with it.
+# Run: cargo deny check
 
 [graph]
 all-features = false

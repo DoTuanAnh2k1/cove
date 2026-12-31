@@ -6,6 +6,8 @@
 
 **Every chat app you use, in one small panel. Press Ctrl+Space, answer, press it again.**
 
+[![CI](https://github.com/DoTuanAnh2k1/fedchat/actions/workflows/ci.yml/badge.svg)](https://github.com/DoTuanAnh2k1/fedchat/actions/workflows/ci.yml) [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue)](LICENSE)
+
 English | [Tiếng Việt](README.vi.md)
 
 </div>
@@ -41,6 +43,21 @@ The name is short for **Federation chat**: separate networks, one place to talk.
 | `Ctrl+2` to `Ctrl+9` | Show one app |
 | `Ctrl+V` | Attach copied pictures or files |
 | `Esc` | Go back |
+
+## What is Shuttle's and what is new
+
+**You install one app: Fedchat.** Shuttle is not a service it logs in to, and you do not need to install it. Fedchat started as a copy of [Shuttle](https://github.com/smsheese/shuttle), an open-source chat app by Mohammed Sheese Sheikh, and was changed from there.
+
+| Part | From Shuttle | New or rewritten in Fedchat |
+| --- | --- | --- |
+| The app | Shared inbox, search, encrypted storage, notifications, forwarding | A panel on the left edge that `Ctrl+Space` shows and hides, number keys, app filter, new look |
+| WhatsApp | The connection | Unchanged |
+| Telegram | The connection | Sending pictures, videos and files; themes; view-once media not kept |
+| Messenger, Instagram | Older connections with a typed password | **Rewritten**: sign in on the network's own page, live messages, themes, and encrypted chats on Messenger |
+| Zalo, WorkAI | None | **New** |
+| Signal, email | The connections | Unchanged, and not tested in Fedchat |
+
+**How it connects:** each network has its own small program on your computer that talks straight to that network. No chat passes through Shuttle or Fedchat servers. Fedchat contacts Shuttle's server only to download the helper programs for some networks, such as WhatsApp and Telegram.
 
 ## Install
 
@@ -127,6 +144,8 @@ More detail: [docs/storage.md](docs/storage.md), [PRIVACY.md](PRIVACY.md), [SECU
 
 ## For developers
 
+Contributions are welcome: [CONTRIBUTING.md](CONTRIBUTING.md) explains how to set up, test and send a change.
+
 The app is Rust ([Tauri 2](https://tauri.app)) with a [Svelte 5](https://svelte.dev) interface. Each network is its own small program (Go or Python) that talks to the app in lines of JSON, so one that crashes does not take the rest down.
 
 ```bash
@@ -142,4 +161,7 @@ Start reading at [docs/overview.md](docs/overview.md). Many documents, folders a
 
 Fedchat is a modified version of **[Shuttle](https://github.com/smsheese/shuttle)** by Mohammed Sheese Sheikh, whose work is the base of all this. It is a separate project, not an official Shuttle build. The networks are reached with [mautrix-meta](https://github.com/mautrix/meta), [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice), [TDLib](https://github.com/tdlib/td) and [zca-go](https://github.com/panoti/zca-go); [ATTRIBUTION.md](ATTRIBUTION.md) lists everything.
 
-License: [AGPL-3.0-or-later](LICENSE).
+Copyright © 2026 [DoTuanAnh2k1](https://github.com/DoTuanAnh2k1) and Fedchat contributors.<br>
+Copyright © 2026 Mohammed Sheese Sheikh and Shuttle contributors.
+
+Free software under the [GNU AGPL-3.0-or-later](LICENSE), without any warranty. If you share a changed version, share its source too.

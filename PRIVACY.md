@@ -17,7 +17,7 @@ We never receive or read any of this.
 
 ## Messaging networks
 
-Shuttle connects to WhatsApp, Telegram, Signal, Messenger, Instagram and email directly from your computer, through local helper programs. Those networks receive and process your messages under their own terms and privacy policies. Shuttle is not affiliated with them. WhatsApp, Signal, Messenger and Instagram access uses unofficial third-party clients, and those networks may restrict, suspend or ban accounts that use one. See [Third-party connectors and your accounts](README.md#third-party-connectors-and-your-accounts).
+Shuttle connects to WhatsApp, Telegram, Signal, Messenger, Instagram and email directly from your computer, through local helper programs. Those networks receive and process your messages under their own terms and privacy policies. Shuttle is not affiliated with them. WhatsApp, Signal, Messenger and Instagram access uses unofficial third-party clients, and those networks may restrict, suspend or ban accounts that use one. See [Third-party connectors and your accounts](README.md#your-messages).
 
 ## Anonymous diagnostics (off by default)
 

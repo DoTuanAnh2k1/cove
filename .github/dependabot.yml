@@ -1,0 +1,18 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories: ['/', '/.github/actions/setup']
+    schedule: { interval: monthly }
+    groups: { actions: { patterns: ['*'] } }
+  - package-ecosystem: npm
+    directory: /shuttle-app
+    schedule: { interval: monthly }
+    groups: { npm: { patterns: ['*'], update-types: [minor, patch] } }
+  - package-ecosystem: cargo
+    directory: /shuttle-app/src-tauri
+    schedule: { interval: monthly }
+    groups: { cargo: { patterns: ['*'], update-types: [minor, patch] } }
+  - package-ecosystem: gomod
+    directories: [/connectors/messenger, /connectors/instagram, /connectors/zalo]
+    schedule: { interval: monthly }
+    groups: { go: { patterns: ['*'] } }

@@ -1,6 +1,6 @@
 # Third-party notices
 
-Shuttle itself is AGPL-3.0-or-later (see `licenses/Shuttle-AGPL-3.0.txt`, or `LICENSE` in the source tree). This file carries the notices that the licenses of the encryption code Shuttle links or ships require. Every license below is permissive, is compatible with the AGPL-3.0-or-later, and allows Shuttle to be relicensed under its commercial license (see `docs/licensing.md`). Nothing here is GPL-only, LGPL-only, AGPL, SSPL, BUSL or proprietary. The signal-cli (GPL-3.0) text ships separately as `licenses/signal-cli-GPL-3.0.txt`. Other connector backends are listed in `ATTRIBUTION.md`.
+Shuttle itself is AGPL-3.0-or-later (see `licenses/Shuttle-AGPL-3.0.txt`, or `LICENSE` in the source tree). This file carries the notices that the licenses of the encryption code Shuttle links or ships require. Every license below is permissive, is compatible with the AGPL-3.0-or-later. Nothing here is GPL-only, LGPL-only, AGPL, SSPL, BUSL or proprietary. The signal-cli (GPL-3.0) text ships separately as `licenses/signal-cli-GPL-3.0.txt`. Other connector backends are listed in `ATTRIBUTION.md`.
 
 ## Native email connector
 

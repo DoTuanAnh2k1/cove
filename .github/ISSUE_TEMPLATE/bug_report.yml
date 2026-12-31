@@ -1,26 +1,26 @@
 name: Bug report
-description: Something in Shuttle does not work
+description: Something in Fedchat does not work
 labels: [bug]
 body:
   - type: input
     id: version
     attributes:
-      label: Shuttle version
-      description: Settings → About, or the installer file name
+      label: Fedchat version
+      description: Settings → About, or the git commit
     validations:
       required: true
   - type: dropdown
     id: os
     attributes:
       label: Operating system
-      options: [Linux, Windows, macOS (Apple Silicon), macOS (Intel)]
+      options: [Linux (GNOME), Linux (other desktop), Windows, macOS]
     validations:
       required: true
   - type: input
     id: network
     attributes:
       label: Network
-      description: WhatsApp, Telegram, Signal, ...
+      description: Messenger, WhatsApp, Telegram, Zalo, Instagram, WorkAI
   - type: textarea
     id: steps
     attributes:

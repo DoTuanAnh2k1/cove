@@ -11,4 +11,4 @@ body:
   - type: textarea
     id: idea
     attributes:
-      label: What would you like Shuttle to do?
+      label: What would you like Fedchat to do?

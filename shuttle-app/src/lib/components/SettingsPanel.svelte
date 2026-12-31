@@ -252,7 +252,7 @@
     target.querySelector<HTMLElement>('input, select, button')?.focus({ preventScroll: true });
   }
 
-  const FEEDBACK_FORM_URL = 'https://forms.tfs.qa/forms/contact-form-xj6nhk';
+  const FEEDBACK_FORM_URL = 'https://github.com/DoTuanAnh2k1/fedchat/issues/new/choose';
   let installationId = $state('');
 
   // ---- About ---------------------------------------------------------------------------
@@ -1519,7 +1519,7 @@
           <h2>Diagnostics</h2>
           <p class="about-lead">
             A local snapshot of Fedchat and this computer for bug reports. Nothing is uploaded. Use the copy buttons,
-            then paste the report into the feedback form so we can see what Fedchat is running on.
+            then paste the report into your GitHub issue so we can see what Fedchat is running on.
           </p>
           <div class="diag-actions">
             <button
@@ -1829,16 +1829,15 @@
         <section>
           <h2>About Fedchat</h2>
           <p class="about-lead">
-            Fedchat is a local-first unified messaging desktop app. One inbox for WhatsApp, Telegram, Signal, Messenger,
-            Instagram, and email — on your machine, not in the cloud.
+            Fedchat is a local-first unified messaging desktop app. One inbox for Messenger, WhatsApp, Telegram, Zalo,
+            Instagram and WorkAI, on your machine and not in the cloud.
           </p>
           <p class="hint about-license">{SHUTTLE_LICENSE.summary}</p>
           <p class="hint">
             Fedchat is a modified version of
-            <button type="button" class="linkish" onclick={() => openLink(SHUTTLE_LICENSE.sourceUrl)}>Shuttle</button>, created by
-            <button type="button" class="linkish" onclick={() => openLink('https://shee.se')}>Sheese Sheikh</button>
-            ·
-            <button type="button" class="linkish" onclick={() => openLink('https://github.com/smsheese')}>GitHub</button>
+            <button type="button" class="linkish" onclick={() => openLink('https://github.com/smsheese/shuttle')}>Shuttle</button>, created by
+            <button type="button" class="linkish" onclick={() => openLink('https://shee.se')}>Sheese Sheikh</button>.
+            <button type="button" class="linkish" onclick={() => openLink(SHUTTLE_LICENSE.sourceUrl)}>Fedchat source code</button>
           </p>
 
           <div class="about-card version-card">
@@ -1896,12 +1895,12 @@
         <section>
           <h2>Feedback</h2>
           <p class="hint">
-            Found a bug or have an idea? The form lives on forms.tfs.qa and does not allow itself to be shown inside
-            another app, so Fedchat opens it in your browser. Nothing about your chats goes with it.
+            Found a bug or have an idea? Tell us on GitHub. The page opens in your browser, everyone can read what you
+            write there, and nothing about your chats goes with it.
           </p>
           <div class="feedback-actions">
             <button type="button" class="apply-theme-btn" onclick={() => void openLink(FEEDBACK_FORM_URL)}>
-              Open the feedback form
+              Open GitHub
             </button>
             <button type="button" class="tiny" onclick={() => void copyDiagnostics()}>
               {aboutDiagnosticsCopied ? 'Copied' : 'Copy system details'}
@@ -1912,7 +1911,7 @@
           </div>
           <p class="hint">
             Copies the system report from <strong>Settings → Diagnostics</strong>: app version, OS, hardware, storage,
-            account counts and installed components, without private data. Paste it into the form so we know what to
+            account counts and installed components, without private data. Paste it into the report so we know what to
             reproduce.
           </p>
         </section>

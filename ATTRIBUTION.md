@@ -1,16 +1,16 @@
 # Attribution
 
-Shuttle’s own source (the Tauri/Svelte app, Rust core, and Python connector wrappers) is licensed under the [GNU AGPL-3.0-or-later](LICENSE). A [commercial license](COMMERCIAL-LICENSE.md) is available.
+Shuttle’s own source (the Tauri/Svelte app, Rust core, and Python connector wrappers) is licensed under the [GNU AGPL-3.0-or-later](LICENSE), and so are the changes that make it Fedchat. [NOTICE](NOTICE) names the copyright holders. Below, "Shuttle" also means Fedchat, unless it says otherwise.
 
 This file credits the third-party software Shuttle talks to or optionally downloads. Those components keep their own licenses. Shuttle does **not** relicense them.
 
 The installer ships only Shuttle itself plus license texts. Connector helpers (**signal-cli** (GPL-3.0), GOWA, TDLib `tdjson` and an embedded CPython runtime) are published as separate components on Shuttle's GitHub release and downloaded on demand when you add an account. Whoever hosts or redistributes those component files must satisfy their licenses; license texts ship in the app bundle under `licenses/` and in Settings → Attributions.
 
-The Shuttle name and logo (`shuttle-logov1.1.*`, `shuttle-app/static/shuttle-logo.*`) are not licensed under the AGPL for use as a brand; see [docs/licensing.md](docs/licensing.md#name-and-logo).
+The Shuttle name and logo (`shuttle-logov1.1.*`, `shuttle-app/static/shuttle-logo.*`) are not licensed under the AGPL for use as a brand; see [docs/licensing.md](docs/licensing.md#names-and-logos).
 
 Network names and logos (WhatsApp, Telegram, Signal, Messenger, Instagram, Facebook, and others) are trademarks of their respective owners. Shuttle is an independent project and is not affiliated with, endorsed by, or sponsored by those companies.
 
-A network may limit, suspend or ban accounts that use third-party connectors. You connect accounts at your own risk; see [Third-party connectors and your accounts](README.md#third-party-connectors-and-your-accounts).
+A network may limit, suspend or ban accounts that use third-party connectors. You connect accounts at your own risk; see [Third-party connectors and your accounts](README.md#your-messages).
 
 ## Connector backends
 
@@ -110,7 +110,7 @@ cd shuttle-app/src-tauri && cargo license
 
 ## Notices that apply when redistributing
 
-1. Include this file and [LICENSE](LICENSE) with source and binary distributions of Shuttle itself.
+1. Include this file, [NOTICE](NOTICE) and [LICENSE](LICENSE) with source and binary distributions of Shuttle itself.
 2. If you ship GOWA, tdjson, signal-cli, mautrix-meta, or zca-go, include their license texts as well. Ship [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) with every Shuttle app build and with the patched GOWA package: it carries the SQLite3 Multiple Ciphers, SQLCipher, LibTomCrypt and OpenSSL notices.
 3. **Shuttle (AGPL-3.0-or-later):** keep the copyright and license notice and offer the corresponding source. See [docs/licensing.md](docs/licensing.md).
 4. **signal-cli (GPL-3.0):** published as a downloadable component; include GPL text and source availability as above.

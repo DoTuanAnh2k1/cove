@@ -8,7 +8,7 @@ Product landing page and contributor setup live in the [root README](../README.m
 | [core.md](core.md) | Rust core, SQLite model, connector protocol, Tauri commands |
 | [storage.md](storage.md) | On-disk layout, keyring, security guarantees and gaps |
 | [platforms.md](platforms.md) | Windows / Linux / macOS, amd64 + arm64, packaging and CI |
-| [licensing.md](licensing.md) | AGPL-3.0 and commercial licensing intent, third-party connector licenses |
+| [licensing.md](licensing.md) | Whose code it is, the AGPL-3.0, and the licenses of other parts |
 | [roadmap.md](roadmap.md) | Landed tracks, Ferdium resource bar, daily-driver QoL |
 | [email.md](email.md) | Email providers, sign-in, sync and sidecar distribution |
 | [calendar.md](calendar.md) | The calendar as built: Google sign-in setup, sync, chat layer |

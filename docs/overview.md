@@ -1,4 +1,6 @@
-# Shuttle overview
+# Overview
+
+> Written for Shuttle, which Fedchat is based on, and still correct for the parts both share. What differs: [What is Shuttle's and what is new](../README.md#what-is-shuttles-and-what-is-new).
 
 Shuttle is a **lightweight, local-first desktop messaging app**: one inbox for several networks, with data and sessions on this machine. There is no Shuttle cloud and no Shuttle account.
 
@@ -16,8 +18,8 @@ This document is the current architecture. For the public pitch and integrator t
 - **Channel-agnostic core.** The UI and SQLite schema do not know WhatsApp vs Telegram. A new network is a new sidecar, not a fork of the inbox.
 - **Connectors are processes.** Sidecars speak newline-delimited JSON on stdin/stdout. The WebView never talks to networks or the filesystem.
 - **Credentials stay out of SQLite and the UI.** OS keyring first; mode `0600` file fallback. Backup/restore must keep that split.
-- **Unofficial APIs stay marked.** WhatsApp (GOWA), Signal (`signal-cli`), Messenger and Instagram (mautrix-meta) and Zalo (zca-go) are optional and easy to disable. They may conflict with those networks’ terms of service, and a network may suspend accounts that use them ([account risk](../README.md#third-party-connectors-and-your-accounts)).
-- **Copyleft on Shuttle, and helpers keep their own terms.** The app is AGPL-3.0-or-later with a separate commercial license. GOWA, TDLib, signal-cli, and Python libraries keep their own licenses ([licensing.md](licensing.md)).
+- **Unofficial APIs stay marked.** WhatsApp (GOWA), Signal (`signal-cli`), Messenger and Instagram (mautrix-meta) and Zalo (zca-go) are optional and easy to disable. They may conflict with those networks’ terms of service, and a network may suspend accounts that use them ([account risk](../README.md#your-messages)).
+- **Copyleft on Shuttle, and helpers keep their own terms.** The app is AGPL-3.0-or-later. GOWA, TDLib, signal-cli, and Python libraries keep their own licenses ([licensing.md](licensing.md)).
 
 ## Stack
 

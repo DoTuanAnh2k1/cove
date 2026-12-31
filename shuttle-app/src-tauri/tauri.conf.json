@@ -37,12 +37,12 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "publisher": "Sheese Sheikh",
-    "homepage": "https://shee.se",
-    "copyright": "Copyright © 2026 Sheese Sheikh.",
+    "publisher": "Fedchat contributors",
+    "homepage": "https://github.com/DoTuanAnh2k1/fedchat",
+    "copyright": "Copyright © 2026 DoTuanAnh2k1 and Fedchat contributors, © 2026 Mohammed Sheese Sheikh and Shuttle contributors.",
     "category": "SocialNetworking",
     "shortDescription": "Local-first unified messaging for your desktop",
-    "longDescription": "Fedchat is a local-first unified messaging desktop app. One inbox for WhatsApp, Telegram, Signal, Messenger, Instagram, and email — on your machine, not in the cloud.\n\nCreated by Sheese Sheikh (https://shee.se, github.com/smsheese).",
+    "longDescription": "Fedchat is a local-first unified messaging desktop app. One inbox for Messenger, WhatsApp, Telegram, Zalo, Instagram and WorkAI, on your machine and not in the cloud.\n\nBased on Shuttle by Sheese Sheikh (https://shee.se, github.com/smsheese/shuttle).",
     "icon": [
       "icons/icon.png",
       "icons/icon.icns",
@@ -55,6 +55,7 @@
     "resources": {
       "../../third-party/licenses/signal-cli-GPL-3.0.txt": "licenses/signal-cli-GPL-3.0.txt",
       "../../LICENSE": "licenses/Shuttle-AGPL-3.0.txt",
+      "../../NOTICE": "NOTICE",
       "../../ATTRIBUTION.md": "ATTRIBUTION.md",
       "../../THIRD-PARTY-NOTICES.md": "THIRD-PARTY-NOTICES.md"
     },

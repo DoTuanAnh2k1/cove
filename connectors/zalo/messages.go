@@ -11,9 +11,9 @@ import (
 )
 
 const (
-	someone     = "Zalo user"
-	someGroup   = "Group chat"
-	groupPrefix = "g:"
+	someone      = "Zalo user"
+	someGroup    = "Group chat"
+	groupPrefix  = "g:"
 	lookUpAtOnce = 50
 )
 

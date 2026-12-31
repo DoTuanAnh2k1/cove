@@ -6,6 +6,8 @@
 
 **Mọi app nhắn tin gom vào một cửa sổ nhỏ. Bấm Ctrl+Space, trả lời, bấm lần nữa là xong.**
 
+[![CI](https://github.com/DoTuanAnh2k1/fedchat/actions/workflows/ci.yml/badge.svg)](https://github.com/DoTuanAnh2k1/fedchat/actions/workflows/ci.yml) [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue)](LICENSE)
+
 [English](README.md) | Tiếng Việt
 
 </div>
@@ -41,6 +43,21 @@ Fedchat là viết tắt của **Federation chat**: nhiều mạng riêng, trò 
 | `Ctrl+2` đến `Ctrl+9` | Xem riêng một app |
 | `Ctrl+V` | Đính kèm ảnh hoặc file vừa copy |
 | `Esc` | Quay lại |
+
+## Phần nào của Shuttle, phần nào làm mới
+
+**Bạn chỉ cài một app là Fedchat.** Shuttle không phải dịch vụ mà Fedchat đăng nhập vào, và bạn không cần cài nó. Fedchat bắt đầu từ mã nguồn của [Shuttle](https://github.com/smsheese/shuttle), một app chat mã nguồn mở của Mohammed Sheese Sheikh, rồi được sửa tiếp từ đó.
+
+| Phần | Có sẵn từ Shuttle | Làm mới hoặc viết lại trong Fedchat |
+| --- | --- | --- |
+| Ứng dụng | Hộp thư chung, tìm kiếm, lưu trữ mã hóa, thông báo, chuyển tiếp | Cửa sổ bên trái màn hình bật tắt bằng `Ctrl+Space`, phím số, lọc theo app, giao diện mới |
+| WhatsApp | Phần kết nối | Giữ nguyên |
+| Telegram | Phần kết nối | Gửi ảnh, video, file; theme; không lưu ảnh và video xem một lần |
+| Messenger, Instagram | Kết nối kiểu cũ, phải gõ mật khẩu vào app | **Viết lại**: đăng nhập trên trang của chính mạng đó, nhận tin tức thời, theme, và chat mã hóa trên Messenger |
+| Zalo, WorkAI | Không có | **Làm mới** |
+| Signal, email | Phần kết nối | Giữ nguyên, chưa thử trong Fedchat |
+
+**Cách kết nối:** mỗi mạng có một chương trình nhỏ riêng chạy trên máy bạn và nói chuyện thẳng với mạng đó. Không tin nhắn nào đi qua máy chủ của Shuttle hay Fedchat. Fedchat chỉ liên hệ máy chủ của Shuttle để tải chương trình phụ cho một số mạng như WhatsApp và Telegram.
 
 ## Cài đặt
 
@@ -127,6 +144,8 @@ Chi tiết hơn (tiếng Anh): [docs/storage.md](docs/storage.md), [PRIVACY.md](
 
 ## Dành cho lập trình viên
 
+Rất hoan nghênh bạn đóng góp: [CONTRIBUTING.md](CONTRIBUTING.md) (tiếng Anh) hướng dẫn cách cài, chạy test và gửi thay đổi.
+
 App viết bằng Rust ([Tauri 2](https://tauri.app)), giao diện [Svelte 5](https://svelte.dev). Mỗi mạng là một chương trình nhỏ riêng (Go hoặc Python) trao đổi với app bằng từng dòng JSON, nên một cái hỏng không kéo theo cái khác.
 
 ```bash
@@ -142,4 +161,7 @@ Nên đọc [docs/overview.md](docs/overview.md) trước. Nhiều tài liệu, 
 
 Fedchat là bản sửa đổi từ **[Shuttle](https://github.com/smsheese/shuttle)** của Mohammed Sheese Sheikh, nền tảng của toàn bộ dự án này. Đây là dự án riêng, không phải bản Shuttle chính thức. Việc kết nối tới các mạng dùng [mautrix-meta](https://github.com/mautrix/meta), [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice), [TDLib](https://github.com/tdlib/td) và [zca-go](https://github.com/panoti/zca-go); danh sách đầy đủ ở [ATTRIBUTION.md](ATTRIBUTION.md).
 
-Giấy phép: [AGPL-3.0-or-later](LICENSE).
+Bản quyền © 2026 [DoTuanAnh2k1](https://github.com/DoTuanAnh2k1) và những người đóng góp cho Fedchat.<br>
+Bản quyền © 2026 Mohammed Sheese Sheikh và những người đóng góp cho Shuttle.
+
+Phần mềm tự do theo giấy phép [GNU AGPL-3.0-or-later](LICENSE), không kèm bảo hành. Nếu bạn chia sẻ bản đã sửa, hãy chia sẻ cả mã nguồn.

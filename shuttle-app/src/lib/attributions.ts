@@ -12,12 +12,12 @@ export interface AttributionSection {
 }
 
 export const SHUTTLE_LICENSE = {
-  name: 'Shuttle',
+  name: 'Fedchat',
   license: 'AGPL-3.0-or-later',
-  url: 'https://github.com/smsheese/shuttle/blob/main/LICENSE',
+  url: 'https://github.com/DoTuanAnh2k1/fedchat/blob/main/LICENSE',
   summary:
-    'Shuttle is free and open source under the GNU AGPL v3 or later. A separate commercial license is available for products that cannot meet the AGPL terms.',
-  sourceUrl: 'https://github.com/smsheese/shuttle',
+    '© 2026 DoTuanAnh2k1 and Fedchat contributors, © 2026 Mohammed Sheese Sheikh and Shuttle contributors. Free software under the GNU AGPL v3 or later, without any warranty.',
+  sourceUrl: 'https://github.com/DoTuanAnh2k1/fedchat',
 } as const;
 
 export const ATTRIBUTION_SECTIONS: AttributionSection[] = [
@@ -95,7 +95,7 @@ export const ATTRIBUTION_SECTIONS: AttributionSection[] = [
         name: 'Rust ecosystem',
         role: 'Core app (rusqlite, tokio, serde, keyring, age, notify-rust, …)',
         license: 'MIT, Apache-2.0, BSD, ISC, Zlib, MPL-2.0 and others (per crate)',
-        url: 'https://github.com/smsheese/shuttle',
+        url: 'https://github.com/DoTuanAnh2k1/fedchat',
         notes: 'Full crate list in shuttle-app/src-tauri/Cargo.lock',
       },
       {

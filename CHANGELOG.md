@@ -10,6 +10,7 @@ Versions **0.0.1–0.0.9** reconstruct the development history from Cursor agent
 ## [Unreleased]
 
 ### Added
+- Bug reports and ideas go to the Fedchat repository on GitHub; **Settings → About** names everyone who holds the copyright.
 - Logs of the Messenger and Instagram libraries no longer include the server data attached to them.
 - Zalo asks your phone to send its recent messages once after signing in, not at every reconnect.
 - View-once photos, videos and voice messages on Telegram are no longer kept: the chat shows a note to open them on the phone.
