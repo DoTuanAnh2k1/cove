@@ -48,12 +48,12 @@ jobs:
       - uses: ./.github/actions/setup
       - run: ./scripts/build-installer.sh
       - name: App tests for this system
-        working-directory: shuttle-app/src-tauri
-        run: |
-          cargo test --release --locked --lib --features tauri/custom-protocol -- hotkey components:: whatsapp_mutes::
+        run: ./scripts/test-app.sh
       - name: Go connector tests
+        if: ${{ !cancelled() }}
         run: ./scripts/test-connectors.sh
       - name: The app starts and stays up
+        if: ${{ !cancelled() }}
         run: ./scripts/smoke-test.sh
       - uses: actions/upload-artifact@v7
         with:
