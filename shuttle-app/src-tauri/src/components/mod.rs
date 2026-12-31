@@ -1469,7 +1469,7 @@ mod tests {
         );
         let registry = components.registry.lock();
         let record = registry.components.get("native:gowa").expect("adopted");
-        assert_eq!(record.path, file.to_string_lossy());
+        assert_eq!(Path::new(&record.path), file); // Windows takes either slash
         assert_eq!(record.payload_sha256.as_deref(), Some(payload.as_str()));
         assert_eq!(record.sha256.as_deref(), Some("archive-sha"));
     }

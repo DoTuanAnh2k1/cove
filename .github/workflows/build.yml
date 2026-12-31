@@ -50,7 +50,7 @@ jobs:
       - name: App tests for this system
         working-directory: shuttle-app/src-tauri
         run: |
-          cargo test --release --locked --lib --features tauri/custom-protocol -- hotkey components::
+          cargo test --release --locked --lib --features tauri/custom-protocol -- hotkey components:: whatsapp_mutes::
       - name: Go connector tests
         run: ./scripts/test-connectors.sh
       - name: The app starts and stays up
