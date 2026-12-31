@@ -838,6 +838,53 @@ class PinnedTests(unittest.TestCase):
         self.assertEqual(len(self.pinned_flags()), 1)
 
 
+class MutedTests(unittest.TestCase):
+    """Chats muted on Telegram raise no notification here either."""
+
+    def setUp(self):
+        self.out: list[dict] = []
+        patcher = mock.patch.object(shuttle_ipc, "send", side_effect=self.out.append)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.session, self.td = make_session({})
+        self.session._muted_path.unlink(missing_ok=True)
+        self.session._muted = set()
+        self.addCleanup(self.session._muted_path.unlink, missing_ok=True)
+
+    def chat(self, settings: dict, kind: str = "chatTypePrivate") -> None:
+        position = {"list": {"@type": "chatListMain"}, "order": "5"}
+        self.session._handle({"@type": "updateNewChat", "chat": {
+            "id": 7, "title": "A", "type": {"@type": kind}, "positions": [position], "notification_settings": settings}})
+
+    def told(self) -> list:
+        return [m["payload"]["muted"] for m in self.out if m.get("kind", m.get("event")) == "chat.muted"]
+
+    def test_a_muted_chat_is_told_once_and_again_when_it_changes(self):
+        self.chat({"use_default_mute_for": False, "mute_for": 1000})
+        self.chat({"use_default_mute_for": False, "mute_for": 900})
+        self.assertEqual(self.told(), [True])
+        self.assertEqual(self.session._load_muted(), {"7"})
+        self.session._handle({"@type": "updateChatNotificationSettings", "chat_id": 7,
+                              "notification_settings": {"use_default_mute_for": False, "mute_for": 0}})
+        self.assertEqual(self.told(), [True, False])
+
+    def test_a_chat_that_was_never_muted_says_nothing(self):
+        self.chat({"use_default_mute_for": False, "mute_for": 0})
+        self.assertEqual(self.told(), [])
+
+    def test_a_kind_of_chat_muted_as_a_whole_mutes_its_chats(self):
+        self.chat({"use_default_mute_for": True, "mute_for": 0}, "chatTypeBasicGroup")
+        self.assertEqual(self.told(), [])
+        private = "notificationSettingsScopePrivateChats"
+        self.session._handle({"@type": "scopeNotificationSettings", "mute_for": 99, "@extra": {"scope": private}})
+        self.assertEqual(self.told(), [])
+        groups = {"@type": "notificationSettingsScopeGroupChats"}
+        for mute_for in (99, 0):
+            self.session._handle({"@type": "updateScopeNotificationSettings", "scope": groups,
+                                  "notification_settings": {"mute_for": mute_for}})
+        self.assertEqual(self.told(), [True, False])
+
+
 class LookTests(unittest.TestCase):
     """The wallpaper and theme a chat has on Telegram."""
 

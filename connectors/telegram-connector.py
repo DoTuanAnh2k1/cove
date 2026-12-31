@@ -60,6 +60,12 @@ SESSION_ALERT_MESSAGE = (
 HISTORY_PAGE = 100
 HISTORY_CAP = 100
 HISTORY_MORE = 200
+# Where Telegram keeps the default notification setting of each kind of chat.
+NOTIFY_SCOPES = {
+    "direct": "notificationSettingsScopePrivateChats",
+    "group": "notificationSettingsScopeGroupChats",
+    "channel": "notificationSettingsScopeChannelChats",
+}
 # Rounds of `loadChats` per folder (100 chats each) before the folder is read as it stands.
 FOLDER_LOAD_ROUNDS = 30
 # This many of the newest chats are read before the rest of the chat list is even loaded.
@@ -1186,6 +1192,12 @@ class TelegramSession:
         self._emoji_themes: dict[str, dict[str, Any]] = {}
         self._looks_path = self.dir / "looks.json"
         self._looks: dict[str, Any] = self._load_looks()
+        # How each chat is muted on Telegram, how each kind of chat is by default, and the chats the
+        # app was last told are muted, kept between runs.
+        self._notify: dict[int, dict[str, Any]] = {}
+        self._notify_default: dict[str, bool] = {}
+        self._muted_path = self.dir / "muted.json"
+        self._muted: set[str] = self._load_muted()
         self._calls = CallRegistry(self)
 
     def start(self) -> None:
@@ -1366,6 +1378,14 @@ class TelegramSession:
                 self._on_chat_photo(int(chat_id), photo)
         elif extra == "updateChatBackground":
             self._on_look(event.get("chat_id"), self._backgrounds, event.get("background"))
+        elif extra == "updateChatNotificationSettings":
+            if event.get("chat_id") is not None:
+                self._notify[int(event["chat_id"])] = event.get("notification_settings") or {}
+                self._tell_muted(int(event["chat_id"]))
+        elif extra == "updateScopeNotificationSettings":
+            self._on_notify_default((event.get("scope") or {}).get("@type"), event.get("notification_settings"))
+        elif extra == "scopeNotificationSettings":
+            self._on_notify_default(tag.get("scope") if isinstance(tag, dict) else None, event)
         elif extra == "updateChatTheme":
             self._on_look(event.get("chat_id"), self._themes, event.get("theme"))
         elif extra == "updateEmojiChatThemes":
@@ -1534,6 +1554,10 @@ class TelegramSession:
         emit_event(self.account_id, "account.connected", {})
         assert self.td
         self.td.send({"@type": "getMe"})
+        for scope in NOTIFY_SCOPES.values():
+            self.td.send(
+                {"@type": "getScopeNotificationSettings", "scope": {"@type": scope}, "@extra": {"scope": scope}}
+            )
         self.td.send(
             {
                 "@type": "loadChats",
@@ -1840,6 +1864,9 @@ class TelegramSession:
         self._backgrounds[cid] = chat.get("background")
         self._themes[cid] = chat.get("theme")
         self._tell_look(cid)
+        if isinstance(chat.get("notification_settings"), dict):
+            self._notify[cid] = chat["notification_settings"]
+        self._tell_muted(cid)
         self._queue_history(cid, last)
 
     def _queue_history(self, chat_id: int, last: dict[str, Any]) -> None:
@@ -2072,6 +2099,46 @@ class TelegramSession:
         except (OSError, ValueError):
             return {}
         return looks if isinstance(looks, dict) else {}
+
+    def _load_muted(self) -> set[str]:
+        try:
+            return {str(c) for c in json.loads(self._muted_path.read_text("utf-8"))}
+        except (OSError, ValueError, TypeError):
+            return set()
+
+    def _on_notify_default(self, scope: Any, settings: Any) -> None:
+        if not scope or not isinstance(settings, dict):
+            return
+        self._notify_default[str(scope)] = int(settings.get("mute_for") or 0) > 0
+        for chat_id in list(self._notify):
+            self._tell_muted(chat_id)
+
+    def _tell_muted(self, chat_id: int) -> None:
+        """Pass on a change made on Telegram. A chat muted only in this app is left as it is.
+
+        TDLib reports the settings again when a mute with an end runs out.
+        """
+        settings = self._notify.get(chat_id)
+        if settings is None or chat_id not in self._chats_emitted:
+            return
+        if settings.get("use_default_mute_for"):
+            kind = self._chat_facts.get(chat_id, {}).get("conversation_type")
+            muted = self._notify_default.get(NOTIFY_SCOPES.get(kind, ""))
+            if muted is None:
+                return
+        else:
+            muted = int(settings.get("mute_for") or 0) > 0
+        key = str(chat_id)
+        if muted == (key in self._muted):
+            return
+        (self._muted.add if muted else self._muted.discard)(key)
+        emit_event(self.account_id, "chat.muted", {"remote_id": key, "muted": muted})
+        try:
+            part = self._muted_path.with_suffix(".part")
+            part.write_text(json.dumps(sorted(self._muted)), "utf-8")
+            part.replace(self._muted_path)
+        except OSError as e:
+            log(CONNECTOR_ID, f"muted chats: {e}")
 
     def _on_look(self, chat_id: Any, looks: dict[int, Any], look: Any) -> None:
         if chat_id is None:
