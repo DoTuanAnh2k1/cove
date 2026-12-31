@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Starts the program built by build-installer.sh and checks that it is still running after 20
+# Installs what build-installer.sh made, starts it, and checks that it is still running after 20
 # seconds, and that each connector beside it can start. For CI only: it uses the real data folder.
 set -euo pipefail
 [ -n "${CI:-}" ] || { echo "This is for CI: it would open your own Fedchat data." >&2; exit 1; }
@@ -15,7 +15,12 @@ case "$(uname -s)" in
       echo "$(basename "$program") needs macOS $(vtool -show-build "$program" | awk '$1 == "minos" { print $2 }')"
     done
     ;;
-  *) dir="target/release"; exe=.exe; data="$(cygpath -u "$APPDATA")/shuttle" ;;
+  *)
+    # Install it without questions, as the setup program does for one person.
+    MSYS2_ARG_CONV_EXCL='*' target/release/bundle/nsis/*-setup.exe /S
+    dir="$(cygpath -u "$LOCALAPPDATA")/Fedchat"; exe=.exe; data="$(cygpath -u "$APPDATA")/shuttle"
+    ls -l "$dir"
+    ;;
 esac
 ls -l "$dir" | grep -iE 'fedchat|hop-thu'
 for name in messenger instagram zalo; do

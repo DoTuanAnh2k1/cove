@@ -55,6 +55,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: ./scripts/smoke-test.sh
       - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
         with:
           name: ${{ matrix.id }}
           path: |
