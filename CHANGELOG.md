@@ -11,7 +11,7 @@ Fedchat is based on Shuttle 0.12.0. What happened before that is in [docs/shuttl
 The first release of Fedchat, based on Shuttle 0.12.0.
 
 ### Added
-- Builds for macOS and Windows, with a global shortcut and starting with the system. They are not tested by hand yet.
+- Builds for macOS (Apple silicon) and Windows, with a global shortcut and starting with the system. They are not tested by hand yet.
 - Bug reports and ideas go to the Fedchat repository on GitHub; **Settings → About** names everyone who holds the copyright.
 - Logs of the Messenger and Instagram libraries no longer include the server data attached to them.
 - Zalo asks your phone to send its recent messages once after signing in, not at every reconnect.

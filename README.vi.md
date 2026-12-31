@@ -39,7 +39,7 @@ tar xzf fedchat-*-linux-x86_64.tar.gz -C ~/.local/opt/fedchat --strip-components
 ~/.local/opt/fedchat/hop-thu
 ```
 
-**macOS** 13 trở lên (bản thử): mở file `.dmg` rồi kéo Fedchat vào Applications. Lần đầu, cho phép app ở **System Settings → Privacy & Security → Open Anyway**.
+**macOS** 13 trở lên, chip Apple (bản thử): mở file `.dmg` rồi kéo Fedchat vào Applications. Lần đầu, cho phép app ở **System Settings → Privacy & Security → Open Anyway**.
 
 **Windows** (bản thử): chạy file `-setup.exe`. Nếu Windows cảnh báo, chọn **More info → Run anyway**.
 

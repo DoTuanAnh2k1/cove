@@ -36,7 +36,6 @@ jobs:
       matrix:
         include:
           - { name: macOS Apple silicon, id: macos-arm64, os: macos-latest }
-          - { name: macOS Intel, id: macos-x86_64, os: macos-15-intel }
           - { name: Windows x86_64, id: windows-x86_64, os: windows-latest }
     runs-on: ${{ matrix.os }}
     defaults:
