@@ -61,9 +61,21 @@ Fedchat là viết tắt của **Federation chat**: nhiều mạng riêng, trò 
 
 ## Cài đặt
 
-Fedchat được làm và dùng hằng ngày trên **Ubuntu với GNOME** (Wayland). Các bản Linux khác chắc cũng chạy được, nhưng bạn phải tự gán phím tắt cho lệnh `hop-thu --toggle`. Mã nguồn gốc có hỗ trợ Windows và macOS, còn Fedchat thì chưa thử trên đó. Hiện chưa có bản tải sẵn nên bạn cần tự build một lần.
+Fedchat được làm và dùng hằng ngày trên **Ubuntu với GNOME** (Wayland). Các bản Linux khác chắc cũng chạy được, nhưng bạn phải tự gán phím tắt cho lệnh `hop-thu --toggle`. Mã nguồn gốc có hỗ trợ Windows và macOS, còn Fedchat thì chưa thử trên đó.
 
-**1. Cài công cụ**
+**1. Tải app**
+
+Tải file `.tar.gz` và `SHA256SUMS` ở [bản phát hành mới nhất](https://github.com/DoTuanAnh2k1/fedchat/releases/latest). Bản này dành cho máy Intel hoặc AMD 64-bit chạy Ubuntu 24.04 trở lên. Mở terminal ở thư mục vừa tải về:
+
+```bash
+sudo apt install libwebkit2gtk-4.1-0 libayatana-appindicator3-1 libxdo3 gnome-keyring python3 ffmpeg
+sha256sum -c SHA256SUMS
+mkdir -p ~/.local/opt/fedchat
+tar xzf fedchat-*-linux-x86_64.tar.gz -C ~/.local/opt/fedchat --strip-components=1
+```
+
+<details>
+<summary>Hoặc tự build</summary>
 
 ```bash
 sudo apt install git build-essential pkg-config perl python3 ffmpeg \
@@ -74,15 +86,15 @@ sudo apt install git build-essential pkg-config perl python3 ffmpeg \
 
 Cần thêm [Rust](https://rustup.rs), [Node.js](https://nodejs.org) 20 trở lên và [Go](https://go.dev/dl/) 1.26 trở lên.
 
-**2. Build**
-
 ```bash
 git clone https://github.com/DoTuanAnh2k1/fedchat.git
 cd fedchat
 ./scripts/build-linux.sh ~/.local/opt/fedchat
 ```
 
-**3. Chạy**
+</details>
+
+**2. Chạy**
 
 ```bash
 ~/.local/opt/fedchat/hop-thu
@@ -90,7 +102,7 @@ cd fedchat
 
 Lần chạy đầu, Fedchat tự thêm mình vào menu ứng dụng, đặt phím `Ctrl+Space` và tự chạy ẩn mỗi khi bạn đăng nhập máy. Hai mục sau đổi được trong **Settings → Keyboard**. Để cả bốn chương trình chung một thư mục, vì mỗi chương trình còn lại phụ trách một mạng.
 
-**4. Thêm tài khoản** trong **Settings → Accounts → Add account**
+**3. Thêm tài khoản** trong **Settings → Accounts → Add account**
 
 | App | Cách đăng nhập |
 | --- | --- |
@@ -100,7 +112,7 @@ Lần chạy đầu, Fedchat tự thêm mình vào menu ứng dụng, đặt ph�
 
 WhatsApp và Telegram cần thêm một chương trình phụ. Fedchat tải về lúc bạn thêm tài khoản, từ máy chủ của dự án Shuttle, và đối chiếu mã SHA-256.
 
-**Cập nhật:** chạy `git pull`, làm lại bước 2, rồi thoát và mở lại Fedchat. **Gỡ:** xóa `~/.local/opt/fedchat` và `~/.local/share/shuttle`. Thư mục thứ hai chứa tin nhắn và phiên đăng nhập của bạn.
+**Cập nhật:** làm lại bước 1, rồi thoát và mở lại Fedchat. **Settings → About** sẽ báo khi có bản mới. **Gỡ:** xóa `~/.local/opt/fedchat` và `~/.local/share/shuttle`. Thư mục thứ hai chứa tin nhắn và phiên đăng nhập của bạn.
 
 ## Tốn bao nhiêu tài nguyên
 
@@ -126,7 +138,7 @@ Fedchat không có máy chủ, cũng không có tài khoản riêng. Máy bạn 
 - Khóa nằm trong kho khóa của hệ thống, không để cạnh dữ liệu. Chỉ khi máy không có kho khóa thì nó mới nằm trong một file mà riêng người dùng của bạn đọc được.
 - Thư mục dữ liệu chỉ người dùng của bạn mở được.
 - Chương trình phụ của WhatsApp chỉ nghe trong máy và từ chối yêu cầu không có mật khẩu.
-- Thống kê sử dụng và báo lỗi đều tắt. Bản bạn tự build cũng không có khóa để gửi đi.
+- Thống kê sử dụng và báo lỗi đều tắt, Fedchat cũng không có khóa để gửi đi. App chỉ hỏi GitHub vài giờ một lần xem có bản mới không.
 - Ảnh và video xem một lần của Messenger, Instagram, WhatsApp và Telegram không được hiện hay lưu lại. Fedchat nhắc bạn mở trên điện thoại.
 
 **Chưa được bảo vệ, bạn nên biết**

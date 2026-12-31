@@ -61,9 +61,21 @@ The name is short for **Federation chat**: separate networks, one place to talk.
 
 ## Install
 
-Fedchat is built and used on **Ubuntu with GNOME** (Wayland). Other Linux desktops should run it, but there you have to bind a key to `hop-thu --toggle` yourself. The code it is based on also supports Windows and macOS; Fedchat has not been tested there. There is no ready-made download yet, so you build it once.
+Fedchat is built and used on **Ubuntu with GNOME** (Wayland). Other Linux desktops should run it, but there you have to bind a key to `hop-thu --toggle` yourself. The code it is based on also supports Windows and macOS; Fedchat has not been tested there.
 
-**1. Install the tools**
+**1. Get the app**
+
+Download the `.tar.gz` file and `SHA256SUMS` from the [latest release](https://github.com/DoTuanAnh2k1/fedchat/releases/latest). They are for 64-bit Intel and AMD computers with Ubuntu 24.04 or newer. In the folder you saved them to:
+
+```bash
+sudo apt install libwebkit2gtk-4.1-0 libayatana-appindicator3-1 libxdo3 gnome-keyring python3 ffmpeg
+sha256sum -c SHA256SUMS
+mkdir -p ~/.local/opt/fedchat
+tar xzf fedchat-*-linux-x86_64.tar.gz -C ~/.local/opt/fedchat --strip-components=1
+```
+
+<details>
+<summary>Or build it yourself</summary>
 
 ```bash
 sudo apt install git build-essential pkg-config perl python3 ffmpeg \
@@ -74,15 +86,15 @@ sudo apt install git build-essential pkg-config perl python3 ffmpeg \
 
 You also need [Rust](https://rustup.rs), [Node.js](https://nodejs.org) 20 or newer and [Go](https://go.dev/dl/) 1.26 or newer.
 
-**2. Build**
-
 ```bash
 git clone https://github.com/DoTuanAnh2k1/fedchat.git
 cd fedchat
 ./scripts/build-linux.sh ~/.local/opt/fedchat
 ```
 
-**3. Start**
+</details>
+
+**2. Start**
 
 ```bash
 ~/.local/opt/fedchat/hop-thu
@@ -90,7 +102,7 @@ cd fedchat
 
 The first start adds Fedchat to the applications menu, sets `Ctrl+Space`, and makes Fedchat start hidden when you log in. You can change the last two in **Settings → Keyboard**. Keep the four programs in that folder together: each of the others runs one network.
 
-**4. Add your accounts** in **Settings → Accounts → Add account**
+**3. Add your accounts** in **Settings → Accounts → Add account**
 
 | App | How you sign in |
 | --- | --- |
@@ -100,7 +112,7 @@ The first start adds Fedchat to the applications menu, sets `Ctrl+Space`, and ma
 
 WhatsApp and Telegram need a helper program. Fedchat downloads it when you add the account, from the server of the Shuttle project, and checks its SHA-256.
 
-**Update:** run `git pull`, then step 2 again, then quit and start Fedchat. **Remove:** delete `~/.local/opt/fedchat` and `~/.local/share/shuttle`. The second folder holds your messages and logins.
+**Update:** repeat step 1, then quit and start Fedchat. **Settings → About** tells you when there is a new version. **Remove:** delete `~/.local/opt/fedchat` and `~/.local/share/shuttle`. The second folder holds your messages and logins.
 
 ## What it uses
 
@@ -126,7 +138,7 @@ Fedchat has no server and no account of its own. Your computer talks to each net
 - The key is kept in your system keyring, not next to the data. Only if there is no keyring does it go into a file that only your user can read.
 - The data folder can only be opened by your user.
 - The WhatsApp helper listens on this computer only and refuses requests without its password.
-- Usage statistics and crash reports are off, and a build you make yourself has no key to send them with.
+- Usage statistics and crash reports are off, and Fedchat has no key to send them with. It only asks GitHub every few hours whether there is a new version.
 - View-once photos and videos on Messenger, Instagram, WhatsApp and Telegram are not shown or stored. Fedchat tells you to open them on your phone.
 
 **Not protected, so you know**

@@ -8,12 +8,27 @@ updates:
     directory: /shuttle-app
     schedule: { interval: monthly }
     groups: { npm: { patterns: ['*'], update-types: [minor, patch] } }
+    ignore:
+      # These match the Tauri version in Cargo.toml.
+      - dependency-name: '@tauri-apps/*'
+      # Major versions are moved by hand, together.
+      - dependency-name: '*'
+        update-types: ['version-update:semver-major']
   - package-ecosystem: cargo
     directory: /shuttle-app/src-tauri
     schedule: { interval: monthly }
     groups: { cargo: { patterns: ['*'], update-types: [minor, patch] } }
+    ignore:
+      - dependency-name: '*'
+        update-types: ['version-update:semver-major']
+      # They encrypt stored data and backups: move them by hand, with a test that opens old files.
+      - dependency-name: chacha20poly1305
+      - dependency-name: age
   - package-ecosystem: gomod
     directories: [/connectors/messenger, /connectors/instagram, /connectors/zalo]
     schedule: { interval: monthly }
     allow: [{ dependency-type: direct }]
+    ignore:
+      # mautrix-meta decides these.
+      - dependency-name: github.com/bytemare/*
     groups: { go: { patterns: ['*'], update-types: [minor, patch] } }

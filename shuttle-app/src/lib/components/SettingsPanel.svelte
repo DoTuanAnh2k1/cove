@@ -1855,6 +1855,10 @@
                 <button type="button" class="apply-theme-btn" onclick={() => void startUpdateInstaller()}>
                   Run installer
                 </button>
+              {:else if !update.asset}
+                <button type="button" class="apply-theme-btn" onclick={() => openLink(update?.notes_url)}>
+                  Open the download page
+                </button>
               {:else}
                 <button
                   type="button"
@@ -1865,7 +1869,7 @@
                   Download update
                 </button>
               {/if}
-              {#if update.notes_url}
+              {#if update.notes_url && update.asset}
                 <button type="button" class="linkish" onclick={() => openLink(update?.notes_url)}>Release notes</button>
               {/if}
             </div>

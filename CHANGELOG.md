@@ -9,6 +9,10 @@ Versions **0.0.1–0.0.9** reconstruct the development history from Cursor agent
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-31
+
+The first release of Fedchat, for Linux on x86_64. Version numbers continue from Shuttle 0.12.0, which it is based on.
+
 ### Added
 - Bug reports and ideas go to the Fedchat repository on GitHub; **Settings → About** names everyone who holds the copyright.
 - Logs of the Messenger and Instagram libraries no longer include the server data attached to them.
@@ -46,7 +50,7 @@ Versions **0.0.1–0.0.9** reconstruct the development history from Cursor agent
 - New look: unread chats stand out in the colour of their app, the list is split into Pinned, Today and Earlier, chats have a wallpaper in the app's colour, and adding an account starts from app cards.
 - The interface is in English throughout.
 - Connector scripts ship inside the app instead of being downloaded.
-- The app no longer looks for updates, since upstream releases lack these changes.
+- The app looks for new versions of Fedchat, not of Shuttle, when it starts and every six hours. **Settings → About** opens the download page.
 - Native libraries come from the 0.11.0 set, the newest one upstream has published.
 - The first start sets up a shortcut for the panel, Ctrl+Space when it is free.
 - Telegram asks for your own API codes and shows how to get them.

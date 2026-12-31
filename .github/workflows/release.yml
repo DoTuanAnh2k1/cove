@@ -23,10 +23,12 @@ jobs:
       - name: Pack
         run: |
           cp -r LICENSE NOTICE ATTRIBUTION.md THIRD-PARTY-NOTICES.md README.md dist/fedchat/
+          awk -v v="[${GITHUB_REF_NAME#v}]" '/^## /{on=index($0,v)>0;next} on' CHANGELOG.md > dist/notes.md
+          test -s dist/notes.md
           name="fedchat-$GITHUB_REF_NAME-linux-x86_64"
           tar czf "dist/$name.tar.gz" -C dist --transform "s,^fedchat,$name," fedchat
           cd dist && sha256sum "$name.tar.gz" > SHA256SUMS
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes dist/*.tar.gz dist/SHA256SUMS
+        run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Fedchat ${GITHUB_REF_NAME#v}" --notes-file dist/notes.md dist/*.tar.gz dist/SHA256SUMS

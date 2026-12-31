@@ -13,9 +13,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tauri::Emitter;
 
-/// Where this build's own releases are listed. None yet: upstream Shuttle's releases lack WorkAI
-/// and the panel, so installing one over this build would remove them.
-const RELEASE_URL: Option<&str> = None;
+/// Where Fedchat's own releases are listed. Never upstream Shuttle's: they lack the panel and some
+/// networks, so installing one over this build would remove them.
+const RELEASE_URL: Option<&str> =
+    Some("https://api.github.com/repos/DoTuanAnh2k1/fedchat/releases/latest");
 const USER_AGENT: &str = "shuttle-app";
 const CHECK_TTL: Duration = Duration::from_secs(60 * 60);
 

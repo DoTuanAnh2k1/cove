@@ -58,7 +58,7 @@ Only when you use the related feature.
 | YouTube (`youtube-nocookie.com`) or Vimeo (`player.vimeo.com`) | You press play on a video card in the chat | The player loads inside the chat, through a small page Shuttle serves on `127.0.0.1` (this device only, started on the first play), and receives your IP address and what the player itself collects. Nothing is loaded from them before you press play (the title and picture come from the link preview above). |
 | OpenStreetMap tile server (`tile.openstreetmap.org`) | A shared location scrolls into view and "Show a small map for shared locations" is on (the default) | Four map tile requests around the shared point. OpenStreetMap sees your IP address and roughly where the shared point is. |
 | Feedback form (`forms.tfs.qa`) | You press "Open the feedback form" in Settings, Feedback | Shuttle opens the form in your system browser. The form page receives what you type into it. Shuttle does not add any chat data or identifiers. |
-| GitHub API (`api.github.com`) | You open Settings, About, or press "Check for updates" | A request for the latest release of Shuttle: the app version only. No account, installation ID, chat data or other identifiers. GitHub sees your IP address. Shuttle checks at most once an hour. |
+| GitHub API (`api.github.com`) | Fedchat starts, every six hours after that, and when you open Settings, About, or press "Check for updates" | A request for the latest release of Fedchat. No account, installation ID, chat data or other identifiers. GitHub sees your IP address. Shuttle checks at most once an hour. |
 | GitHub (<https://github.com>) | You install a network component, such as WhatsApp or Telegram support | A download request for that component. GitHub sees your IP address. |
 | Open-Meteo (<https://open-meteo.com>) | You search for a location for automatic dark mode | The place name you type. |
 | tweakcn (<https://tweakcn.com>) and Google Fonts | You apply a tweakcn theme | A request for the theme and its fonts. |
@@ -76,4 +76,4 @@ Material changes are listed in [CHANGELOG.md](CHANGELOG.md) and this page's date
 
 ## Contact
 
-Questions or deletion requests: open an issue at <https://github.com/smsheese/shuttle/issues> and leave out anything private, or use the feedback form in Settings. Security problems: [SECURITY.md](SECURITY.md).
+Questions or deletion requests: open an issue at <https://github.com/DoTuanAnh2k1/fedchat/issues> and leave out anything private. Security problems: [SECURITY.md](SECURITY.md).

@@ -16,4 +16,4 @@ Only the latest release receives fixes.
 
 ## Verifying downloads
 
-Fedchat publishes no ready-made downloads. Build it from this repository with `scripts/build-linux.sh`.
+Each [release](https://github.com/DoTuanAnh2k1/fedchat/releases) has a `SHA256SUMS` file. Run `sha256sum -c SHA256SUMS` next to the download. Releases are built by GitHub Actions from the tagged source, and are not signed. You can also build Fedchat yourself with `scripts/build-linux.sh`.
