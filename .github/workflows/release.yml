@@ -42,5 +42,5 @@ jobs:
           if [ "$(gh release view "v$version" --json isDraft --jq .isDraft 2>/dev/null)" = true ]; then
             gh release delete "v$version" --yes
           fi
-          gh release create "v$version" --draft --target "$GITHUB_SHA" --title "Fedchat $version" \
+          gh release create "v$version" --draft --prerelease --target "$GITHUB_SHA" --title "Fedchat $version" \
             --notes-file notes.md fedchat-*.tar.gz Fedchat_*.dmg Fedchat_*-setup.exe SHA256SUMS
