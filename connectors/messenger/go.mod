@@ -9,7 +9,7 @@ require go.mau.fi/mautrix-meta v0.2612.1-0.20261223023547-fcd011b4fe66
 replace github.com/imroc/req/v3 => github.com/beeper/req/v3 v3.0.0-20261112020631-42bebc180e13
 
 require (
-	github.com/coder/websocket v1.8.16
+	github.com/coder/websocket v1.8.17
 	github.com/mattn/go-sqlite3 v1.14.55
 	github.com/rs/zerolog v1.35.1
 	go.mau.fi/util v0.12.0

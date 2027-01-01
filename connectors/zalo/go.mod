@@ -12,7 +12,7 @@ require (
 replace github.com/panoti/zca-go => ./zca
 
 require (
-	github.com/coder/websocket v1.8.16 // indirect
+	github.com/coder/websocket v1.8.17 // indirect
 	github.com/klauspost/compress v1.20.2 // indirect
 	golang.org/x/crypto v0.62.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
